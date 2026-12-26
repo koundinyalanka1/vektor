@@ -1,0 +1,220 @@
+//! Guest address translation. Only this crate owns the physical RAM allocation.
+#![forbid(unsafe_code)]
+use vektor_common::{Bus, CodeStamp, Fault, GuestResult, RamSize};
+
+pub const PAGE: usize = 4096;
+pub const KERNEL: u32 = 0x8000_0000;
+const UNMAPPED: u32 = u32::MAX;
+const PAGES: usize = 1 << 20;
+
+#[derive(Clone, Copy)]
+pub struct Permissions {
+    pub write: bool,
+    pub execute: bool,
+}
+pub const RW: Permissions = Permissions {
+    write: true,
+    execute: false,
+};
+pub const RO: Permissions = Permissions {
+    write: false,
+    execute: false,
+};
+
+pub struct XboxMemory {
+    ram: Box<[u8]>,
+    // Page-aligned byte offsets into ram, or UNMAPPED. No pointers escape via Bus.
+    read_table: Box<[u32]>,
+    write_table: Box<[u32]>,
+    exec_table: Box<[u32]>,
+    generations: Box<[u64]>,
+    mapping: u64,
+}
+impl XboxMemory {
+    pub fn new(size: RamSize) -> Self {
+        let table = || vec![UNMAPPED; PAGES].into_boxed_slice();
+        let mut mem = Self {
+            ram: vec![0; size.bytes()].into_boxed_slice(),
+            read_table: table(),
+            write_table: table(),
+            exec_table: table(),
+            generations: vec![0; size.bytes() / PAGE].into_boxed_slice(),
+            mapping: 0,
+        };
+        for i in 0..mem.generations.len() {
+            let index = (KERNEL as usize / PAGE) + i;
+            mem.read_table[index] = (i * PAGE) as u32;
+            mem.write_table[index] = (i * PAGE) as u32;
+        }
+        mem
+    }
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+    /// For the Libretro system RAM descriptor. Access only between core calls.
+    pub fn ram_ptr(&mut self) -> *mut u8 {
+        self.ram.as_mut_ptr()
+    }
+    /// Replace an image on reset without moving the frontend's published RAM.
+    pub fn reset_from(&mut self, mut other: Self) {
+        self.ram.copy_from_slice(&other.ram);
+        std::mem::swap(&mut self.ram, &mut other.ram);
+        *self = other;
+    }
+    /// Union permissions for page-sharing XBE sections. Boot mappings are identity.
+    pub fn map_image(&mut self, start: u32, size: u32, p: Permissions) -> GuestResult<()> {
+        let end = start.checked_add(size).ok_or(Fault::Write(start))? as usize;
+        if start < PAGE as u32 || end > self.ram.len() || size == 0 {
+            return Err(Fault::Write(start));
+        }
+        for i in start as usize / PAGE..end.div_ceil(PAGE) {
+            self.read_table[i] = (i * PAGE) as u32;
+            if p.write {
+                self.write_table[i] = self.read_table[i];
+            }
+            if p.execute {
+                self.exec_table[i] = self.read_table[i];
+            }
+        }
+        self.mapping = self.mapping.wrapping_add(1);
+        Ok(())
+    }
+    pub fn physical(&self, va: u32) -> GuestResult<u32> {
+        lookup(&self.read_table, va).ok_or(Fault::Read(va))
+    }
+    pub fn write_phys(&mut self, pa: u32, data: &[u8]) -> GuestResult<()> {
+        let start = pa as usize;
+        let end = start.checked_add(data.len()).ok_or(Fault::Write(pa))?;
+        self.ram
+            .get_mut(start..end)
+            .ok_or(Fault::Write(pa))?
+            .copy_from_slice(data);
+        if !data.is_empty() {
+            for g in &mut self.generations[start / PAGE..end.div_ceil(PAGE)] {
+                *g = g.wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+    pub fn read_word(&self, va: u32) -> GuestResult<u32> {
+        let pa = self.physical(va)? as usize;
+        if pa % PAGE <= PAGE - 4 {
+            return Ok(u32::from_le_bytes(self.ram[pa..pa + 4].try_into().unwrap()));
+        }
+        let mut bytes = [0; 4];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = self.ram[self.physical(va.wrapping_add(i as u32))? as usize];
+        }
+        Ok(u32::from_le_bytes(bytes))
+    }
+    pub fn write_word(&mut self, va: u32, value: u32) -> GuestResult<()> {
+        let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
+        let bytes = value.to_le_bytes();
+        if pa as usize % PAGE <= PAGE - 4 {
+            return self.write_phys(pa, &bytes);
+        }
+        // Validate both fragments before committing either one.
+        let n = PAGE - pa as usize % PAGE;
+        let next = va.wrapping_add(n as u32);
+        let tail = lookup(&self.write_table, next).ok_or(Fault::Write(next))?;
+        self.write_phys(pa, &bytes[..n])?;
+        self.write_phys(tail, &bytes[n..])
+    }
+}
+#[inline]
+fn lookup(table: &[u32], va: u32) -> Option<u32> {
+    let base = table[va as usize / PAGE];
+    (base != UNMAPPED).then_some(base | (va & 0xfff))
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Device {
+    Nv2a,
+    Apu,
+    Ohci,
+}
+fn device(va: u32) -> Option<Device> {
+    match va {
+        0xfd00_0000..=0xfdff_ffff => Some(Device::Nv2a),
+        0xfe80_0000..=0xfe87_ffff => Some(Device::Apu),
+        0xfec0_0000..=0xfec0_0fff => Some(Device::Ohci),
+        _ => None,
+    }
+}
+pub trait Mmio {
+    fn read(&mut self, device: Device, va: u32) -> GuestResult<u32>;
+    fn write(&mut self, device: Device, va: u32, value: u32) -> GuestResult<()>;
+}
+pub struct CpuBus<'a, D> {
+    pub memory: &'a mut XboxMemory,
+    pub devices: &'a mut D,
+}
+impl<D: Mmio> Bus for CpuBus<'_, D> {
+    fn fetch8(&self, va: u32) -> GuestResult<u8> {
+        let pa = lookup(&self.memory.exec_table, va).ok_or(Fault::Execute(va))?;
+        Ok(self.memory.ram[pa as usize])
+    }
+    fn stamp(&self, va: u32) -> GuestResult<CodeStamp> {
+        let page = lookup(&self.memory.exec_table, va).ok_or(Fault::Execute(va))? / PAGE as u32;
+        Ok(CodeStamp {
+            mapping: self.memory.mapping,
+            page,
+            generation: self.memory.generations[page as usize],
+        })
+    }
+    fn read32(&mut self, va: u32) -> GuestResult<u32> {
+        if let Some(d) = device(va) {
+            return self.devices.read(d, va);
+        }
+        self.memory.read_word(va)
+    }
+    fn write32(&mut self, va: u32, value: u32) -> GuestResult<()> {
+        if let Some(d) = device(va) {
+            return self.devices.write(d, va, value);
+        }
+        self.memory.write_word(va, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Port;
+    impl Mmio for Port {
+        fn read(&mut self, d: Device, _: u32) -> GuestResult<u32> {
+            assert_eq!(d, Device::Ohci);
+            Ok(42)
+        }
+        fn write(&mut self, _: Device, va: u32, _: u32) -> GuestResult<()> {
+            Err(Fault::Mmio(va))
+        }
+    }
+    #[test]
+    fn mixed_protection_and_alias() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        mem.map_image(
+            0x1000,
+            4096,
+            Permissions {
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        mem.map_image(0x2000, 4096, RO).unwrap();
+        let mut b = CpuBus {
+            memory: &mut mem,
+            devices: &mut Port,
+        };
+        let stamp = b.stamp(0x1000).unwrap();
+        b.write32(KERNEL + 0x1fff, 0x12345678).unwrap();
+        assert_ne!(b.stamp(0x1000).unwrap(), stamp);
+        assert_eq!(b.fetch8(0x1fff), Ok(0x78));
+        assert!(b.write32(0x1fff, 42).is_err());
+        assert_eq!(b.read32(0x1fff), Ok(0x12345678));
+        assert!(b.fetch8(0x2000).is_err());
+        assert!(b.read32(0).is_err());
+        assert_eq!(b.read32(0xfec00000), Ok(42));
+        assert_eq!(b.write32(0xfd000008, 0), Err(Fault::Mmio(0xfd000008)));
+    }
+}

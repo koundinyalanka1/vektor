@@ -1,0 +1,412 @@
+//! All FFI calls are synchronous. The frontend owns callbacks, C strings passed
+//! in, and output structs. A nonblocking lock rejects recursive machine access.
+mod abi;
+use abi::*;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::{LazyLock, Mutex};
+use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, FPS, HEIGHT, Pad, RamSize, WIDTH};
+use vektor_core::{State, XboxCore};
+
+struct Session {
+    machine: XboxCore,
+    path: Option<PathBuf>,
+    ram: RamSize,
+}
+#[derive(Default)]
+struct Frontend {
+    env: Option<Environment>,
+    video: Option<Video>,
+    audio: Option<Audio>,
+    batch: Option<Batch>,
+    poll: Option<Poll>,
+    input: Option<Input>,
+    log: Option<Log>,
+    session: Option<Session>,
+    unplugged: [bool; 4],
+    wide: bool,
+}
+static FRONTEND: LazyLock<Mutex<Frontend>> = LazyLock::new(Mutex::default);
+fn guard<T: Default>(action: impl FnOnce(&mut Frontend) -> T) -> T {
+    let Ok(mut state) = FRONTEND.try_lock() else {
+        return T::default();
+    };
+    match catch_unwind(AssertUnwindSafe(|| action(&mut state))) {
+        Ok(v) => v,
+        Err(payload) => {
+            // Even a panic payload may have a panicking destructor.
+            std::mem::forget(payload);
+            state.session = None;
+            T::default()
+        }
+    }
+}
+impl Frontend {
+    // SAFETY: Private call sites pair each command with its libretro.h payload.
+    fn environment<T>(&self, cmd: u32, data: &mut T) -> bool {
+        self.env
+            .is_some_and(|cb| unsafe { cb(cmd, std::ptr::from_mut(data).cast()) })
+    }
+    fn message(&self, level: i32, s: &str) {
+        if let (Some(cb), Ok(text)) = (self.log, CString::new(s)) {
+            // SAFETY: Use a literal format even for guest-controlled paths and errors.
+            unsafe { cb(level, c"[Vektor] %s\n".as_ptr(), text.as_ptr()) }
+        }
+    }
+    fn option_is(&self, key: &CStr, value: &CStr) -> bool {
+        let mut v = Variable {
+            key: key.as_ptr(),
+            value: null(),
+        };
+        self.environment(GET_VARIABLE,&mut v) && !v.value.is_null() &&
+        // SAFETY: The frontend owns the returned string until the next environment call.
+        unsafe{CStr::from_ptr(v.value)==value}
+    }
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
+            max_width: WIDTH as u32,
+            max_height: HEIGHT as u32,
+            aspect: if self.wide { 16. / 9. } else { 4. / 3. },
+        }
+    }
+    fn load(&mut self, path: Option<PathBuf>) -> bool {
+        if !self.environment(SET_PIXEL_FORMAT, &mut 1u32) {
+            self.message(3, "XRGB8888 required");
+            return false;
+        }
+        self.wide = self.option_is(c"vektor_aspect", c"16:9");
+        let ram = if self.option_is(c"vektor_ram", c"128") {
+            RamSize::Debug
+        } else {
+            RamSize::Retail
+        };
+        let mut machine = match XboxCore::load(path.as_deref(), ram) {
+            Ok(m) => m,
+            Err(e) => {
+                self.message(3, &format!("load failed: {e}"));
+                return false;
+            }
+        };
+        let descriptor = Descriptor {
+            flags: 4,
+            ptr: machine.ram_ptr().cast(),
+            offset: 0,
+            start: 0,
+            select: 0,
+            disconnect: 0,
+            len: machine.ram().len(),
+            addrspace: null(),
+        };
+        self.session = Some(Session { machine, path, ram });
+        self.environment(
+            SET_MEMORY_MAPS,
+            &mut MemoryMap {
+                descriptors: &descriptor,
+                count: 1,
+            },
+        );
+        self.message(1, "loaded, 640x480 XRGB8888, 60 Hz");
+        true
+    }
+    fn pad(&self, port: usize) -> Pad {
+        let Some(input) = self.input else {
+            return Pad::default();
+        };
+        if self.unplugged[port] {
+            return Pad::default();
+        }
+        // SAFETY: Port 0..3. Device 1 is joypad and 5 is analog.
+        let get = |device, index, id| unsafe { input(port as u32, device, index, id) };
+        let mut p = Pad::default();
+        for id in 0..16 {
+            if get(1, 0, id) != 0 {
+                p.buttons |= 1 << id
+            }
+        }
+        for n in 0..4 {
+            p.axes[n as usize] = get(5, n / 2, n % 2)
+        }
+        for i in 0..2 {
+            p.triggers[i as usize] = (get(5, 2, 12 + i).max(0) as u32 * 255 / 32767) as u8
+        }
+        p
+    }
+    fn run(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let mut changed = false;
+        if self.environment(GET_VARIABLE_UPDATE, &mut changed) && changed {
+            self.wide = self.option_is(c"vektor_aspect", c"16:9");
+            self.environment(SET_GEOMETRY, &mut self.geometry());
+        }
+        // SAFETY: All buffers below live for the entire synchronous callback.
+        if let Some(poll) = self.poll {
+            unsafe { poll() }
+        }
+        let pads = std::array::from_fn(|port| self.pad(port));
+        let m = &mut self.session.as_mut().unwrap().machine;
+        let first = !matches!(m.state(), State::Faulted(_));
+        let error = m.run_frame(pads).err();
+        let eip = m.eip();
+        unsafe {
+            if let Some(cb) = self.batch {
+                cb(m.audio().as_ptr(), AUDIO_FRAMES);
+            } else if let Some(cb) = self.audio {
+                for sample in m.audio().chunks_exact(2) {
+                    cb(sample[0], sample[1])
+                }
+            }
+            if let Some(cb) = self.video {
+                cb(
+                    m.video().as_ptr().cast(),
+                    WIDTH as u32,
+                    HEIGHT as u32,
+                    WIDTH * 4,
+                )
+            }
+        }
+        if let (true, Some(e)) = (first, error) {
+            self.message(3, &format!("guest stopped at {eip:08x}: {e}"))
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn retro_api_version() -> u32 {
+    1
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_get_region() -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_set_environment(cb: Option<Environment>) {
+    guard(|f| {
+        f.env = cb;
+        f.environment(SET_SUPPORT_NO_GAME, &mut true);
+        let mut vars = [
+            Variable {
+                key: c"vektor_ram".as_ptr(),
+                value: c"RAM in MB (restart); 64|128".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_aspect".as_ptr(),
+                value: c"Aspect ratio; Auto|4:3|16:9".as_ptr(),
+            },
+            Variable {
+                key: null(),
+                value: null(),
+            },
+        ];
+        f.environment(SET_VARIABLES, &mut vars);
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_init() {
+    guard(|f| {
+        let mut log: Option<Log> = None;
+        if f.environment(GET_LOG_INTERFACE, &mut log) {
+            f.log = log
+        }
+        f.message(1, "initialized Rust interpreter");
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_deinit() {
+    guard(|f| *f = Frontend::default())
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_get_system_info(out: *mut SystemInfo) {
+    if !out.is_null() {
+        // SAFETY: The caller provides one writable retro_system_info.
+        unsafe {
+            out.write(SystemInfo {
+                name: c"Vektor".as_ptr(),
+                version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
+                extensions: c"xbe|iso|xiso".as_ptr(),
+                need_fullpath: true,
+                block_extract: false,
+            })
+        }
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_get_system_av_info(out: *mut AvInfo) {
+    guard(|f| {
+        if !out.is_null() {
+            // SAFETY: The caller provides one writable retro_system_av_info.
+            unsafe {
+                out.write(AvInfo {
+                    geometry: f.geometry(),
+                    fps: FPS as f64,
+                    sample_rate: AUDIO_HZ as f64,
+                })
+            }
+        }
+    })
+}
+macro_rules! setter {
+    ($func:ident,$field:ident,$ty:ty) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn $func(cb: Option<$ty>) {
+            guard(|f| f.$field = cb)
+        }
+    };
+}
+setter!(retro_set_video_refresh, video, Video);
+setter!(retro_set_audio_sample, audio, Audio);
+setter!(retro_set_audio_sample_batch, batch, Batch);
+setter!(retro_set_input_poll, poll, Poll);
+setter!(retro_set_input_state, input, Input);
+#[unsafe(no_mangle)]
+extern "C" fn retro_set_controller_port_device(port: u32, device: u32) {
+    guard(|f| {
+        if let Some(p) = f.unplugged.get_mut(port as usize) {
+            *p = device == 0
+        }
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_load_game(game: *const Game) -> bool {
+    guard(|f| {
+        if game.is_null() {
+            return f.load(None);
+        }
+        // SAFETY: need_fullpath requires a valid, terminated UTF-8 path for this call.
+        let path = unsafe { (*game).path };
+        if path.is_null() {
+            return false;
+        }
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return false;
+        };
+        f.load(Some(path.into()))
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_unload_game() {
+    guard(|f| f.session = None)
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_reset() {
+    guard(|f| {
+        if let Some(session) = &mut f.session {
+            let result = XboxCore::load(session.path.as_deref(), session.ram)
+                .and_then(|m| session.machine.reset(m));
+            if let Err(e) = result {
+                f.message(3, &format!("reset failed: {e}"))
+            }
+        }
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_run() {
+    guard(Frontend::run)
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_get_memory_data(id: u32) -> *mut c_void {
+    guard(|f| match &mut f.session {
+        Some(s) if id == SYSTEM_RAM => Some(s.machine.ram_ptr().cast()),
+        _ => None,
+    })
+    .unwrap_or(null_mut())
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_get_memory_size(id: u32) -> usize {
+    guard(|f| match &f.session {
+        Some(s) if id == SYSTEM_RAM => s.machine.ram().len(),
+        _ => 0,
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_load_game_special(_: u32, _: *const Game, _: usize) -> bool {
+    false
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_serialize_size() -> usize {
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_serialize(_: *mut c_void, _: usize) -> bool {
+    false
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_unserialize(_: *const c_void, _: usize) -> bool {
+    false
+}
+#[unsafe(no_mangle)]
+extern "C" fn retro_cheat_reset() {}
+#[unsafe(no_mangle)]
+extern "C" fn retro_cheat_set(_: u32, _: bool, _: *const c_char) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    static MAP: AtomicUsize = AtomicUsize::new(0);
+    static POLLS: AtomicUsize = AtomicUsize::new(0);
+    static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static BUTTON: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
+        match cmd {
+            SET_PIXEL_FORMAT => unsafe { *data.cast::<u32>() == 1 },
+            SET_MEMORY_MAPS => {
+                // SAFETY: Test receives the exact descriptor sent by Frontend::load.
+                let d = unsafe { &*(*data.cast::<MemoryMap>()).descriptors };
+                MAP.store(d.ptr as usize, SeqCst);
+                true
+            }
+            SET_SUPPORT_NO_GAME | SET_VARIABLES => true,
+            _ => false,
+        }
+    }
+    unsafe extern "C" fn poll() {
+        POLLS.fetch_add(1, SeqCst);
+    }
+    unsafe extern "C" fn input(port: u32, device: u32, _: u32, id: u32) -> i16 {
+        i16::from((port, device, id) == (0, 1, 8))
+    }
+    unsafe extern "C" fn batch(_: *const i16, n: usize) -> usize {
+        SAMPLES.fetch_add(n, SeqCst);
+        n
+    }
+    unsafe extern "C" fn video(data: *const c_void, w: u32, h: u32, pitch: usize) {
+        if (w, h, pitch) == (640, 480, 2560) && !data.is_null() {
+            // SAFETY: XRGB buffer is 640x480. Sample the upper left corner of the A tile.
+            let color = unsafe { *data.cast::<u32>().add(352 * 640 + 27) };
+            BUTTON.store(color == 0x61f1bb, SeqCst);
+        }
+    }
+    #[test]
+    fn libretro_lifecycle() {
+        retro_set_environment(Some(environment));
+        retro_init();
+        retro_set_input_poll(Some(poll));
+        retro_set_input_state(Some(input));
+        retro_set_audio_sample_batch(Some(batch));
+        retro_set_video_refresh(Some(video));
+        assert!(retro_load_game(null()));
+        let ptr = retro_get_memory_data(SYSTEM_RAM);
+        assert!(!ptr.is_null());
+        assert_eq!(ptr as usize, MAP.load(SeqCst));
+        assert_eq!(retro_get_memory_size(SYSTEM_RAM), 64 << 20);
+        retro_run();
+        assert!(BUTTON.load(SeqCst));
+        retro_reset();
+        assert_eq!(retro_get_memory_data(SYSTEM_RAM), ptr);
+        retro_set_controller_port_device(0, 0);
+        retro_run();
+        assert!(!BUTTON.load(SeqCst));
+        assert_eq!(SAMPLES.load(SeqCst), 1600);
+        assert_eq!(POLLS.load(SeqCst), 2);
+        retro_unload_game();
+        assert_eq!(retro_get_memory_size(SYSTEM_RAM), 0);
+        assert!(retro_get_memory_data(SYSTEM_RAM).is_null());
+        retro_deinit();
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "vektor-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vektor-core.workspace = true
+vektor-common.workspace = true
+
+[[bin]]
+name = "vektor"
+path = "src/main.rs"

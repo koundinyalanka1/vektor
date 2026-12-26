@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/vektor-cli", "crates/vektor-libretro"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/koundinyalanka1/vektor"
+
+[workspace.dependencies]
+vektor-common = { path = "crates/vektor-common" }
+vektor-mem = { path = "crates/vektor-mem" }
+vektor-cpu = { path = "crates/vektor-cpu" }
+vektor-loader = { path = "crates/vektor-loader" }
+vektor-kernel = { path = "crates/vektor-kernel" }
+vektor-nv2a = { path = "crates/vektor-nv2a" }
+vektor-apu = { path = "crates/vektor-apu" }
+vektor-core = { path = "crates/vektor-core" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

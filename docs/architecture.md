@@ -1,0 +1,328 @@
+# Vektor architecture
+
+**Target** · Original Microsoft Xbox · `vektor_libretro` · Apache-2.0 · Rust 2024
+
+Vektor boots a title at its XBE entry point. Native Rust services supply the kernel ABI. The guest CPU always interprets data. The graphics boundary is NV2A register traffic, so titles built with different graphics libraries see the same device. There is no guest D3D8 library identification pass, host x86 execution mode, MCPX ROM, flash BIOS, or disk image prerequisite.
+
+**Implementation boundary.** The current workspace runs a synthetic Xbox executable from memory, a loose file, a directory, or XDVDFS all the way to software scanout. It also runs a no-content monitor. The M0 path and a subset of M1–M3 work today. Descriptions marked **Planned** are contracts for subsequent development. No general homebrew or commercial compatibility is claimed. See the [acceptance criteria](#11-milestones-and-exit-criteria).
+
+1. [Workspace and ownership](#1-workspace-and-ownership)
+2. [Host boundary](#2-host-boundary)
+3. [Memory and coherence](#3-memory-and-coherence)
+4. [Boot and storage](#4-boot-and-storage)
+5. [CPU](#5-interpreter)
+6. [Kernel](#6-kernel)
+7. [Graphics](#7-nv2a-and-presentation)
+8. [Audio and input](#8-mcpx-audio-and-xid)
+9. [One frame](#9-one-frame-at-60-hz)
+10. [Performance](#10-five-performance-risks-on-arm64)
+11. [Milestones](#11-milestones-and-exit-criteria)
+12. [Verification](#12-verification-and-debugging)
+
+## 1. Workspace and ownership
+
+```text
+Cargo.toml   Cargo.lock   LICENSE   README.md   vektor_libretro.info
+.github/workflows/ci.yml
+docs/architecture.md   docs/monitor.png
+crates/
+  vektor-common/    src/lib.rs
+  vektor-mem/       src/lib.rs
+  vektor-cpu/       src/{lib,decode,flags}.rs
+  vektor-loader/    src/lib.rs
+  vektor-kernel/    src/lib.rs
+  vektor-nv2a/      src/lib.rs
+  vektor-apu/       src/lib.rs
+  vektor-core/      src/{lib,monitor,probe}.rs   tests/boot.rs
+  vektor-libretro/  src/{lib,abi}.rs
+  vektor-cli/       src/main.rs
+```
+
+Every crate has its own `Cargo.toml`. All dependencies are workspace paths. Only Rust's standard library and the platform toolchain are needed for the current code.
+
+| Crate | Direct Vektor dependencies | Owns |
+|---|---|---|
+| common | none | Bus contract, faults, clocks, RAM size, pad reports |
+| mem | common | Physical arena, translations, dirty stamps, MMIO routing |
+| cpu | common | Architectural context, decoder, lazy flags and reusable code cache |
+| loader | common, mem | Checked image views and installation, read-only disc extraction |
+| kernel | common, cpu, mem | Export signatures, scheduler, allocation and system time |
+| nv2a | common, mem | PCRTC, PFIFO parser, draws, scanout and backend contract |
+| apu | common | Voice state and mixer |
+| core | all seven above | Machine lifecycle, time ordering and device adapters |
+| libretro | common, core | C layouts, exported symbols, frontend services |
+| cli | common, core | Arguments, headless stepping, guest fixtures and frame comparison |
+
+A machine has exactly one owner. `XboxCore` temporarily lends RAM and the device set to `CpuBus<'_, Devices>`. The CPU knows only `Bus`. The memory crate forwards device operations to `Mmio` implemented in core. A device receiving an MMIO write latches registers and queues work. After the CPU borrow ends, core lends `&mut XboxMemory` to the DMA consumer. A kernel call likewise returns a typed `Effect`. No device owns another device, a back-pointer to the CPU, or a shared RAM mutex.
+
+The only process-wide lock protects Libretro's single session. The CLI can construct multiple independent machines. Keep instruction tables in CPU, hardware constants in devices, and frontend types in Libretro. Edit and test a leaf with `cargo test -p vektor-cpu`. Development builds use Cargo's incremental defaults. Thin LTO and single-unit code generation are release settings. Add shader compiler modules behind the NV2A boundary so CPU edits do not rebuild a graphics SDK.
+
+## 2. Host boundary
+
+The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API v1 entry points. Rust `repr(C)` declarations describe the ABI. The crate emits a `cdylib` and `staticlib`. On iOS select just the static target and link it into the frontend. On Android select the shared target using the NDK's AArch64 linker. Apple desktop, Windows and Linux use a dynamic core.
+
+- `retro_set_environment` registers no-content support and legacy core variables. `retro_init` obtains the logger. `retro_get_system_info` requests full UTF-8 paths for `xbe|iso|xiso`. This avoids copying a full disc through Libretro.
+- `retro_load_game(NULL)` starts the monitor. A valid path constructs a fresh machine before publishing a session. Reject a frontend that declines XRGB8888. Invalid content fails loading. A runtime guest fault freezes execution, logs once, shows the failing address and sends silent samples until reset.
+- `retro_get_system_av_info` advertises 640×480, 60 Hz, 48 kHz. The video callback borrows a native-endian `u32` surface until it returns. Batch audio counts stereo pairs. A sample callback handles frontends without batch support.
+- `SET_MEMORY_MAPS` publishes one system RAM descriptor at physical zero with a stable base and the actual 64 or 128 MiB size. `retro_get_memory_data/size(RETRO_MEMORY_SYSTEM_RAM)` expose the same bytes. The first 64 MiB are the retail view. This gives achievements clients a memory surface. Game identification and achievements support require separate validation.
+- Reset reloads the path, preserves the arena address and drops all derived state. Unload drops the session. Serialization returns size zero and failure until M5. Unsupported special loading and cheats have no effect.
+- Callbacks must obey the public ABI, including valid pointers and no concurrent modification of RAM. `try_lock` rejects recursive machine entry. `catch_unwind` fences mutable entry points. Constant-return and simple C-struct writes have no fallible Rust operations. Host aborts and invalid caller pointers cannot be recovered by a panic fence.
+
+**Safety and W^X.** Every crate outside Libretro forbids unsafe Rust. Only the adapter dereferences foreign pointers or invokes callbacks. There are no runtime code pages, executable heap allocations, mapping permission changes, guest function pointer casts, or native instruction emitters. Host GPU shader modules are submitted as data through the graphics API. Future raw host graphics calls belong to the Libretro boundary. Any future unsafe arena access or interpreter dispatch needs a documented invariant, a checked reference implementation, differential tests and profiling evidence. Safe offsets and enum dispatch remain the baseline.
+
+| Variable | Values | Effect and activation |
+|---|---|---|
+| `vektor_ram` | 64, 128 | Live option, requires reload. Resize arena, descriptor and page inventory together. |
+| `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. M2 reads the AV mode. |
+| `vektor_fast_fpu` | disabled, enabled | Planned M3. Choose software extended precision or host f64 at boot, record in replays. |
+| `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
+| `vektor_shader_cache` | enabled, disabled | Planned M4–M5. Enable persistent shader and pipeline storage independently of in-memory reuse. |
+| `vektor_dsp` | disabled, enabled | Planned M5. Select DSP path on reset. |
+
+Only working options are advertised. Unsupported hardware requests must be reported, never silently changed into successful guest work.
+
+## 3. Memory and coherence
+
+The [actual memory type](../crates/vektor-mem/src/lib.rs) contains a fixed `Box<[u8]>`, three tables of 1,048,576 entries and one 64-bit write generation per physical page. The hot lookup is `table[va >> 12] | (va & 4095)` after checking the sentinel. Each entry is the byte offset of a page in the arena, a compressed host address. This takes 12 MiB for all three tables on ARM64. Three raw pointer tables would take 24 MiB. `u32::MAX` forces a fault or device path. The implementation uses checked slices and little-endian loads. A direct-pointer specialization can derive `arena_base + offset` within the memory accessor if benchmarks justify it. Never store host pointers in state files.
+
+```rust
+pub trait Bus {
+    fn fetch8(&self, va: u32) -> GuestResult<u8>;
+    fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
+    fn read32(&mut self, va: u32) -> GuestResult<u32>;
+    fn write32(&mut self, va: u32, value: u32) -> GuestResult<()>;
+}
+```
+
+| Guest address | Current meaning |
+|---|---|
+| Low virtual pages | Identity mappings for loaded image and stack. Null page and stack guard unmapped. |
+| `0x8000_0000 + pa` | Kernel RAM alias over installed physical memory. Data accesses use RAM. Control transfers to reserved ordinal addresses trap before fetch. |
+| `0xFD00_0000..0xFDFF_FFFF` | NV2A. PCRTC start, interrupt and interrupt-enable implemented. |
+| `0xFE80_0000..0xFE87_FFFF` | APU aperture, routed and currently faults. |
+| `0xFEC0_0000..0xFEC0_0FFF` | First OHCI register page, routed and currently faults. |
+
+A crossing write validates both fragments before changing RAM. CPU stores, loader copies, kernel data writes and future DMA writes go through the same physical write path. The block stamp is `(mapping epoch, physical page, generation)`. An alias store invalidates code fetched through the original VA. A changed mapping invalidates translations even when physical bytes are identical. Future DMA must validate the entire transfer and split by page. Readback of host-rendered data also bumps the affected generations. Frontend RAM inspection is read-only under the descriptor contract.
+
+**Planned.** Separate virtual reservations from committed pages. Track frame reference counts, protection, cache policy, pin count and owner per physical frame. Implement reserve, commit, decommit, release and protect as checked transactions. Maintain coalescing free extents for contiguous allocations. Search for aligned runs in the inclusive physical low/high bounds, pin them, expose kernel aliases and translate `MmGetPhysicalAddress` through the same map. Reclaim only after in-flight GPU/audio references retire. For dynamic sections merge permissions at shared page boundaries and recompute them on unload. Devices use physical addresses, never low-VA identity assumptions. Route privileged segment and paging state through a translation epoch on transitions.
+
+## 4. Boot and storage
+
+1. [Open the content](../crates/vektor-loader/src/lib.rs) as a regular XBE, a loose directory with a case-insensitive `default.xbe`, or a seekable disc. Limit the executable to 128 MiB. Probe an extracted partition at byte zero and an original Xbox game partition at `0x1830_0000`. Read sector 32 in 2,048-byte units. Check both `MICROSOFT*XBOX*MEDIA` markers at offsets 0 and `0x7EC`.
+2. Validate root table sector and byte length at `+0x14/+0x18`. Walk directory nodes iteratively with a visited set and a 256 KiB root cap. Left/right offsets are 16-bit DWORD indices relative to the table. File sector and length are 32-bit fields at `+4/+8`. Attributes and name length occupy bytes 12 and 13. Read only a validated file extent. A generic ISO9660 image is outside this format.
+3. Check `XBEH`, image base, header span, image span and the array of 56-byte section descriptors. Use checked VA-to-header subtraction for `0x118` certificate and `0x120` section pointers. Decode the title ID and up to 40 UTF-16 title characters. Bound the TLS directory at `0x12C` to 24 initialized bytes. Capture template, index, callback address, zero fill and alignment. TLS thread creation is planned for M2.
+4. Pair the encoded entry at `0x128` with the import-table field at `0x158`. Retail XOR masks are `A8FC57AB / 5B6D40B6`. Debug masks are `94859D4B / EFB1F152`. Accept an executable entry and an aligned in-section thunk table or decoded zero. Validate each raw and virtual extent, sort sections, reject overlaps and zero-fill tails by installing into fresh RAM. The initial loader eagerly maps sections. Certificate parsing makes no signature authenticity claim.
+5. Bound the zero-terminated import walk to its section and 4,096 slots. Resolve high-bit ordinal tokens, reserve the stack from the top of RAM, leave a guard page and publish the initial thread. There is no execution of guest kernel bytes. Failure discards the new machine.
+6. **Planned M2.** Build a process and per-thread KPCR/TLS view, populate FS-relative thread structures, copy TLS templates with requested alignment, write the index and enter initialization callbacks in guest context. Keep dynamic section references with `XeLoadSection` and `XeUnloadSection`. Verify thread startup and return conventions against small independent guests.
+
+### Virtual storage contract, planned M2
+
+Obtain `GET_SAVE_DIRECTORY` and `GET_SYSTEM_DIRECTORY` at load. Copy the returned paths immediately. The CLI takes explicit equivalent roots. Use the numeric certificate title ID as eight uppercase hex digits. For anonymous homebrew, derive a stable content-specific ID. Never use the display title as a host path.
+
+| Guest mount | Backing and lifetime |
+|---|---|
+| `D:`, `\Device\CdRom0` | Read-only XDVDFS view or loose-content root. Maintain an open disc handle for later reads. |
+| `T:` | `<save>/vektor/TDATA/<id>/`, persistent title data |
+| `U:` | `<save>/vektor/UDATA/<id>/`, persistent user saves |
+| `X:`, `Y:`, `Z:` | `<save>/vektor/cache/<volume>/`, bounded scratch with deterministic eviction |
+| Machine settings | `<system>/vektor/` for optional configuration, with writable overrides in `<save>/vektor/` |
+
+Resolve ANSI counted strings and object-directory handles first. Normalize separators, fold ASCII case, reject NULs, parent traversal, host prefixes, symlinks, reparse points and ambiguous case collisions. Constrain final opens to the mount root, including rename targets. Missing write roots produce a guest I/O error. Do not fall back to the process working directory. Use atomic replacement for settings. Model guest file offsets, access, sharing and completion independently of host file handles.
+
+## 5. Interpreter
+
+[CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs)
+
+The runnable implementation is a protected-mode, flat-address integer subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 32-bit MOV, LEA, stack operations, arithmetic, XOR, CMP, TEST, INC/DEC, NOP, CALL, RET, JMP and short/near conditional branches. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
+
+```rust
+// Abbreviated private layouts. The linked modules are the compiled contracts.
+struct X86Cpu { eip: u32, gpr: [u32; 8], flags: LazyFlags }
+struct LazyFlags { bits: u32, pending: Option<Pending> }
+struct Pending { kind: Kind, a: u32, b: u32, r: u32 }
+struct Address { base: u8, index: u8, shift: u8, disp: u32 }
+struct MicroOp { op: Op, dst: Source, src: Source, next: u32 }
+struct DecodedBlock {
+    start: u32, last: u32, stamps: [CodeStamp; 2], ops: Box<[MicroOp]>,
+}
+struct BlockCache {
+    blocks: Vec<Option<DecodedBlock>>, imports: Vec<(u32, u16)>, decodes: u64,
+}
+```
+
+**Decode once.** A 2,048-slot direct-mapped cache compares full EIP and page stamps on every lookup. Each block holds up to 32 fixed-size micro-ops. Decode ModR/M and SIB into base, index, shift and sign-extended displacement. Register 8 denotes absent. LEA computes a wrapping 32-bit address without a read. Terminate on control flow, potential stores including pushes, or the first instruction that ends on another page. Stamp both ends of a crossing instruction. Speculative failure after a valid prefix of instructions ends the block. Report the failure only when execution reaches it.
+
+**Execute.** `X86Cpu::run(bus, cache, budget)` returns retired instructions and `Exit::Budget` or `Exit::Kernel(n)`. The hot loop first checks the reserved kernel control range, obtains a valid block, executes its slice using a Rust enum match and checks the exact budget after each retirement. Instructions commit EIP after successful effects. A store always returns through cache validation before the next instruction. The caller releases the bus borrow, accounts time and dispatches any guest call. No host-stack recursion is used for guest calls or block transitions.
+
+**Flags.** Record the last operation, both inputs and the 32-bit result. Materialize CF, PF, AF, ZF, SF and OF at a reader such as Jcc. Compute parity on the low byte, use unsigned carry/borrow for CF and sign-bit tests for OF. INC/DEC preserve CF. Expand the pending record with operand width and a write mask before supporting partial flag writers, shifts and ADC/SBB. PUSHF, LAHF, exception entry and debugger reads must see fully materialized bits. Ignore architecturally undefined bits in conformance masks.
+
+**Linking.** A `CALL [disp32]` at a linked import receives `Op::Import(n)` at decode. Read the current slot, push the guest return address and trap if the value is unchanged. A patched target executes normally. Indirect calls and tail jumps also trap on EIP in `0x8000_0001..=0x8000_0176`. A data slot contains an address, never an HLE code token.
+
+**Planned M3.** Store two successor handles per hot block, each with cache slot, slot epoch, expected EIP and code stamps. Revalidate all fields before following a handle. On eviction, mode switch, page remapping or dirty code, fall through to normal lookup. Store no references into a movable cache. Any store optimization that continues inside a block must test overlap with both code pages immediately. Always check the event deadline on a chained back edge.
+
+### Completing the Pentium III
+
+| State | Planned semantics and checks |
+|---|---|
+| Protected IA-32 | Add 8/16-bit aliases including AH, prefixes, FS/GS and segment caches, CPL, control/debug registers, IDT/GDT, CPUID model, TSC, atomic operations, interrupts and restartable faults. Enforce the 15-byte instruction limit. Split REP into interruptible iterations, updating ECX and string pointers after successful elements. Preserve the instruction start EIP for restart. |
+| x87 | Eight 80-bit registers with explicit significand and sign/exponent, TOP, tag word, control and status, last opcode and pointers. Implement integer guard/round/sticky arithmetic with selectable precision and all four rounding directions. Handle denormals, NaNs, masked exceptions, unmasked pending exceptions and stack faults. Fast f64 is opt-in and may round differently. Store canonical 80-bit bytes at memory and state boundaries. |
+| MMX | Alias the low 64 bits of the eight physical x87 slots. Apply the MMX tag transition and restore empty tags on EMMS. Check packed overflow, saturation, lane order and shift counts. |
+| SSE1 | Eight 128-bit XMM registers plus MXCSR. Preserve upper lanes for scalar operations where specified. Validate aligned MOVAPS before access. Implement exception masks, rounding, flush-to-zero and NaN selection in the guest model. Gate features on the emulated CPUID. Do not expose SSE2. |
+
+Use scalar integer and floating-point reference paths first. Validate rounding and exceptions independently of host FP state. Avoid host compiler contraction or architecture-dependent approximations in deterministic mode.
+
+## 6. Kernel
+
+The [kernel crate](../crates/vektor-kernel/src/lib.rs) implements `KernelState { scheduler, cycles, free, limit }` and `ThreadScheduler { queue: VecDeque<Thread> }`. Each runnable record carries ID, priority, IRQL, CPU and an absolute wake cycle. Boot starts one thread. The scheduler scans for the highest ready priority and preserves FIFO order among ties. A relative delay converts negative 100 ns units to cycles with upward rounding. Idle time advances to the next wake or frame edge.
+
+The `exports!` macro builds a constant ordinal-indexed array of optional signatures sized `0x177`, including reserved slot zero. The range accommodates build differences around the roughly 366 known exports. The table is sparse. Unknown functions fail with their ordinal. Known unsupported data imports fail at link time.
+
+```rust
+exports! {
+    3   => AvSetDisplayMode(Stdcall, 6),
+    126 => KeQueryPerformanceCounter(Stdcall, 0),
+    166 => MmAllocateContiguousMemoryEx(Stdcall, 5),
+}
+```
+
+| Live ordinal | Behavior and current limits |
+|---|---|
+| 3 | Return a display effect with format, pitch and physical address. Fixed 640×480 mode. |
+| 49 | Stop on HalReturnToFirmware, retain the last frame. |
+| 99, 103, 238 | Relative non-alertable delay, current IRQL, yield. |
+| 126, 127, 156 | Counter and frequency at 3,375,000 Hz, millisecond tick data at kernel alias + `0x800`. |
+| 165, 166, 173 | Bounded forward-only contiguous allocator, alignment and range checks, VA-to-physical lookup. No reclamation yet. |
+
+**Call discipline.** Read the return address at ESP and preflight stack arguments using checked addresses. For stdcall pop the return address and argument words. For cdecl pop only the return address. For fastcall consume eligible leading DWORDs in ECX and EDX, then pop remaining stack arguments and return address. Marshal 64-bit returns in EDX:EAX. Retain the raw `u32` for NTSTATUS and interpret success by signed comparison. All live functions use stdcall. Future signatures must distinguish argument widths, fastcall eligibility, input/output buffer lengths, optional pointers, guest handles and data exports. Validate every touched page and alignment before committing state. Convert ordinary bad application pointers into the specified guest status or exception. An unimplemented service remains a visible emulator fault.
+
+### Planned kernel services
+
+- **Threads and synchronization.** `PsCreateSystemThreadEx` allocates guarded stacks, TLS and a guest startup frame. Use 32 priority queues plus a ready bitmap. Track Running, Ready, Waiting, Suspended and Terminated. Wait blocks record object IDs, wait-any/all, alertability, timeout and a cancellation generation. Consume auto-reset events, semaphore counts and mutant recursion atomically. Release abandoned mutants on termination. Critical sections use guest-visible ownership plus a contention wait queue.
+- **Interrupts and timers.** Order events by cycle, source priority and insertion sequence. Retain pending IRQs while masked. Deliver ISRs at their device IRQL, DPCs at DISPATCH_LEVEL, and eligible APCs at APC_LEVEL or below. Defer dispatch while above the scheduling threshold. Kernel callbacks enter guest code via a saved continuation. Convert absolute deadlines against a configured virtual epoch. Tick, interrupt time, performance counter and system time all derive from the same clock.
+- **Objects and I/O.** Use typed, generation-tagged handles with independent reference counts. Normalize paths through the mount contract. Implement `NtCreateFile`, `NtReadFile`, `NtWriteFile` and `NtDeviceIoControlFile` with validated OBJECT_ATTRIBUTES, IO_STATUS_BLOCK and output buffers. Synchronous operations block the guest thread. Asynchronous submissions return STATUS_PENDING and complete at an ordered guest event, writing status and transferred bytes before signaling events or APCs. Stage host I/O separately. If data is late, pause wall-clock progress at the due event.
+- **AV, hardware and settings.** Feed `AvSetDisplayMode` and `AvSendTVEncoderOption` into one PCRTC/encoder model. Deliver vblank through the interrupt controller. Store synthetic EEPROM configuration for region, language and widescreen. Keep a versioned settings image with explicit defaults. Implement required `Hal*`, `Xe*` and `Xc*` services using documented behavior and public interoperability vectors. Do not ship console secrets or firmware.
+- **State persistence.** At a frame barrier drain pending readbacks, serialize RAM and maps, CPU contexts, scheduler queues with sequence numbers, clocks and remainders, object identities, pending guest I/O, audio phases, XID reports and device registers. Version the format with content identity and configuration. Validate lengths and references before replacing the machine. Reopen eligible files beneath their original mount. Discard decoded blocks, native pointers, OS handles and GPU objects. Rebuild them lazily.
+
+## 7. NV2A and presentation
+
+### Stage 1 · working software scanout
+
+[Nv2aState](../crates/vektor-nv2a/src/lib.rs) owns the PCRTC start, byte pitch, interrupt latch, mask, elapsed GPU ticks and a packet decoder. `AvSetDisplayMode` accepts linear A8R8G8B8 and X8R8G8B8. `0xFD60_0800` sets the physical scanout start. Use 64-bit arithmetic to check the final row against RAM before copying. Skip pitch padding, convert little-endian words and clear alpha. Vblank sets bit 0 at `0xFD60_0100`. Writes acknowledge asserted bits. `0xFD60_0140` gates the IRQ line. The latch works today. Guest ISR delivery is planned.
+
+### Stage 2 · DMA and state, planned except where noted
+
+1. **PFIFO.** Model DMA object base, limit, GET, PUT, channel, subroutine return, error status and CACHE1 occupancy. Snapshot PUT at a service boundary. Validate alignment and bounds before reading a little-endian word from physical RAM. Set a per-service word budget, charge GPU cycles and retain partial packets across slices. Jump/call targets are DMA offsets. Reject recursion without an available return slot. Detect nonprogressing chains and publish the error with channel and GET. Never execute an unbounded host loop.
+2. **Packet decoder.** The working `PfifoCommandProcessor::word` accepts incrementing and non-incrementing method packets. Decode bits 2–12 as the aligned method offset, 13–15 as subchannel, 18–28 as count and bit 30 as non-incrementing. A payload that resembles a header remains data. Unsupported control packets currently fault. M4 adds the DMA control walker before this decoder and an eight-subchannel RAMHT object binding table.
+3. **PGRAPH.** Method zero binds an object. Dispatch by class and method to Kelvin 3D, ContextSurfaces2D, Blit and Mem2Mem. Track DMA contexts, color/zeta offsets, pitch, format, clips, depth/stencil, culling, alpha/blend, fog, texture stages, constants, lighting, vertex arrays, inline vertices and program RAM. Make dirty masks independent for vertex fetch, dynamic state, surfaces, shaders and immutable pipelines. Snapshot at draw boundaries. Preserve clears, fences, semaphore writes and overlapped copies in submission order.
+4. **Primitives.** The tested quad helper maps `[a,b,c,d]` to `[a,b,c,a,c,d]`. Fans emit `[v0,vi,vi+1]`. Expand sprites into four corners using vertex pulling and per-instance size, then issue two triangles. Correct viewport origin, winding, provoking vertex and flat shading before backend submission. Large expansions may use compute. Geometry shader stages and geometry feature requirements are excluded on every platform.
+5. **Shaders.** Decode vertex program v1.1 into typed vector operations with source swizzles, relative constant addressing, simultaneous destinations, masks and output routing. Lower fixed-function transforms, lighting and texgen to the same vertex representation. Model texture shader dependencies, register combiner input mapping, signedness, dot/mux, stage bias/scale, clamp and final combiner explicitly. Emit SPIR-V for Vulkan and MSL for a Metal bridge. A WGSL emitter can share the validation IR. Compare each stage with a scalar Rust reference.
+6. **Surfaces.** Key resources by guest byte ranges, format, pitch, dimensions, mip, palette and page versions. For Morton textures interleave only coordinate bits present at each dimension. Decode DXT1/3/5 blocks at clipped edges, P8 with palette generations, paired YUY2 and A8R8G8B8. Track CPU-dirty, GPU-dirty and synchronized subresources. Before overlapping CPU reads, wait for the owning fence and read back dirty tiles into the arena. Before CPU writes, preserve untouched bytes and invalidate affected views. Resolve render-to-texture hazards before sampling. Avoid whole-RAM uploads.
+7. **Backend.** Register `RETRO_ENVIRONMENT_SET_HW_RENDER` and acquire the negotiated Vulkan interface only on context reset. Use frontend-owned device, queue, synchronization and image lifetime rules. Submit with appropriate layout transitions, hand off the image, then use the hardware frame sentinel. On Apple use Vulkan portability through MoltenVK where the frontend provides Vulkan. Direct Metal requires an explicit compatible frontend bridge. Do not assume a standard Libretro Metal interface. Context destruction drops all device objects after pending work is safe. Retain software scanout for 2D when negotiation fails and report unsupported 3D explicitly.
+
+The compiled abstraction is deliberately small. PGRAPH will emit validated draws with owned snapshot lifetimes. A backend that queues work copies borrowed slices before returning.
+
+```rust
+pub trait RendererBackend {
+    fn submit(&mut self, draw: Draw<'_>) -> GuestResult<()>;
+    fn flush(&mut self, memory: &mut XboxMemory) -> GuestResult<()>;
+    fn context_lost(&mut self);
+}
+```
+
+Persistent pipeline keys include normalized instructions, combiner state, vertex layout, RT/depth formats, feature flags, translator version, backend, device identity and driver cache UUID. Exclude runtime constants. Validate full keys, lengths and version before reuse. Write bounded temporary files and atomically replace entries. An invalid cache is disposable. A missing pipeline can stall host presentation or use a verified equivalent path. Never skip a guest draw because compilation is late.
+
+## 8. MCPX audio and XID
+
+**Current audio.** [Mixer](../crates/vektor-apu/src/lib.rs) accepts owned mono S16 PCM buffers. Each voice has a phase in units of 1/48,000 input samples, a source rate and two Q1.15 gains. Increment phase by source Hz per output sample. Interpolate adjacent samples using the fractional remainder, accumulate into wide integers and saturate once after mixing. One frame returns 800 stereo pairs. Guest voice programming is pending, so guest runs currently output silence.
+
+**Planned Stage 1.** Model MCPX voice descriptors, format, bookends, loop points and envelope state. Validate sample ranges and enqueue changes at a specific emulated sample index. Decode unsigned PCM8, signed PCM16 and Xbox ADPCM. For ADPCM retain per-channel predictor and index, clamp after each nibble and account for the Xbox block layout. Verify loop restart with mono and stereo reference vectors. Downmix hardware mix bins, apply listener-relative attenuation, panning and Doppler pitch, then resample into the same accumulator. Guest DMA completion interrupts follow consumed samples, independently of audio callback backpressure. Use a bounded output queue for short frontend writes.
+
+**Planned Stage 2.** Keep separate global and encode processor DSP56300 contexts with 24-bit words, accumulator guard bits, X/Y/P memory spaces, DMA mailboxes and cycle budgets. An option selects interpreted DSP execution on reset. Route mix bins to the GP and EP in fixed sample batches. Preserve program counters, delays, phase and effects memory in state files. No proprietary DSP image is distributed.
+
+**Input.** Poll once per frame, snapshot four ports and [pack XID reports](../crates/vektor-common/src/lib.rs). The monitor shows port 1. Each 20-byte report starts with type zero and length 20. Bytes 2–3 hold digital controls, 4–11 hold pressures, 12–19 hold signed little-endian axes. Saturating inversion maps RetroPad down-positive Y to Xbox up-positive Y.
+
+| RetroPad | XID |
+|---|---|
+| Up, Down, Left, Right, Start, Select, L3, R3 | Digital bits 0–7, Select maps to Back |
+| A, B, X, Y | Corresponding pressure bytes, 0 or 255 |
+| L1, R1 | Black, White |
+| L2, R2 | Analog trigger pressure, digital full-scale fallback |
+| Left and right analog pairs | LX, LY, RX, RY |
+
+**Planned.** Feed the same immutable report to HLE controller reads and OHCI interrupt IN transfers. Walk OHCI HCCA, endpoint and transfer descriptors through physical RAM with bounds, visited-node limits and frame deadlines. Complete descriptor, enumeration and configuration requests, update condition codes, queue the done list and raise the host-controller interrupt. Decode XID OUT motor amplitudes into `GET_RUMBLE_INTERFACE` strong and weak levels. Clear motors on disconnect, reset or unload.
+
+## 9. One frame at 60 Hz
+
+The [machine](../crates/vektor-core/src/lib.rs) has four states. No-content load selects Monitor. XBE load selects Running. Firmware exit selects Halted and keeps scanout alive. Faulted preserves the first failing guest state. Reset returns to the original load mode. Unload removes the entire session.
+
+| Order | Current behavior | Extension point |
+|---|---|---|
+| 1 | Check frontend variables, call input poll once, sample pads and freeze XID bytes. | Deliver scheduled input changes at the next USB polling boundary. |
+| 2 | Advance fractional clocks with integer division. First frame budgets 12,216,666 CPU and 3,883,333 GPU ticks. Carry both remainders. | Add fixed-ratio USB, timer, GP and EP clocks to the event queue. |
+| 3 | Select the highest-priority ready thread. Cap a slice at 4,096 instructions and the next wake or frame deadline. If idle, jump to the next event. | Bound slices by DMA visibility, interrupts, quantum and debugger stops too. |
+| 4 | Execute cached blocks. Charge four synthetic cycles per instruction and up to 32 per kernel transition, bounded by the frame edge. Update tick memory, handle kernel effects and requeue runnable threads. | Calibrate costs per instruction class. At safe points deliver eligible ISR, DPC and APC work, then preempt or resume. |
+| 5 | Advance remaining time, latch PCRTC vblank and update its interrupt line. | Before vblank, drain due PFIFO words, submit PGRAPH draws and resolve scanout dependencies. Flush earlier on GET polling, semaphores and resource hazards. Queue vblank ISR for the next eligible CPU boundary. |
+| 6 | Produce 800 stereo frames and copy validated framebuffer rows or draw the monitor. | Move voice/DSP work to sub-frame deadlines and sample the latched display surface. |
+| 7 | Deliver audio, then one frame at 2,560 bytes per row. Increment the machine frame count on a successful step. | Hardware presentation uses the negotiated image and frontend fences. |
+
+The timing model is deterministic and approximate. A three-frame CPU sequence is 12,216,666, 12,216,667, 12,216,667. At 60 calls it totals 733,000,000 cycles and 48,000 audio pairs. Guest time has no dependency on wall clock, host callback duration or battery state. Recording the same input and settings must reproduce guest-visible results. Future event ties use `(deadline, device priority, insertion sequence)`. Never use hash iteration order to arbitrate simultaneous events.
+
+## 10. Five performance risks on ARM64
+
+A 60 Hz host frame allows 16.67 ms. At four modeled ticks per operation the current upper bound is roughly 3.05 million operations per busy frame. A hypothetical 3 GHz host core has only about 16 host cycles per operation before GPU submission, memory and audio. This is a sizing estimate. The probe halts early and cannot establish real-time game performance.
+
+| Rank | Risk | Measure | Mitigation and correctness gate |
+|---|---|---|---|
+| 1 | Variable-length decode, branch dispatch and address generation | Decodes per thousand retired instructions, cache conflicts, operations per block, branch misses | Keep fixed-width ops, predecode ModR/M and SIB, separate cold paths. Evaluate two-way indexing and guarded successor links. Compare with single-step traces under alias stores and remaps. |
+| 2 | EFLAGS and frequent status dependencies | Materializations per thousand operations, partial-flag chains, branch cost | Track pending operands, compute the requested flag subset, fuse CMP/Jcc only when later flag reads still work. Differential-test carry and overflow around width boundaries. |
+| 3 | x87 stack, precision conversions and MMX aliasing | Time in FP helpers, extended operations, slow-path counts, rounding divergences | Preserve tagged canonical registers. Inline common normalized cases. Offer fast f64 explicitly. Validate exact and fast modes separately with exception-sensitive vectors. |
+| 4 | Unified-RAM hazards, texture unswizzle and render-to-texture copies | Bytes uploaded/read back, dirty tiles, fence wait p95, repeated conversions | Track generations and overlaps. Reuse decoded tiles, batch texture conversions, wait only for conflicting ranges. Verify byte-exact CPU reads after GPU writes and partial updates. |
+| 5 | Shader translation and pipeline creation on mobile drivers | Unique keys per scene, cold compile p95/p99, persistent hits, longest frame | Normalize immutable state, cache validated IR and device pipelines, prewarm previous keys, compile independent jobs asynchronously. Maintain draw order and image equivalence with cold cache. |
+
+Measure release builds on physical ARM64 devices, including sustained runs after thermal stabilization. Record model, OS, graphics driver, scale, FPU mode, cold/warm cache and guest revision. Separate CPU, host submit, fence wait and presentation time. Report median, p95, p99, missed deadlines and peak resident memory. Optimize the largest measured cost without changing the deterministic reference result.
+
+## 11. Milestones and exit criteria
+
+| Milestone | Scope and acceptance gate | Current evidence |
+|---|---|---|
+| M0 | Ten-crate build, both library forms, headless execution, RetroArch no-content monitor at 640×480 with input and audio callbacks. | Linux RetroArch smoke and Rust lifecycle tests pass. Device runs on other operating systems remain open. |
+| M1 | 64/128 MiB bus, XBE and XISO, ordinal linker, decoded integer blocks. Require matching loose, directory and disc boot fingerprints, precise unsupported-op errors and page invalidation. | Synthetic color-band guest passes. Dynamic section loading, broader ISA coverage and independent guest validation remain. |
+| M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Single startup thread, basic scheduler, limited services and linear scanout available. NXDK gate open. |
+| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Initial lazy flags, XID report packing and standalone PCM mixing available. |
+| M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Packet parser, quad expansion and backend interface only. |
+| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | Future. Gate on reproducible per-title traces, save/load replay and performance reports on actual devices. |
+
+## 12. Verification and debugging
+
+The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, checks formatting and Clippy, exercises the synthetic guest in release mode and defines separate iOS and Android library jobs. Only original generated guest bytes are used in default checks. The [CLI](../crates/vektor-cli/src/main.rs) returns failure for invalid content, guest faults or an unexpected frame fingerprint.
+
+**Current regression gates**
+
+- Check both XOR mask pairs, malformed header pointers, truncated files, mixed-case XDVDFS lookup, a directory cycle and a bad second volume signature. Validate all eight output bands and the guest termination state in [boot tests](../crates/vektor-core/tests/boot.rs).
+- Check unaligned cross-page transactions, protected writes, kernel aliases, code spanning a page, exact fault EIP, SIB addressing, rebound imports, lazy carry, scheduler ties, delay ordering, allocation and guest stack cleanup.
+- Check incrementing and non-incrementing method packets, malformed headers, quad winding, vblank acknowledgement, audio clipping and interpolation, XID polarity and the Libretro load/run/reset/unload sequence. Verify the system RAM pointer survives reset.
+- The final frame fingerprint is FNV-1a over each XRGB pixel's four little-endian bytes, including the cleared high byte. The trusted synthetic probe result is `9db0e3fddeebc725`. The fingerprint is a regression check. The pixel assertions provide the independent oracle.
+
+**Planned independent validation**
+
+| Domain | Method and failure artifact |
+|---|---|
+| IA-32 | Import licensed SingleStepTests cases for matching CPU generations. Translate input memory, registers and defined flag masks into a Rust fixture. Run exactly one instruction and compare touched bytes, registers, exception vector, error code and EIP. Supplement older-generation coverage with independently captured Pentium III vectors. Save the smallest failing state and opcode. |
+| x87/MMX/SSE1 | Capture pre/post FXSAVE and guest memory on suitable hardware. Exercise all rounding modes, signed zero, denormals, infinities, NaNs, masked exceptions, MMX/EMMS transitions and alignment faults. Compare exact mode bitwise where defined. Record ULP deltas separately for optional fast mode. |
+| Cache and bus | Run the same deterministic instruction traces in decode-every-step and cached modes. Mutate code through low and kernel aliases, DMA and dynamic section loads. Vary frame budgets across an instruction boundary. Compare architectural state at each retirement. |
+| Loader and filesystem | Generate bounded malformed images and mutate extents, counts, offsets, TLS, import terminators and directory links. Test sparse multi-GB discs with a seekable fixture. Require an error without a panic, host path escape or partially published session. |
+| Kernel | Run redistributable Xbox Kernel Test Suite cases for each implemented ordinal and compare to hardware traces. Check convention, return width, ESP, nonvolatile registers, NTSTATUS, out parameters and wake ordering. Publish a per-build ordinal coverage matrix with explicit gaps. |
+| NV2A | Feed captured or synthetic streams in every packet split position. Compare GET advancement, subchannel binding, register deltas, DMA side effects and normalized draws. Use exact flat-color images and bounded per-channel errors for filtered output. Save the first divergent method, state and image. |
+| Audio and input | Compare PCM impulse, ADPCM predictor, loop, saturation and resampling vectors. Replay time-stamped pad states and assert interrupt reports, rumble output and disconnect behavior. |
+| Homebrew | Pin an independently built, redistributable NXDK guest and its expected hardware frame. Record source revision, build recipe, license and content digest. Run loose and XISO forms with fixed settings via `vektor PATH --frames 180 --expect-video HEX` under a host timeout. Require progress markers, nonblank pixels and matching memory/audio traces. Save logs and frame captures on failure. The synthetic probe cannot satisfy this gate. |
+| Platform | On Linux, Windows, Apple Silicon, iOS and Android ARM64, run a real frontend lifecycle, verify symbol availability, no runtime executable mappings by the core, reset and context loss, and clean unload. Cross-target checking alone provides no runtime result. |
+
+For deterministic debugging, extend the CLI with a fixed-size ring of `(cycle, thread, EIP, opcode, writes, ordinal, effect)` records and a machine-state checksum at frame boundaries. Dump the ring on first failure. Include initial clock epoch, content identity, configuration, input history and build ID. Retain frame numbers in CI and bisect against the first divergent checkpoint.
+
+## Public interface references
+
+Clean-room work uses public format descriptions, hardware observations and ABI specifications. Keep vendor source, SDK code, emulator implementations, retail binaries, ROMs, keys and proprietary test assets out of the tree.
+
+- [XboxDevWiki XBE format](https://xboxdevwiki.net/Xbe), [XDVDFS](https://xboxdevwiki.net/XDVDFS), [kernel ordinals](https://xboxdevwiki.net/Kernel), [NV2A](https://xboxdevwiki.net/NV2A).
+- [Libretro API header](https://github.com/libretro/libretro-common/blob/master/include/libretro.h) and [Vulkan integration interface](https://github.com/libretro/RetroArch/blob/master/libretro-common/include/libretro_vulkan.h).
+- [Intel architecture manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), [SingleStepTests](https://github.com/SingleStepTests), [NXDK](https://github.com/XboxDev/nxdk).

@@ -1,0 +1,12 @@
+/target/
+*.profraw
+.DS_Store
+# Keep user-supplied Xbox data and local output out of Git.
+/content/
+/saves/
+*.xbe
+*.iso
+*.xiso
+*.bin
+*.qcow2
+*.ppm

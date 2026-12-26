@@ -1,0 +1,41 @@
+name: Vektor
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +stable test --workspace --locked
+      - run: cargo +stable build --release --workspace --locked
+      - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
+      - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
+      - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-apple-ios
+      - run: cargo rustc --release --locked -p vektor-libretro --target aarch64-apple-ios --crate-type staticlib
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-linux-android
+      - name: Build ARM64 shared library using the runner NDK
+        run: |
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          cargo rustc --release --locked -p vektor-libretro --target aarch64-linux-android --crate-type cdylib

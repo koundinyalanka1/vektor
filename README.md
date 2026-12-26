@@ -1,0 +1,76 @@
+# Vektor
+
+Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro, written from scratch in Rust. It uses a decoded x86 interpreter, high-level Xbox kernel services and software framebuffer scanout. It needs no BIOS, MCPX dump or virtual hard disk.
+
+**What runs today** · The controller monitor and an original test executable that paints eight color bands. The probe takes the same path as a loaded title, including instruction decode, kernel calls, RAM writes and display scanout. Its XBE and XISO forms produce identical frames.
+
+**Compatibility** · The interpreter and kernel cover a small subset. General NXDK homebrew and retail games are unsupported. Guest sound, full XID/OHCI, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+
+![Vektor running the 640 by 480 RetroPad monitor in RetroArch](docs/monitor.png)
+
+## Run the test guest
+
+Install Rust 1.85 or newer with Cargo and the native linker for your host. The ten crates use only Rust's standard library and each other.
+
+```sh
+cargo run --release -p vektor-cli -- --probe --expect-video 9db0e3fddeebc725
+```
+
+A successful run prints `state=Halted`. The test guest deliberately calls `HalReturnToFirmware` after writing the last pixel. To exercise the file loaders, create a new fixture and run it by path.
+
+```sh
+cargo run --release -p vektor-cli -- --make-probe target/probe.xbe
+cargo run --release -p vektor-cli -- --make-probe target/probe.xiso
+cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output target/frame.ppm
+```
+
+The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
+
+## Use RetroArch
+
+```sh
+cargo build --release -p vektor-libretro
+retroarch -L target/release/libvektor_libretro.so
+retroarch -L target/release/libvektor_libretro.so target/probe.xbe
+```
+
+The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. The core advertises a 64/128 MiB option that takes effect on content reload and live Auto/4:3/16:9 aspect selection.
+
+| Host | Cargo release output |
+|---|---|
+| Linux | `libvektor_libretro.so` |
+| Windows | `vektor_libretro.dll` |
+| macOS | `libvektor_libretro.dylib` |
+| Android ARM64 | `aarch64-linux-android/release/libvektor_libretro.so` under `target/` |
+| iOS ARM64 | `aarch64-apple-ios/release/libvektor_libretro.a` under `target/`, link into the frontend |
+
+For iOS, install the Rust target and select just the static library. A signed app and Apple tooling are needed for device deployment.
+
+```sh
+rustup target add aarch64-apple-ios
+cargo rustc --release -p vektor-libretro --target aarch64-apple-ios --crate-type staticlib
+```
+
+For Android, set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` to the NDK's `aarch64-linux-android26-clang` for your build host.
+
+```sh
+rustup target add aarch64-linux-android
+cargo rustc --release -p vektor-libretro --target aarch64-linux-android --crate-type cdylib
+```
+
+## Develop and verify
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+```
+
+Start with the [machine loop](crates/vektor-core/src/lib.rs), [test guest](crates/vektor-core/src/probe.rs) and [boot tests](crates/vektor-core/tests/boot.rs). The design guide covers [memory ownership](docs/architecture.md#3-memory-and-coherence), the [CPU](docs/architecture.md#5-interpreter), [kernel](docs/architecture.md#6-kernel), [NV2A](docs/architecture.md#7-nv2a-and-presentation), [frame schedule](docs/architecture.md#9-one-frame-at-60-hz) and [milestones M0–M5](docs/architecture.md#11-milestones-and-exit-criteria).
+
+Keep changes clean-room and JIT-free. Cite public hardware references or reproducible observations for new behavior and include a regression test. Do not submit proprietary SDK code, firmware, games or keys.
+
+## License
+
+[Apache License 2.0](LICENSE). Vektor is an independent project and has no affiliation with Microsoft, NVIDIA or the Libretro project.

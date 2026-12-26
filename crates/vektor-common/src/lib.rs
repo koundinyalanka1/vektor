@@ -1,0 +1,135 @@
+//! Value types at the boundaries between the guest, devices and frontend.
+#![forbid(unsafe_code)]
+
+pub const WIDTH: usize = 640;
+pub const HEIGHT: usize = 480;
+pub const FPS: u64 = 60;
+pub const CPU_HZ: u64 = 733_000_000;
+pub const GPU_HZ: u64 = 233_000_000;
+pub const AUDIO_HZ: usize = 48_000;
+pub const AUDIO_FRAMES: usize = AUDIO_HZ / FPS as usize;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RamSize {
+    #[default]
+    Retail,
+    Debug,
+}
+impl RamSize {
+    pub fn bytes(self) -> usize {
+        (match self {
+            Self::Retail => 64,
+            Self::Debug => 128,
+        }) * 1024
+            * 1024
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Read(u32),
+    Write(u32),
+    Execute(u32),
+    Mmio(u32),
+    Instruction { eip: u32, opcode: u8 },
+    Ordinal(u16),
+    Display,
+    InvalidPacket(u32),
+    Unsupported(&'static str),
+}
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:x?}")
+    }
+}
+impl std::error::Error for Fault {}
+pub type GuestResult<T> = Result<T, Fault>;
+
+/// Aliases must change stamps together. A remap must also change the stamp.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CodeStamp {
+    pub mapping: u64,
+    pub page: u32,
+    pub generation: u64,
+}
+
+pub trait Bus {
+    fn fetch8(&self, va: u32) -> GuestResult<u8>;
+    fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
+    fn read32(&mut self, va: u32) -> GuestResult<u32>;
+    fn write32(&mut self, va: u32, value: u32) -> GuestResult<()>;
+}
+
+/// Button bits follow RETRO_DEVICE_ID_JOYPAD_*. Axes are LX, LY, RX, RY.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Pad {
+    pub buttons: u16,
+    pub axes: [i16; 4],
+    pub triggers: [u8; 2],
+}
+impl Pad {
+    pub fn down(self, id: u8) -> bool {
+        id < 16 && self.buttons & (1 << id) != 0
+    }
+    /// Original Xbox 20-byte interrupt IN report. XID Y is positive up.
+    pub fn xid(self) -> [u8; 20] {
+        let mut out = [0; 20];
+        out[1] = 20;
+        for (bit, id) in [4, 5, 6, 7, 3, 2, 14, 15].into_iter().enumerate() {
+            out[2] |= (self.down(id) as u8) << bit;
+        }
+        for (i, id) in [8, 0, 9, 1, 10, 11].into_iter().enumerate() {
+            out[4 + i] = if self.down(id) { 255 } else { 0 };
+        }
+        for i in 0..2 {
+            out[10 + i] = if self.triggers[i] == 0 && self.down(12 + i as u8) {
+                255
+            } else {
+                self.triggers[i]
+            };
+        }
+        for (i, v) in self.axes.into_iter().enumerate() {
+            let y = if i % 2 == 1 { v.saturating_neg() } else { v };
+            out[12 + 2 * i..14 + 2 * i].copy_from_slice(&y.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Preserve the fractional cycles instead of losing a tick every few frames.
+#[derive(Default)]
+pub struct Clock(u64);
+impl Clock {
+    pub fn frame(&mut self, frequency: u64) -> u64 {
+        self.0 += frequency;
+        let elapsed = self.0 / FPS;
+        self.0 %= FPS;
+        elapsed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn second_is_exact() {
+        for hz in [CPU_HZ, GPU_HZ] {
+            let mut c = Clock::default();
+            assert_eq!((0..60).map(|_| c.frame(hz)).sum::<u64>(), hz);
+        }
+    }
+    #[test]
+    fn xid_direction_and_pressure() {
+        let pad = Pad {
+            buttons: (1 << 4) | (1 << 8) | (1 << 10) | (1 << 12),
+            axes: [0, i16::MIN, 0, 0],
+            triggers: [0, 42],
+        };
+        assert_eq!(
+            pad.xid(),
+            [
+                0, 20, 1, 0, 255, 0, 0, 0, 255, 0, 255, 42, 0, 0, 255, 127, 0, 0, 0, 0
+            ]
+        );
+    }
+}
