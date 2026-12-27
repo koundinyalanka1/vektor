@@ -4,6 +4,7 @@ use super::{ACCESS, INVALID, KernelState, NOT_SUPPORTED};
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;
 const MAGIC: &[u8; 8] = b"VKTCONF1";
+pub(super) const SMC_VIDEO_MODE: u8 = 6;
 const VIDEO: u32 = 0x00400100;
 const SMALL: u32 = 0xc0000023;
 const BINARY: u32 = 3;
@@ -205,7 +206,7 @@ impl KernelState {
                                 b
                             }
                             3 => 0x60,
-                            4 => 6,
+                            4 => SMC_VIDEO_MODE,
                             0x1b => state.scratch,
                             _ => return Ok(NOT_SUPPORTED),
                         }

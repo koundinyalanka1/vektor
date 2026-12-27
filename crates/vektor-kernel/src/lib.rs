@@ -4,6 +4,7 @@ mod apc;
 mod atomic;
 mod calendar;
 mod console;
+mod data;
 mod deferred;
 mod digest;
 mod memory;
@@ -23,11 +24,8 @@ use vektor_common::{CPU_HZ, Fault, GuestResult};
 use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
-const LAUNCH_PA: u32 = 0x804;
 const SYMLINK_TYPE: u32 = KERNEL + 0x920;
-const THREAD_TYPE_PA: u32 = 0x900;
 const TICK_PA: u32 = 0x800;
-const HARDWARE_PA: u32 = 0x810;
 const INTERRUPT_PA: u32 = 0x820;
 const SYSTEM_PA: u32 = 0x830;
 // Start at 2001-11-15 00:00 UTC on every cold boot. NT counts 100 ns from 1601.
@@ -281,78 +279,10 @@ exports! {
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
-        let address = match n {
-            120 => INTERRUPT_PA + KERNEL,
-            154 => {
-                publish_time(mem, SYSTEM_PA, BOOT_TIME)?;
-                SYSTEM_PA + KERNEL
-            }
-            156 => KERNEL + TICK_PA,
-            164 => {
-                // A cold launch has no handoff page. The export is the
-                // writable pointer variable, not the page it may name.
-                mem.write_phys(LAUNCH_PA, &[0; 4])?;
-                KERNEL + LAUNCH_PA
-            }
-            249 => {
-                mem.write_phys(SYMLINK_TYPE - KERNEL, &[0; 24])?;
-                mem.write_phys(SYMLINK_TYPE - KERNEL + 24, b"Symb")?;
-                SYMLINK_TYPE
-            }
-            259 => {
-                // Native HLE owns object lifetime. Guest code identifies the
-                // object type by this stable address, never a host pointer.
-                mem.write_phys(THREAD_TYPE_PA, &[0; 24])?;
-                mem.write_phys(THREAD_TYPE_PA + 24, b"Thre")?;
-                KERNEL + THREAD_TYPE_PA
-            }
-            // XboxHardwareInfo. A clear bit 0 selects direct USB0 ports.
-            322 => {
-                mem.write_phys(HARDWARE_PA, &[0; 8])?;
-                KERNEL + HARDWARE_PA
-            }
-            324 => {
-                // Synthetic retail version tuple, without any kernel binary.
-                mem.write_phys(
-                    0x850,
-                    [1u16, 0, 5838, 1].map(u16::to_le_bytes).as_flattened(),
-                )?;
-                KERNEL + 0x850
-            }
-            326 => {
-                let path = b"\\Device\\CdRom0\\default.xbe\0";
-                let size = path.len() as u32;
-                mem.write_phys(
-                    0x860,
-                    [(size << 16) | (size - 1), KERNEL + 0x870]
-                        .map(u32::to_le_bytes)
-                        .as_flattened(),
-                )?;
-                mem.write_phys(0x870, path)?;
-                KERNEL + 0x860
-            }
-            // Do not make data imports point at function sentinels.
-            16
-            | 22
-            | 30
-            | 31
-            | 40..=42
-            | 64
-            | 70
-            | 71
-            | 88
-            | 89
-            | 102
-            | 157
-            | 162
-            | 240
-            | 245
-            | 321
-            | 323
-            | 325
-            | 353..=357 => return Err(Fault::Ordinal(n)),
-            1..=0x176 => KERNEL | n as u32,
-            _ => return Err(Fault::Ordinal(n)),
+        let address = match data::lookup(n) {
+            Some((_, value)) => value.install(mem)?.ok_or(Fault::Ordinal(n))?,
+            None if (1..=0x176).contains(&n) => KERNEL | n as u32,
+            None => return Err(Fault::Ordinal(n)),
         };
         mem.write_phys(mem.physical(va)?, &address.to_le_bytes())?;
     }

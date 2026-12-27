@@ -2,7 +2,7 @@
 //! registration order, but the host never follows guest-supplied links.
 use super::*;
 const LIMIT: usize = 256;
-const HEAD: u32 = KERNEL + 0x930;
+const HEAD: u32 = KERNEL + 0x940;
 
 #[derive(Default)]
 pub(crate) struct Shutdown {
