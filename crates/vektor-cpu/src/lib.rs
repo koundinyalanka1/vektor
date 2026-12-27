@@ -693,6 +693,7 @@ mod tests {
     mod encodings;
     mod integer;
     mod numeric;
+    mod opcode_map;
     struct Flat(Vec<u8>, u64);
     impl Bus for Flat {
         fn fetch8(&self, va: u32) -> GuestResult<u8> {

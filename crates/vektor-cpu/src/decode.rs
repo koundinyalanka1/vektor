@@ -461,7 +461,8 @@ pub(super) fn decode(
             let (ext, rm) = r.modrm()?;
             dst = rm;
             match ext {
-                0 => {
+                // Group 3 /1 is a TEST alias on the recorded x86 hardware.
+                0 | 1 => {
                     src = Imm(r.imm(width)?);
                     Op::Test
                 }

@@ -186,7 +186,8 @@ fn compare(data: &[u8], ram: &mut Ram, cache: &mut BlockCache, op: &str) -> Resu
     actual[17] = cpu.flags.materialize();
     let mut flags = 0xfd5;
     match op {
-        "08" | "09" | "20" | "21" | "30" | "31" | "85" | "A8" | "A9" | "F7.0" => flags &= !16,
+        "08" | "09" | "20" | "21" | "30" | "31" | "85" | "A8" | "A9" | "F6.0" | "F6.1" | "F7.0"
+        | "F7.1" => flags &= !16,
         "0FA3" | "0FAB" | "0FB3" | "0FBB" => flags &= !0x8d4,
         "0FBC" | "0FBD" => flags &= !0x895,
         "0FAF" | "69" | "6B" | "F7.4" | "F7.5" => flags &= !0xd4,

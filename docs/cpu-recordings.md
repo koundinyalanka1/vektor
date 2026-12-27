@@ -2,13 +2,13 @@
 
 The optional [Rust test reader](../crates/vektor-cpu/src/protected/recordings.rs) replays [Daniel Balsom’s 386EX captures](https://github.com/SingleStepTests/80386/tree/96d4dca7dca4111928391204e0bec7b15ebae757). Vektor boots these cases directly in real mode. XBE boot uses its own protected-mode entry point. No recording is linked into the emulator.
 
-The [workflow](../.github/workflows/ci.yml) selects 18 compressed files by exact path. To reproduce the run with a separate checkout, set `SST` to that repository's root and run these commands from Vektor.
+The [workflow](../.github/workflows/ci.yml) selects 20 compressed files by exact path. To reproduce the run with a separate checkout, set `SST` to that repository's root and run these commands from Vektor.
 
 ```sh
 git -C "$SST" rev-parse HEAD
 # Expected 96d4dca7dca4111928391204e0bec7b15ebae757
 export VEKTOR_386="$(mktemp -d)"
-for stem in 00 01 11 19 29 39 0FA3 0FA4 0FAC 0FAF 6601 66F7.6 66F7.7 6701 67F7.3 6766C1.4 67660FBC 67660FBD
+for stem in 00 01 11 19 29 39 0FA3 0FA4 0FAC 0FAF F6.1 6601 66F7.1 66F7.6 66F7.7 6701 67F7.3 6766C1.4 67660FBC 67660FBD
 do
   gzip -dc "$SST/v1_ex_real_mode/$stem.MOO.gz" > "$VEKTOR_386/$stem.MOO" || exit 1
 done
@@ -26,12 +26,14 @@ The reader parses the [MOO binary format](https://github.com/dbalsom/moo/blob/ma
 
 ## Extended replay
 
-A local run of 176 archives at the pinned revision above compared 415,592 cases with zero mismatches and reported 2,408 no-index scaled SIB forms separately. To repeat it with a full checkout, use a fresh directory for the expanded selection.
+Group 3 `/1` is an alternate TEST encoding. The `F6.1` and `F7.1` captures supplied 14,919 comparable cases and 81 undefined SIB forms across six files. A separate AMD EPYC 7763 check compared defined flags from `/0` and `/1` with 65,536 inputs at each of three operand widths. All 196,608 comparisons matched.
+
+A local run of 182 archives at the pinned revision above compared 430,511 cases with zero mismatches and reported 2,489 no-index scaled SIB forms separately. To repeat it with a full checkout, use a fresh directory for the expanded selection.
 
 ```sh
 export VEKTOR_386="$(mktemp -d)"
 git -C "$SST" ls-tree -r --name-only HEAD |
-  grep -E '^v1_ex_real_mode/(66|67|6766)?(0F(A3|AB|B3|BB|AF|B6|BE|A4|AC|BC|BD)|0[0189]|1[0189]|2[0189]|3[0189]|4[08]|69|6B|8[5BD]|9[89]|A[0189]|C1\.[01457]|F7\.[0234567])\.MOO.gz$' |
+  grep -E '^v1_ex_real_mode/(66|67|6766)?(0F(A3|AB|B3|BB|AF|B6|BE|A4|AC|BC|BD)|0[0189]|1[0189]|2[0189]|3[0189]|4[08]|69|6B|8[5BD]|9[89]|A[0189]|C1\.[01457]|F6\.1|F7\.[0-7])\.MOO.gz$' |
   while read -r path
   do
     gzip -dc "$SST/$path" > "$VEKTOR_386/$(basename "$path" .gz)" || exit 1
