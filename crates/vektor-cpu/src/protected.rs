@@ -262,7 +262,8 @@ impl X86Cpu {
         Ok(())
     }
     fn save_frame(&mut self, bus: &mut impl Bus, w: Width, values: &[u32]) -> GuestResult<()> {
-        let mut buf = [0u8; 24];
+        // A privilege-changing CALL may copy up to 31 parameters.
+        let mut buf = [0u8; (31 + 4) * 4];
         let n = w.bytes();
         for (slot, value) in buf.chunks_exact_mut(n).zip(values) {
             slot.copy_from_slice(&value.to_le_bytes()[..n]);
@@ -618,13 +619,7 @@ impl X86Cpu {
                 } else {
                     self.pointer(bus, memory(src, self, w.bytes() + 2, false)?, w)?
                 };
-                let d = self.segment(bus, 1, sel)?;
-                if call {
-                    self.save_frame(bus, w, &[*next, u32::from(self.system.selectors[1])])?;
-                }
-                self.install(1, (sel & !3) | self.cpl(), d.base);
-                self.system.bounds[1] = d.into();
-                *next = pc;
+                *next = self.far_transfer(bus, sel, pc, w, call.then_some(*next))?;
             }
             SysOp::Return { flags, pop } => *next = self.return_far(bus, w, flags, pop)?,
             SysOp::Enable(set) => {

@@ -363,3 +363,44 @@ fn user_interrupt_switches_stacks_and_enforces_gate_page_and_io_permissions() {
     c.run_frame([Pad::default(); 4]).unwrap();
     assert!(c.save_state().unwrap() == expected);
 }
+
+#[test]
+fn call_gate_copies_all_parameters_and_retf_releases_both_frames() {
+    let mut file = privilege_guest();
+    file[0x1300] = 63;
+    // CPL 3 -> 0 call gate copies 31 dwords to the supervisor-only stack.
+    file[0x1630..0x1638].copy_from_slice(&[0, 0x12, 8, 0, 31, 0xec, 1, 0]);
+    file[0x1638..0x1640].copy_from_slice(&[0, 0x12, 8, 0, 0, 0x8c, 1, 0]);
+    let mut user = vec![
+        0x66, 0xb8, 35, 0, 0x8e, 0xd8, 0x8e, 0xc0, 0xbf, 0x10, 0x50, 0, 0,
+    ];
+    // A forbidden gate and a JMP to an inner level each fault before transfer.
+    user.extend([0x9a, 0, 0, 0, 0, 59, 0, 0xea, 0, 0, 0, 0, 51, 0]);
+    for i in (1..=31).rev() {
+        user.extend([0x6a, i]);
+    }
+    user.extend([0x9a, 0xab, 0xcd, 0xef, 0x12, 51, 0]); // immediate offset is ignored
+    let ret = 0x11100u32 + user.len() as u32;
+    user.extend([0x89, 0x25, 4, 0x50, 0, 0, 0xcd, 50]);
+    file[0x1100..0x1100 + user.len()].copy_from_slice(&user);
+    file[0x1245] = 7; // skip far branch after #GP
+    let entry = [
+        0x89, 0x25, 0, 0x50, 0, 0, // kernel ESP
+        0x89, 0xe6, 0xbf, 0x20, 0x50, 0, 0, 0xb9, 35, 0, 0, 0, 0xf3, 0xa5, // copy frame
+        0xca, 124, 0, // RETF 31*4
+    ];
+    file[0x1200..0x1200 + entry.len()].copy_from_slice(&entry);
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    let words = c.ram()[0x5000..0x50ac]
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &words[..10],
+        &[0x9000 - 140, 0x8000, 0, 0, 56, 8, 0, 0, ret, 27]
+    );
+    assert!(words[10..41].iter().copied().eq(1..=31));
+    assert_eq!(&words[41..], &[0x8000 - 124, 35]);
+}

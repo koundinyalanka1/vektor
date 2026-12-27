@@ -855,3 +855,41 @@ fn repeated_string_fault_keeps_first_untransferred_element() {
     assert_eq!((c.gpr[1], c.gpr[6], c.gpr[7], c.eip), (1, 2, 90, 9));
     assert_eq!(m.0[88..91], [11, 22, 0]);
 }
+
+#[test]
+fn gate_width_controls_far_calls_and_interrupt_frames() {
+    for (gate, extra) in [(0x84, 4), (0x8c, 8)] {
+        let (mut c, mut m, mut cache) =
+            program(&[0x0f, 1, 0x15, 100, 0, 0, 0, 0x9a, 1, 2, 3, 4, 16, 0]);
+        m.write_bytes(100, &[23, 0, 128, 0, 0, 0]).unwrap();
+        m.write_bytes(136, &[255, 255, 0, 0, 0, 0x9b, 0xcf, 0])
+            .unwrap();
+        m.write_bytes(144, &[64, 0, 8, 0, 31, gate, 0, 0]).unwrap();
+        m.write_bytes(
+            64,
+            if gate == 0x84 {
+                &[0x66, 0xcb]
+            } else {
+                &[0xcb][..]
+            },
+        )
+        .unwrap();
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (64, 512 - extra));
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (14, 512));
+    }
+    for gate in [0x86, 0x87] {
+        let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0, 0xcc]);
+        m.write_bytes(100, &[31, 0, 128, 0, 0, 0]).unwrap();
+        m.write_bytes(152, &[64, 0, 8, 0, 0, gate, 0, 0]).unwrap();
+        m.write_bytes(64, &[0x66, 0xcf]).unwrap();
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (64, 506));
+        assert_eq!(c.flags.interrupts(), gate == 0x87);
+        assert_eq!(&m.0[506..], &[8, 0, 8, 0, 2, 2]);
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (8, 512));
+        assert!(c.flags.interrupts());
+    }
+}

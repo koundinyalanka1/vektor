@@ -152,6 +152,87 @@ impl X86Cpu {
         self.check_stack(bus, ss as u16, level, true)?;
         Ok((sp, ss as u16))
     }
+    /// A call gate fixes the destination offset and operand size. Its selector
+    /// privilege governs access to the gate, separately from the target code.
+    pub(super) fn far_transfer(
+        &mut self,
+        bus: &mut impl Bus,
+        sel: u16,
+        pc: u32,
+        width: Width,
+        ret: Option<u32>,
+    ) -> GuestResult<u32> {
+        let table = if sel & 4 != 0 {
+            Some(self.system.ldt)
+        } else {
+            self.system.gdt
+        };
+        if let Some(addr) = table
+            .and_then(|t| t.entry(sel >> 3))
+            .filter(|_| sel & !3 != 0)
+        {
+            let [lo, hi] = pair(bus, addr)?;
+            let gate = Descriptor::decode(lo, hi);
+            if matches!(gate.kind(), 4 | 12) {
+                if !gate.visible(self.effective_selector(sel)) {
+                    return Err(fault(sel, 13));
+                }
+                if !gate.present() {
+                    return Err(fault(sel, 11));
+                }
+                let cs = (lo >> 16) as u16;
+                let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
+                if d.kind() < 24 || !d.flat() || d.dpl() > self.cpl() {
+                    return Err(fault(cs, 13));
+                }
+                let level = if d.conforming() { self.cpl() } else { d.dpl() };
+                if ret.is_none() && level != self.cpl() {
+                    return Err(fault(cs, 13));
+                }
+                if !d.present() {
+                    return Err(fault(cs, 11));
+                }
+                let w = if gate.kind() == 4 { Word } else { Dword };
+                if let Some(ret) = ret {
+                    let return_address = [ret, u32::from(self.system.selectors[1])];
+                    if level == self.cpl() {
+                        self.save_frame(bus, w, &return_address)?;
+                    } else {
+                        let (sp, ss) = self.task_stack(bus, level)?;
+                        let count = (hi & 31) as usize;
+                        let old_sp = self.gpr[ESP];
+                        let mut frame = [0u32; 35];
+                        frame[..2].copy_from_slice(&return_address);
+                        // Capture arguments under the caller's page permissions.
+                        for (i, param) in frame[2..2 + count].iter_mut().enumerate() {
+                            *param = word_at(bus, old_sp.wrapping_add((i * w.bytes()) as u32), w)?;
+                        }
+                        frame[count + 2] = old_sp;
+                        frame[count + 3] = u32::from(self.system.selectors[2]);
+                        self.set_access(bus, level);
+                        self.gpr[ESP] = sp;
+                        if let Err(e) = self.save_frame(bus, w, &frame[..count + 4]) {
+                            self.gpr[ESP] = old_sp;
+                            self.configure_pages(bus);
+                            return Err(e);
+                        }
+                        self.install(2, ss, 0);
+                        self.system.shadow = 0;
+                    }
+                }
+                self.install(1, (cs & !3) | level, 0);
+                self.system.bounds[1] = d.into();
+                return Ok(((lo & 65535) | (hi & 0xffff0000)) & w.mask());
+            }
+        }
+        let d = self.segment(bus, 1, sel)?;
+        if let Some(ret) = ret {
+            self.save_frame(bus, width, &[ret, u32::from(self.system.selectors[1])])?;
+        }
+        self.install(1, (sel & !3) | self.cpl(), d.base);
+        self.system.bounds[1] = d.into();
+        Ok(pc)
+    }
     pub(super) fn gate(
         &mut self,
         bus: &mut impl Bus,
@@ -173,7 +254,7 @@ impl X86Cpu {
             .ok_or(bad)?;
         let [lo, hi] = pair(bus, p)?;
         let kind = (hi >> 8) & 31;
-        if !matches!(kind, 14 | 15) || software && u32::from(self.cpl()) > (hi >> 13) & 3 {
+        if !matches!(kind, 6 | 7 | 14 | 15) || software && u32::from(self.cpl()) > (hi >> 13) & 3 {
             return Err(bad);
         }
         if hi & 0x8000 == 0 {
@@ -182,6 +263,7 @@ impl X86Cpu {
                 code: idt_code,
             });
         }
+        let w = if kind & 8 == 0 { Word } else { Dword };
         let cs = (lo >> 16) as u16;
         let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
         if !d.flat() || d.kind() < 24 || d.dpl() > self.cpl() {
@@ -211,7 +293,7 @@ impl X86Cpu {
         // No selector, stack, or privilege change can survive a failed push.
         self.set_access(bus, level);
         self.gpr[ESP] = sp;
-        if let Err(e) = self.save_frame(bus, Dword, slots) {
+        if let Err(e) = self.save_frame(bus, w, slots) {
             self.gpr[ESP] = old_sp;
             self.configure_pages(bus);
             return Err(e);
@@ -221,11 +303,13 @@ impl X86Cpu {
         }
         self.install(1, (cs & !3) | level, 0);
         self.system.bounds[1] = d.into();
-        self.flags
-            .load_flags(flags & !(0x4100 | if kind == 14 { 512 } else { 0 }), Dword);
+        self.flags.load_flags(
+            flags & !(0x4100 | if kind & 1 == 0 { 512 } else { 0 }),
+            Dword,
+        );
         self.flags.set_resume(false);
         self.system.shadow = 0;
-        Ok((lo & 65535) | (hi & 0xffff0000))
+        Ok(((lo & 65535) | (hi & 0xffff0000)) & w.mask())
     }
 
     pub(super) fn return_far(
