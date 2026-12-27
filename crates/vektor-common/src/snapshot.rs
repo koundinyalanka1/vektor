@@ -35,10 +35,17 @@ pub trait Snapshot: Sized {
 
 pub struct Decoder<'a> {
     bytes: &'a [u8],
+    version: u32,
 }
 impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
+        Self::with_version(bytes, u32::MAX)
+    }
+    pub fn with_version(bytes: &'a [u8], version: u32) -> Self {
+        Self { bytes, version }
+    }
+    pub fn version(&self) -> u32 {
+        self.version
     }
     pub fn take(&mut self, len: usize) -> StateResult<&'a [u8]> {
         let (head, tail) = self

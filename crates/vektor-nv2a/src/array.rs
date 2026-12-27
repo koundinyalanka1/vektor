@@ -14,9 +14,7 @@ pub(super) struct Arrays {
 
 #[derive(Default)]
 pub(super) struct Attributes {
-    pub position: [f32; 4],
-    pub diffuse: Option<[u8; 4]>,
-    pub texcoord: Option<[f32; 4]>,
+    pub data: [Option<[f32; 4]>; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -82,21 +80,6 @@ impl Format {
         out
     }
 }
-impl Attributes {
-    fn set(&mut self, n: usize, value: [f32; 4]) -> GuestResult<()> {
-        match n {
-            0 => self.position = value,
-            3 => {
-                let [r, g, b, a] = value.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                self.diffuse = Some([b, g, r, a]);
-            }
-            9 => self.texcoord = Some(value),
-            _ => return Err(Fault::Unsupported("unhandled vertex array attribute")),
-        }
-        Ok(())
-    }
-}
-
 vektor_common::state_fields!(
     Arrays {
         regions,
@@ -146,7 +129,7 @@ impl Arrays {
                 .ok_or(Fault::InvalidPacket(index))?;
             let base = region.address(relative, format.size, mem.ram().len())? as usize;
             let bytes = &mem.ram()[base..base + format.size];
-            attributes.set(n, format.unpack(bytes))?;
+            attributes.data[n] = Some(format.unpack(bytes));
         }
         Ok(attributes)
     }
@@ -173,7 +156,7 @@ impl Arrays {
             }
             let (input, tail) = bytes.split_at(format.size);
             bytes = tail;
-            attributes.set(n, format.unpack(input))?;
+            attributes.data[n] = Some(format.unpack(input));
         }
         self.inline.clear();
         Ok(Some(attributes))

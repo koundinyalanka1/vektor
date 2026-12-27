@@ -3,6 +3,7 @@
 #![no_main]
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod program;
 use core::ptr::{read_volatile, write_volatile};
 
 unsafe extern "stdcall" {
@@ -113,18 +114,34 @@ impl List {
         }
         self.set(0x304, 0);
     }
-    // Rotate the planet and ring plane together, then rotate in screen space.
-    fn project(&mut self, x: f32, y: f32, z: f32, color: u32, tilt: f32) {
-        let v = y * 0.94 - z * tilt;
-        let d = y * tilt + z * 0.94;
-        self.vertex(
-            320. + x * 0.91 + v * 0.415,
-            235. - x * 0.415 + v * 0.91,
-            (d + 400.) * 16384.,
-            color,
-        );
+    fn projection(&mut self, tilt: f32) {
+        self.set(0x1e9c, 0);
+        // Eight program slots per incrementing NV097 upload window.
+        for block in program::PROJECTION.chunks(8) {
+            self.word(0xb00 | ((block.len() as u32 * 4) << 18));
+            for op in block {
+                for &word in op {
+                    self.word(word);
+                }
+            }
+        }
+        self.set(0x1ea0, 0);
+        self.set(0x1ea4, 96);
+        self.word(0xb80 | (20 << 18));
+        for row in [
+            [0.94, tilt, 0., 0.],
+            [-tilt, 0.94, 0., 0.],
+            [0.91, -0.415, 0., 0.],
+            [320., 235., 400., 1.],
+            [0.415, 0.91, 16384., 0.],
+        ] {
+            for value in row {
+                self.word(value.to_bits());
+            }
+        }
+        self.set(0x1e94, 2);
     }
-    fn planet(&mut self, phase: i32, texture: u32, tilt: f32) {
+    fn planet(&mut self, phase: i32, texture: u32) {
         self.set(0x1b00, texture);
         self.set(0x1b04, 0x06710621); // normalized 128x64 swizzled A8R8G8B8
         self.set(0x1b08, 0x301);
@@ -146,7 +163,7 @@ impl List {
                     let light = ((0.47 - x * 0.33 - y * 0.56 - z * 0.39) * 255.) as i32;
                     let k = light.clamp(38, 255) as u32;
                     let color = 0xff000000 | (k << 16) | ((k * 3 / 4 + 63) << 8) | (k / 2 + 127);
-                    self.project(x * 121., y * 121., z * 121., color, tilt);
+                    self.vertex(x * 121., y * 121., z * 121., color);
                     self.word(((a + phase) as f32 * (1. / 256.)).to_bits());
                     self.word(((row + j) as f32 * (1. / 16.)).to_bits());
                 }
@@ -157,13 +174,13 @@ impl List {
         self.set(0x1e70, 0);
         self.set(0x288, 4);
     }
-    fn ring(&mut self, r: f32, width: f32, color: u32, tilt: f32) {
+    fn ring(&mut self, r: f32, width: f32, color: u32) {
         self.begin(9, 130, 4);
         for n in 0..=64 {
             let x = cos(n * 4);
             let z = sin(n * 4);
-            self.project(r * x, 0., r * z, color, tilt);
-            self.project((r + width) * x, 0., (r + width) * z, color, tilt);
+            self.vertex(r * x, 0., r * z, color);
+            self.vertex((r + width) * x, 0., (r + width) * z, color);
         }
         self.end();
     }
@@ -181,17 +198,17 @@ impl List {
         }
         self.end();
     }
-    fn rings(&mut self, tilt: f32) {
+    fn rings(&mut self) {
         self.set(0x304, 1);
         self.set(0x35c, 0);
-        self.ring(149., 28., 0x729badff, tilt);
-        self.ring(175., 3., 0xbfffe9f5, tilt);
-        self.ring(183., 12., 0xf8fff8c0, tilt);
-        self.ring(195., 27., 0xe2ffae70, tilt);
-        self.ring(223., 6., 0xd9f37181, tilt);
-        self.ring(234., 16., 0xb89e73e3, tilt);
-        self.ring(252., 2., 0xe6ffdeb0, tilt);
-        self.ring(261., 2., 0x67ec90ff, tilt);
+        self.ring(149., 28., 0x729badff);
+        self.ring(175., 3., 0xbfffe9f5);
+        self.ring(183., 12., 0xf8fff8c0);
+        self.ring(195., 27., 0xe2ffae70);
+        self.ring(223., 6., 0xd9f37181);
+        self.ring(234., 16., 0xb89e73e3);
+        self.ring(252., 2., 0xe6ffdeb0);
+        self.ring(261., 2., 0x67ec90ff);
     }
 }
 
@@ -320,10 +337,14 @@ pub extern "C" fn launch() -> ! {
             list.set(0x354, 0x201);
             list.set(0x35c, 1);
             let tilt = 0.34 + 0.12 * sin(frame);
-            list.planet(frame, base + 2 * SURFACE + BUFFER, tilt);
+            list.projection(tilt);
+            list.planet(frame, base + 2 * SURFACE + BUFFER);
+            list.set(0x1e94, 0);
             list.moon(frame + 12, 223., 22.);
             list.moon(frame * 2 + 135, 202., 12.);
-            list.rings(tilt);
+            list.set(0x1e94, 2);
+            list.rings();
+            list.set(0x1e94, 0);
             list.set(0x50, frame as u32);
             register(0x3220, 0);
             register(0x3244, 0);

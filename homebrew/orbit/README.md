@@ -23,11 +23,11 @@ retroarch -L target/release/libvektor_libretro.so target/orbit/orbit.xiso
 ## What the test measures
 
 1. The guest reserves contiguous memory and selects linear 640×480 scanout. Its [source](main.rs) initializes RAMHT entries, the Kelvin class, DMA objects and the FIFO channel through MMIO.
-2. The guest CPU generates the sphere mesh, projects coordinates, computes vertex lighting and moves the moons. The surface map is a compile-time Rust array of 128×64 Morton-ordered A8R8G8B8 texels. The final combiner multiplies the filtered texture by diffuse lighting.
+2. The guest CPU generates the sphere mesh, computes vertex lighting and moves the moons. A [Rust encoder](program.rs) packs ten NV097 instructions. The guest uploads the program and five constants at slots 96–100 each frame. Kelvin computes tilt, rotation, screen translation and 24-bit depth for the planet and rings. The moons and sky still use screen-space vertices. The surface map is a compile-time Rust array of 128×64 Morton-ordered A8R8G8B8 texels. The final combiner multiplies the filtered texture by diffuse lighting.
 3. The guest draws a background, star points and triangle fans. The planet uses triangle strips. Z24S8 testing places the moons and ring segments on either side of the planet. Translucent rings use quad strips, source alpha blending and read-only depth.
-4. The guest publishes PUT and waits for GET. It then clears the PCRTC vertical blank bit and polls it between short kernel sleeps. The [test](../../crates/vektor-core/tests/orbit.rs) checks 12,021 FIFO words and 2,498 expanded triangles per display frame, a pair of video fingerprints and exact equality of frames 1 and 257.
+4. The guest publishes PUT and waits for GET. It then clears the PCRTC vertical blank bit and polls it between short kernel sleeps. The [test](../../crates/vektor-core/tests/orbit.rs) checks 12,098 FIFO words and 2,498 expanded triangles per display frame, a pair of video fingerprints and exact equality of frames 1 and 257.
 
-Frame comparisons use Vektor's software renderer. The scene has no sound. The guest's 60 Hz timeline can run slower than real time. Console behavior and stock SDK initialization remain unverified.
+The first 257 frames matched the earlier guest CPU projection pixel for pixel in a Linux comparison. The XBE changed, so earlier Orbit save states require the earlier executable. Frame comparisons use Vektor's software renderer. The scene has no sound. The guest's 60 Hz timeline can run slower than real time. Console behavior and stock SDK initialization remain unverified.
 
 ## Optional independent packaging check
 

@@ -58,6 +58,7 @@ pub(super) struct Kelvin {
     diffuse: [u8; 4],
     vertices: Vec<Vertex>,
     pub triangles: u64,
+    transform: super::vertex::Transform,
 }
 vektor_common::state_fields!(
     Plane {
@@ -112,12 +113,18 @@ vektor_common::state_fields!(
         position,
         diffuse,
         vertices,
-        triangles
+        triangles,
+        transform
     },
     |s| matches!(s.primitive, 0 | 1 | 5..=10)
         && s.point_size.is_none_or(|n| n <= 511)
         && (s.primitive != 0 || s.vertices.is_empty() && !s.arrays.partial())
 );
+
+fn pack_color(value: [f32; 4]) -> [u8; 4] {
+    let [r, g, b, a] = value.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+    [b, g, r, a]
+}
 
 impl Kelvin {
     pub fn method(
@@ -171,6 +178,7 @@ impl Kelvin {
             0x39c => self.face = value,
             0x3a0 => self.winding = value,
             0x43c if value <= 0x1ff => self.point_size = Some(value),
+            0xb00..=0xbfc | 0x1e94..=0x1ea4 => self.transform.method(offset, value)?,
             0x1500..=0x1508 | 0x1518..=0x1524 => {
                 let four = offset >= 0x1518;
                 let base = if four { 0x1518 } else { 0x1500 };
@@ -180,20 +188,23 @@ impl Kelvin {
                     if !four {
                         self.position[3] = 1.;
                     }
-                    self.vertex()?;
+                    self.vertex(pixels)?;
                 }
             }
             0x1550..=0x1568 => {
                 let index = usize::from((offset - 0x1550) % 16 / 4);
                 let channel = [2, 1, 0, 3][index];
                 self.diffuse[channel] = (f32::from_bits(value).clamp(0., 1.) * 255.).round() as u8;
+                self.transform.inputs()[3][index] = f32::from_bits(value);
                 if offset >= 0x1560 {
+                    self.transform.inputs()[3][3] = 1.;
                     self.diffuse[3] = 255;
                 }
             }
             0x156c => {
                 let [r, g, b, a] = value.to_le_bytes();
                 self.diffuse = [b, g, r, a];
+                self.transform.inputs()[3] = [r, g, b, a].map(|n| f32::from(n) / 255.);
             }
             0x1590..=0x1594 | 0x15a0..=0x15ac => {
                 let st = self.texcoord.get_or_insert([0., 0., 0., 1.]);
@@ -229,12 +240,12 @@ impl Kelvin {
                         0x1810 => (value & 0xffffff) + n,
                         _ => value,
                     };
-                    self.array_vertex(self.arrays.fetch(index, mem)?)?;
+                    self.array_vertex(self.arrays.fetch(index, mem)?, pixels)?;
                 }
             }
             0x1818 if self.primitive != 0 => {
                 if let Some(attrs) = self.arrays.append(value)? {
-                    self.array_vertex(attrs)?;
+                    self.array_vertex(attrs, pixels)?;
                 }
             }
             0x1b00 => self.texture.offset = value,
@@ -256,19 +267,38 @@ impl Kelvin {
         }
         Ok(())
     }
-    fn array_vertex(&mut self, attributes: Attributes) -> GuestResult<()> {
-        self.position = attributes.position;
-        if let Some(color) = attributes.diffuse {
-            self.diffuse = color;
+    fn array_vertex(&mut self, attributes: Attributes, budget: &mut usize) -> GuestResult<()> {
+        for (n, attr) in attributes.data.into_iter().enumerate() {
+            let Some(value) = attr else {
+                continue;
+            };
+            self.transform.inputs()[n] = value;
+            match n {
+                0 => self.position = value,
+                3 => self.diffuse = pack_color(value),
+                9 => self.texcoord = Some(value),
+                _ if self.transform.enabled() => (),
+                _ => return Err(Fault::Unsupported("unhandled fixed vertex array attribute")),
+            }
         }
-        if let Some(st) = attributes.texcoord {
-            self.texcoord = Some(st);
-        }
-        self.vertex()
+        self.vertex(budget)
     }
-    fn vertex(&mut self) -> GuestResult<()> {
-        let [x, y, z, w] = self.position;
-        let [s, t, _, q] = self.texcoord.unwrap_or([0., 0., 0., 1.]);
+    fn vertex(&mut self, budget: &mut usize) -> GuestResult<()> {
+        let tex = self.texcoord.unwrap_or([0., 0., 0., 1.]);
+        let (position, color, tex) = if self.transform.enabled() {
+            self.transform.inputs()[0] = self.position;
+            self.transform.inputs()[9] = tex;
+            let out = self.transform.run(budget)?;
+            let [x, y, z, w] = out[0];
+            if !w.is_finite() || w <= 0. {
+                return Err(Fault::Unsupported("vertex clipping at w <= 0"));
+            }
+            ([x / w, y / w, z / w, w], pack_color(out[3]), out[9])
+        } else {
+            (self.position, self.diffuse, tex)
+        };
+        let [x, y, z, w] = position;
+        let [s, t, _, q] = tex;
         if self.texture.program != 0
             && (!w.is_finite()
                 || w <= 0.
@@ -291,7 +321,7 @@ impl Kelvin {
             x: (x * 16.).round() as i64,
             y: (y * 16.).round() as i64,
             z: z.clamp(0., 16777215.).round() as i64,
-            color: self.diffuse,
+            color,
             stq: if self.texture.program == 0 {
                 [0., 0., 1.]
             } else {

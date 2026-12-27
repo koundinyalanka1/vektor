@@ -418,3 +418,58 @@ fn checkpoint_inside_inline_vertex_preserves_method_and_draw_state() {
     assert_eq!(restored.triangles(), 2);
     assert_eq!(mem.ram()[0x2000..0x2004], [32, 0, 223, 255]);
 }
+
+#[test]
+fn vertex_program_upload_checkpoint_and_constant_update() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    // MUL R0, v0, c0; ADD oPos, R0, c1; MOV oD0, v3.
+    stream.extend([
+        method(0x1e94, 5),
+        2,
+        0,
+        4,
+        4,
+        96,
+        method(0xb00, 12),
+        0,
+        0x004c001b,
+        0x0836186c,
+    ]);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    let mut state = Vec::new();
+    gpu.encode(&mut state);
+    let mut gpu = Nv2aState::decode(&mut Decoder::new(&state)).unwrap();
+    let mut stream = vec![
+        0x2f0007f8,
+        0,
+        0x006c201b,
+        0x0436106c,
+        0x3070f800,
+        0,
+        0x0020061b,
+        0x0836106c,
+        0x2070f819,
+        method(0xb80, 8),
+    ];
+    stream.extend([0.5f32, 1., 1., 1., 0., 0., 0., 0.].map(f32::to_bits));
+    quad(&mut stream, 0xff0000ff, 1.);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(&mem.ram()[0x2004..0x200c], &[0, 0, 255, 255, 0, 0, 0, 255]);
+    let mut stream = vec![
+        method(0x1ea4, 1),
+        97,
+        method(0xb80, 4),
+        2f32.to_bits(),
+        0,
+        0,
+        0,
+    ];
+    quad(&mut stream, 0xff00ff00, 1.);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(
+        &mem.ram()[0x2004..0x200c],
+        &[0, 0, 255, 255, 0, 255, 0, 255]
+    );
+}

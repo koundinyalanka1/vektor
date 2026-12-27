@@ -9,6 +9,7 @@ mod graph;
 mod pipeline_tests;
 mod raster;
 mod texture;
+pub mod vertex;
 use vektor_common::{Fault, GuestResult, HEIGHT, WIDTH};
 use vektor_mem::XboxMemory;
 

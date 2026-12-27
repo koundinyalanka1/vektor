@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -101,7 +101,7 @@ impl XboxCore {
         if fingerprint(payload) != hash {
             return Err(Corrupt);
         }
-        let mut input = Decoder::new(payload);
+        let mut input = Decoder::with_version(payload, version);
         let state = match input.read::<u8>()? {
             0 if self.executable.is_none() => State::Monitor,
             1 if self.executable.is_some() => State::Running,
