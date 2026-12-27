@@ -5,7 +5,12 @@ mod monitor;
 mod ohci;
 pub mod prism;
 pub mod probe;
-use std::{collections::VecDeque, io, path::Path};
+use std::{
+    collections::VecDeque,
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 use vektor_apu::{Mixer, aci::Aci};
 use vektor_common::*;
 use vektor_cpu::{BlockCache, Exit, OP_CYCLES, X86Cpu};
@@ -82,6 +87,16 @@ pub struct KernelCall {
     pub result: Result<Effect, Fault>,
     /// None for failed, non-returning or blocked calls.
     pub eax: Option<u32>,
+}
+/// Optional wall times for one host frame. Never used for guest scheduling.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct FrameProfile {
+    pub cpu: Duration,
+    pub kernel: Duration,
+    pub gpu: Duration,
+    pub scanout: Duration,
+    pub instructions: u64,
+    pub calls: u64,
 }
 pub struct XboxCore {
     executable: Option<u64>,
@@ -286,10 +301,20 @@ impl XboxCore {
         self.devices.aci.irq()
     }
     pub fn run_frame(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
+        self.run_frame_with_profile(pads, None)
+    }
+    pub fn run_frame_with_profile(
+        &mut self,
+        pads: [Pad; 4],
+        mut profile: Option<&mut FrameProfile>,
+    ) -> GuestResult<()> {
+        if let Some(p) = &mut profile {
+            **p = FrameProfile::default();
+        }
         if let State::Faulted(e) = self.state {
             return Err(e);
         }
-        let result = self.step(pads);
+        let result = self.step(pads, profile);
         if let Err(e) = result {
             self.state = State::Faulted(e);
             self.audio.fill(0);
@@ -297,14 +322,14 @@ impl XboxCore {
         }
         result
     }
-    fn step(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
+    fn step(&mut self, pads: [Pad; 4], mut profile: Option<&mut FrameProfile>) -> GuestResult<()> {
         self.devices.gpu.begin_host_frame();
         self.devices.xid = pads.map(Pad::xid);
         self.devices.mixer.frame(&mut self.audio);
         self.audio_position = 0;
         let end = self.kernel.cycles + self.cpu_clock.frame(CPU_HZ);
         if self.state == State::Running {
-            self.execute_until(end)?
+            self.execute_until(end, profile.as_deref_mut())?
         }
         self.kernel
             .advance(&mut self.memory, end - self.kernel.cycles)?;
@@ -312,7 +337,8 @@ impl XboxCore {
             .usb
             .advance(end, &mut self.memory, &self.devices.xid);
         self.service_audio(end);
-        self.devices.gpu.service(&mut self.memory)?;
+        self.service_gpu(profile.as_deref_mut())?;
+        let started = profile.as_ref().map(|_| Instant::now());
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
         if self.state == State::Monitor {
             monitor::render(
@@ -323,6 +349,9 @@ impl XboxCore {
             );
         } else {
             self.devices.gpu.scanout(&self.memory, &mut self.video)?;
+        }
+        if let (Some(p), Some(t)) = (profile, started) {
+            p.scanout = t.elapsed();
         }
         self.frame += 1;
         Ok(())
@@ -346,7 +375,19 @@ impl XboxCore {
         }
         None
     }
-    fn execute_until(&mut self, end: u64) -> GuestResult<()> {
+    fn service_gpu(&mut self, profile: Option<&mut FrameProfile>) -> GuestResult<()> {
+        let started = profile.as_ref().map(|_| Instant::now());
+        self.devices.gpu.service(&mut self.memory)?;
+        if let (Some(p), Some(t)) = (profile, started) {
+            p.gpu += t.elapsed();
+        }
+        Ok(())
+    }
+    fn execute_until(
+        &mut self,
+        end: u64,
+        mut profile: Option<&mut FrameProfile>,
+    ) -> GuestResult<()> {
         while self.kernel.cycles < end {
             let now = self.kernel.cycles;
             self.devices
@@ -378,19 +419,29 @@ impl XboxCore {
             };
             // Guest TSC includes sleep, idle and other threads' elapsed cycles.
             t.cpu.tsc = now;
+            let started = profile.as_ref().map(|_| Instant::now());
             let result = t.cpu.run(&mut bus, &mut self.cache, budget);
             self.last_eip = t.cpu.eip;
             let (used, exit) = result?;
+            if let (Some(p), Some(start)) = (&mut profile, started) {
+                p.cpu += start.elapsed();
+                p.instructions += u64::from(used);
+            }
             self.kernel
                 .advance(&mut self.memory, used as u64 * OP_CYCLES)?;
             if let Exit::Device = exit {
-                self.devices.gpu.service(&mut self.memory)?;
+                self.service_gpu(profile.as_deref_mut())?;
             }
             if let Exit::Kernel(n) = exit {
                 // Also charge aliases reached via jump/ret so a loop of traps is bounded.
                 self.kernel
                     .advance(&mut self.memory, HLE_CYCLES.min(end - self.kernel.cycles))?;
+                let started = profile.as_ref().map(|_| Instant::now());
                 let result = self.kernel.dispatch(n, &mut t, &mut self.memory);
+                if let (Some(p), Some(start)) = (&mut profile, started) {
+                    p.kernel += start.elapsed();
+                    p.calls += 1;
+                }
                 if let Some(history) = &mut self.trace {
                     if history.len() == 256 {
                         history.pop_front();

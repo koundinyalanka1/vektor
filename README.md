@@ -59,6 +59,8 @@ cargo run --release -p vektor-cli -- --prism --frames 181 --profile --expect-vid
 
 `--profile` measures each machine step and prints first-frame time, median, p95, p99 and the number over 16.67 ms. It excludes presentation, file capture and hashing. The 60 Hz guest clock is independent of achievable host frame rate.
 
+Use `--profile-csv frames.csv` for per-frame wall times, interpreter and kernel dispatch, NV2A service, scanout, instruction counts, block activity and DMA work. Choose a new output file. These measurements add host clock reads and never advance guest time. The `vektor-ARM64-profile` Actions artifact contains native Linux ARM64 timings and host metadata for Prism, Orbit and a warm module cache run. Cloud runner timings do not predict sustained mobile performance.
+
 ### Test guest audio
 
 The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz.

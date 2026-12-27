@@ -8,8 +8,13 @@ fn prism_captures_full_depth_and_blend_pass_without_changing_guest_ram() {
     let mut machine = XboxCore::boot(Some(&xbe), RamSize::Retail).unwrap();
     let mut reference = XboxCore::boot(Some(&xbe), RamSize::Retail).unwrap();
     machine.enable_replay(true);
+    let mut profile = vektor_core::FrameProfile::default();
     for _ in 0..2 {
-        machine.run_frame([Pad::default(); 4]).unwrap();
+        profile.instructions = u64::MAX;
+        machine
+            .run_frame_with_profile([Pad::default(); 4], Some(&mut profile))
+            .unwrap();
+        assert!(profile.instructions > 0 && profile.instructions < u64::MAX);
         reference.run_frame([Pad::default(); 4]).unwrap();
         let frame = machine.render_pass().unwrap();
         assert_eq!(frame.vertices.len(), 318 * 3);
@@ -23,6 +28,8 @@ fn prism_captures_full_depth_and_blend_pass_without_changing_guest_ram() {
         );
         assert_eq!(machine.ram(), reference.ram());
         assert_eq!(machine.video(), reference.video());
+        assert_eq!(machine.cycles(), reference.cycles());
+        assert_eq!(machine.audio(), reference.audio());
     }
     let saved = machine.save_state().unwrap();
     machine.load_state(&saved).unwrap();

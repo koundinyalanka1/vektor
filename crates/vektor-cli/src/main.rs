@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, HEIGHT, Pad, RamSize, WIDTH};
-use vektor_core::{XboxCore, prism, probe};
+use vektor_core::{FrameProfile, XboxCore, prism, probe};
 
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--fast-fpu] [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
@@ -66,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut expected_audio = None;
     let mut trace = false;
     let mut profile = false;
+    let mut csv_path = None;
     let mut shader_dir = None;
     let mut fast_fpu = false;
     let mut expected = None;
@@ -83,6 +84,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--fast-fpu" => fast_fpu = true,
             "--shader-cache" => shader_dir = Some(PathBuf::from(value()?)),
             "--profile" => profile = true,
+            "--profile-csv" => {
+                profile = true;
+                csv_path = Some(PathBuf::from(value()?));
+            }
             "--frames" => frames = value()?.parse()?,
             "--ram" => {
                 ram = match value()?.as_str() {
@@ -154,15 +159,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sound = audio_path.map(|p| wave(p, frames)).transpose()?;
     let mut audio_hash = 0xcbf29ce484222325u64;
+    let mut csv = csv_path
+        .map(File::create_new)
+        .transpose()?
+        .map(io::BufWriter::new);
+    if let Some(out) = &mut csv {
+        writeln!(
+            out,
+            "frame,wall_ns,cpu_ns,kernel_ns,gpu_ns,scanout_ns,instructions,kernel_calls,decodes,chains,dma_words,triangles"
+        )?;
+    }
+    let mut totals = FrameProfile::default();
     let mut timings = Vec::new();
     if profile {
         timings.try_reserve_exact(usize::try_from(frames)?)?;
     }
     for _ in 0..frames {
+        let mut parts = FrameProfile::default();
+        let counters = |core: &XboxCore| {
+            [
+                core.decodes(),
+                core.chains(),
+                core.gpu_work().0,
+                core.gpu_work().1,
+            ]
+        };
+        let before = counters(&core);
         let start = profile.then(Instant::now);
-        let step = core.run_frame(pads);
+        let step = core.run_frame_with_profile(pads, csv.is_some().then_some(&mut parts));
         if let Some(start) = start {
-            timings.push(start.elapsed());
+            let elapsed = start.elapsed();
+            timings.push(elapsed);
+            if let Some(out) = &mut csv {
+                totals.cpu += parts.cpu;
+                totals.kernel += parts.kernel;
+                totals.gpu += parts.gpu;
+                totals.scanout += parts.scanout;
+                totals.instructions += parts.instructions;
+                totals.calls += parts.calls;
+                let after = counters(&core);
+                let [decode, chain, words, triangles]: [u64; 4] =
+                    std::array::from_fn(|i| after[i].wrapping_sub(before[i]));
+                writeln!(
+                    out,
+                    "{},{},{},{},{},{},{},{},{decode},{chain},{words},{triangles}",
+                    core.frames(),
+                    elapsed.as_nanos(),
+                    parts.cpu.as_nanos(),
+                    parts.kernel.as_nanos(),
+                    parts.gpu.as_nanos(),
+                    parts.scanout.as_nanos(),
+                    parts.instructions,
+                    parts.calls
+                )?;
+            }
         }
         if trace {
             for call in core.take_kernel_trace() {
@@ -193,6 +243,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dest.write_all(data.as_flattened())?;
         }
     }
+    if let Some(out) = &mut csv {
+        out.flush()?;
+    }
     if let Some(dest) = sound.as_mut() {
         dest.flush()?;
     }
@@ -213,6 +266,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     if profile {
         report_timings(&mut timings);
+        if csv.is_some() {
+            let ms = |t: Duration| t.as_secs_f64() * 1000. / frames as f64;
+            println!(
+                "mean_cpu_ms={:.3} mean_kernel_ms={:.3} mean_gpu_ms={:.3} mean_scanout_ms={:.3} instructions={} kernel_calls={}",
+                ms(totals.cpu),
+                ms(totals.kernel),
+                ms(totals.gpu),
+                ms(totals.scanout),
+                totals.instructions,
+                totals.calls
+            );
+        }
     }
     if shader_dir.is_some() {
         let stats = core.shader_stats();
