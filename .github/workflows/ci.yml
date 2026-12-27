@@ -222,6 +222,46 @@ jobs:
           "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/triangle-runtime/default.xbe \
             -TITLE:NxdkTriangle target/triangle-runtime/main.exe
           cargo test --release --locked -p vektor-core --test triangle -- --ignored --nocapture
+  cpu-recordings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SingleStepTests/80386
+          ref: 96d4dca7dca4111928391204e0bec7b15ebae757
+          path: target/386ex
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /v1_ex_real_mode/00.MOO.gz
+            /v1_ex_real_mode/01.MOO.gz
+            /v1_ex_real_mode/11.MOO.gz
+            /v1_ex_real_mode/19.MOO.gz
+            /v1_ex_real_mode/29.MOO.gz
+            /v1_ex_real_mode/39.MOO.gz
+            /v1_ex_real_mode/0FA3.MOO.gz
+            /v1_ex_real_mode/0FA4.MOO.gz
+            /v1_ex_real_mode/0FAC.MOO.gz
+            /v1_ex_real_mode/0FAF.MOO.gz
+            /v1_ex_real_mode/6601.MOO.gz
+            /v1_ex_real_mode/66F7.6.MOO.gz
+            /v1_ex_real_mode/66F7.7.MOO.gz
+            /v1_ex_real_mode/6701.MOO.gz
+            /v1_ex_real_mode/67F7.3.MOO.gz
+            /v1_ex_real_mode/6766C1.4.MOO.gz
+            /v1_ex_real_mode/67660FBC.MOO.gz
+            /v1_ex_real_mode/67660FBD.MOO.gz
+      - name: Replay arithmetic and addressing recordings from a physical 386EX
+        run: |
+          export VEKTOR_386="$PWD/target/386ex/v1_ex_real_mode"
+          files=("$VEKTOR_386"/*.MOO.gz)
+          test "${#files[@]}" -eq 18
+          gzip -d -- "${files[@]}"
+          cargo test --locked -p vektor-cpu --lib recorded_real_mode -- --ignored --nocapture
   arm64-profile:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12

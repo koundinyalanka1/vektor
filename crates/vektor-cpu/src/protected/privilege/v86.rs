@@ -13,7 +13,14 @@ impl X86Cpu {
         self.system.bounds[index as usize] = Descriptor {
             base: u32::from(selector) << 4,
             limit: 65535,
-            rights: if index == 1 { 0xfb00 } else { 0xf300 },
+            // In real mode CS overrides can also write memory.
+            rights: if self.real() {
+                0x9300
+            } else if index == 1 {
+                0xfb00
+            } else {
+                0xf300
+            },
         }
         .into();
     }

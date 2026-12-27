@@ -451,10 +451,11 @@ impl X86Cpu {
                 return Ok((count, Exit::Idle));
             }
             let code = self.code_segment();
-            if self.eip == vektor_common::CALLBACK_RETURN && code.hle() {
+            let hle = code.hle() && !self.real();
+            if self.eip == vektor_common::CALLBACK_RETURN && hle {
                 return Ok((count, Exit::CallbackReturn));
             }
-            if (0x80000001..=0x80000176).contains(&self.eip) && code.hle() {
+            if (0x80000001..=0x80000176).contains(&self.eip) && hle {
                 return Ok((count, Exit::Kernel(self.eip as u16)));
             }
             let slot = match cache.resolve(bus, self.eip, code, last) {

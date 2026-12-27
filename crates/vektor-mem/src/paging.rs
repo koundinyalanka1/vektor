@@ -146,6 +146,24 @@ impl XboxMemory {
         Ok(u32::from_le_bytes(result))
     }
     pub(super) fn translate(&mut self, c: Paging, va: u32, access: Access) -> GuestResult<u32> {
+        if !c.enabled {
+            if (va as usize) < self.ram.len() {
+                return Ok(va);
+            }
+            if access != Access::Fetch && device(va).is_some() {
+                if va.wrapping_sub(PRAMIN) < INSTANCE_SIZE {
+                    if let Some(base) = self.instance_window() {
+                        return Ok(base + (va - PRAMIN));
+                    }
+                }
+                return Ok(va);
+            }
+            return Err(match access {
+                Access::Fetch => Fault::Execute(va),
+                Access::Read => Fault::Read(va),
+                _ => Fault::Write(va),
+            });
+        }
         let write = matches!(access, Access::Check | Access::Write);
         Walk {
             ram: self,
@@ -236,6 +254,7 @@ mod tests {
         }
     }
     const GUEST: Paging = Paging {
+        enabled: true,
         cr3: 0x1000,
         cr4: 0,
         user: true,
@@ -247,6 +266,25 @@ mod tests {
             mem.write_word(KERNEL + p, v).unwrap();
         }
         mem
+    }
+    #[test]
+    fn disabled_paging_bypasses_hle_aliases_and_cr3() {
+        let mut mem = map(&[(0, 0x00ff3344)]);
+        let mut ports = Ports;
+        let mut bus = CpuBus::new(&mut mem, &mut ports);
+        assert_eq!(bus.read32(0), Err(Fault::Read(0)));
+        bus.set_paging(Some(Paging {
+            enabled: false,
+            ..GUEST
+        }));
+        assert_eq!(bus.fetch8(0), Ok(0x44));
+        let before = bus.stamp(0).unwrap();
+        bus.write32(0, 0xcc).unwrap();
+        assert_ne!(bus.stamp(0).unwrap(), before);
+        assert_eq!(bus.read32(0xfed00004), Ok(91));
+        assert_eq!(bus.read32(KERNEL), Err(Fault::Read(KERNEL)));
+        bus.set_paging(None);
+        assert_eq!(bus.read32(KERNEL), Ok(0xcc));
     }
     #[test]
     fn split_store_preflights_protection_and_never_dirties_first_page_on_failure() {

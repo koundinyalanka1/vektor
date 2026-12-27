@@ -68,6 +68,8 @@ pub struct CodeStamp {
 /// IA-32 translation state for a guest-installed page hierarchy.
 #[derive(Clone, Copy, Debug)]
 pub struct Paging {
+    /// CR0.PG. When clear, linear addresses are physical, including page zero.
+    pub enabled: bool,
     pub cr3: u32,
     pub cr4: u32,
     pub user: bool,

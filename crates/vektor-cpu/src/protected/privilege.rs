@@ -33,7 +33,9 @@ impl Descriptor {
 }
 impl X86Cpu {
     pub(super) fn cpl(&self) -> u16 {
-        if self.flags.virtual_mode() {
+        if self.real() {
+            0
+        } else if self.flags.virtual_mode() {
             3
         } else {
             self.system.selectors[1] & 3
@@ -61,7 +63,9 @@ impl X86Cpu {
     }
     fn paging_for(&self, level: u16) -> Option<vektor_common::Paging> {
         let cr = self.system.cr;
-        (cr[3] & !31 != 0).then_some(vektor_common::Paging {
+        let enabled = cr[0] >> 31 != 0;
+        (!enabled || cr[3] & !31 != 0).then_some(vektor_common::Paging {
+            enabled,
             cr3: cr[3],
             cr4: cr[4],
             user: level == 3,
@@ -217,7 +221,7 @@ impl X86Cpu {
         call: bool,
         resume: u32,
     ) -> GuestResult<u32> {
-        if self.flags.virtual_mode() {
+        if self.real() || self.flags.virtual_mode() {
             if pc > 65535 {
                 return Err(Fault::Protection(0));
             }
@@ -327,6 +331,28 @@ impl X86Cpu {
         error: Option<u32>,
         software: bool,
     ) -> GuestResult<u32> {
+        if self.real() {
+            let table = self.system.idt.unwrap_or(Table {
+                base: 0,
+                limit: 1023,
+            });
+            let offset = u32::from(vector) * 4;
+            if offset + 3 > table.limit {
+                return Err(Fault::Protection(0));
+            }
+            let ptr = word_at(bus, table.base.wrapping_add(offset), Dword)?;
+            let flags = self.flags.materialize();
+            self.save_frame(
+                bus,
+                Word,
+                &[ret, u32::from(self.system.selectors[1]), flags],
+            )?;
+            self.paragraph(1, (ptr >> 16) as u16);
+            self.flags.load_flags(flags & !0x40300, Dword);
+            self.flags.set_resume(false);
+            self.system.shadow = 0;
+            return Ok(ptr & 0xffff);
+        }
         let idt_code = u32::from(vector) * 8 + 2;
         let bad = if self.system.idt.is_some() {
             Fault::Protection(idt_code)
@@ -444,7 +470,7 @@ impl X86Cpu {
             0
         };
         let cursor = self.stack_adjust(sp, (2 + u32::from(flags)) * n + u32::from(pop));
-        if self.flags.virtual_mode() {
+        if self.real() || self.flags.virtual_mode() {
             if pc > 65535 {
                 return Err(Fault::Protection(0));
             }

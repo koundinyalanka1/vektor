@@ -404,6 +404,19 @@ impl X86Cpu {
                         pair >> (2 * bits - n) & 1 != 0,
                     )
                 };
+                // Counts 17..31 for a 16-bit destination are architecturally
+                // undefined. Both the 386EX capture and EPYC repeat the
+                // source word instead of shifting zeroes into it.
+                let r = if n > bits {
+                    let source = b as u16;
+                    u32::from(if right {
+                        source.rotate_right(n - bits)
+                    } else {
+                        source.rotate_left(n - bits)
+                    })
+                } else {
+                    r
+                };
                 dst.write(r, self, bus, width)?;
                 self.flags.record(Kind::Logic, 0, 0, r, width);
                 self.flags

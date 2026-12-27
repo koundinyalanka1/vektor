@@ -1502,3 +1502,72 @@ fn repne_copy_ignores_zero_and_rep_ret_consumes_one_return_address() {
     assert_eq!(&m.0[160..163], &[3, 4, 5]);
     assert_eq!((c.gpr[ECX], c.eip, c.gpr[ESP]), (0, 50, 484));
 }
+
+#[test]
+fn real_mode_vector_saves_a_word_frame_and_restores_if() {
+    let mut m = Flat(vec![0; 1024], 0);
+    m.write32(0x80, 0x00130010).unwrap();
+    m.write_bytes(256, &[0xfb, 0xcd, 0x20, 0xf4]).unwrap();
+    m.write_bytes(
+        320,
+        &[
+            0xb8, 0xde, 0xc0, // mov ax,0xc0de
+            0x2e, 0xa3, 0x20, 0, // mov cs:[20h],ax
+            0xcf,
+        ],
+    )
+    .unwrap();
+    let mut c = X86Cpu::real_mode(0x0f, 0x10, 0x20, 0x100);
+    c.gpr[ESP] |= 0x12340000;
+    let mut cache = BlockCache::new(vec![]);
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!(c.gpr[ESP], 0x123400fa);
+    assert_eq!(&m.0[0x2fa..0x300], &[0x13, 0, 0x0f, 0, 2, 2]);
+    assert!(!c.flags.interrupts());
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert!(c.halted() && c.flags.interrupts());
+    assert_eq!(c.eip, 0x14);
+    assert_eq!(c.gpr[ESP], 0x12340100);
+    assert_eq!(&m.0[0x150..0x152], &[0xde, 0xc0]);
+}
+
+#[test]
+fn protected_mode_entry_loads_code_defaults_and_disallows_paging_without_pe() {
+    let mut m = Flat(vec![0; 1024], 0);
+    m.write_bytes(
+        256,
+        &[
+            0x0f, 1, 0x16, 0x70, 0, // lgdt [70h]
+            0xb8, 1, 0, 0x0f, 1, 0xf0, // lmsw ax
+            0xea, 0x40, 1, 8, 0, // jmp 8:140h
+        ],
+    )
+    .unwrap();
+    m.write_bytes(0x70, &[15, 0, 128, 0, 0, 0]).unwrap();
+    m.write_bytes(0x88, &[255, 255, 0, 0, 0, 0x9b, 0xcf, 0])
+        .unwrap();
+    m.write_bytes(320, &[0xb8, 0, 0, 0, 0x80, 0x0f, 0x22, 0xc0])
+        .unwrap();
+    let mut c = X86Cpu::real_mode(0x10, 0, 0, 0x100);
+    let mut cache = BlockCache::new(vec![]);
+    c.run(&mut m, &mut cache, 5).unwrap();
+    assert!(!c.real());
+    assert_eq!((c.eip, c.gpr[EAX]), (325, 0x80000000));
+    // PG=1 with PE=0 raises #GP. The real mode IVT is not a valid
+    // protected IDT, so the nested fault becomes a triple fault.
+    assert_eq!(
+        c.run(&mut m, &mut cache, 1),
+        Err(Fault::TripleFault { eip: 325 })
+    );
+}
+
+#[test]
+fn double_shifts_beyond_word_size_repeat_source_on_both_sides() {
+    let (mut c, mut m, mut cache) =
+        program(&[0x66, 0x0f, 0xa4, 0xd0, 25, 0x66, 0x0f, 0xac, 0xd1, 25]);
+    c.gpr[EAX] = 0xff009474;
+    c.gpr[ECX] = 0xaabb9474;
+    c.gpr[EDX] = 0x1140;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.gpr[EAX], c.gpr[ECX]), (0xff008022, 0xaabba008));
+}

@@ -5,6 +5,8 @@ use Width::{Dword, Word};
 mod counters;
 mod debug;
 mod privilege;
+#[cfg(test)]
+mod recordings;
 mod segments;
 use segments::Bounds;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
@@ -262,8 +264,28 @@ impl X86Cpu {
             self.fs_base = base;
         }
     }
+    pub(super) fn real(&self) -> bool {
+        self.system.cr[0] & 1 == 0
+    }
+    /// Standalone real-address execution, with no BIOS, ROM or A20 wrap.
+    /// XBE boot continues to use the flat, protected-mode constructor.
+    pub fn real_mode(cs: u16, ip: u16, ss: u16, sp: u16) -> Self {
+        let mut c = Self::new(ip.into(), sp.into());
+        c.system.cr[0] = 0x10;
+        c.system.cr[4] = 0;
+        c.system.idt = Some(Table {
+            base: 0,
+            limit: 1023,
+        });
+        for (i, sel) in [0, cs, ss, 0, 0, 0].into_iter().enumerate() {
+            c.paragraph(i as u8, sel);
+        }
+        c.system.shadow = 0;
+        c.flags.load_flags(2, Dword);
+        c
+    }
     fn load_segment(&mut self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<()> {
-        if self.flags.virtual_mode() {
+        if self.real() || self.flags.virtual_mode() {
             self.paragraph(s, sel);
             return Ok(());
         }
@@ -368,7 +390,7 @@ impl X86Cpu {
             }
             return Ok(true);
         }
-        if self.system.idt.is_none() || !self.interruptible() {
+        if (!self.real() && self.system.idt.is_none()) || !self.interruptible() {
             return Ok(false);
         }
         let Some(vector) = bus.pending_irq() else {
@@ -424,7 +446,7 @@ impl X86Cpu {
     /// delivering #GP can be handled normally, but #GP during #PF is #DF.
     /// No recursive instruction execution occurs while looking up the gate.
     pub(super) fn handle_fault(&mut self, e: Fault, bus: &mut impl Bus) -> GuestResult<()> {
-        if self.system.idt.is_none() {
+        if !self.real() && self.system.idt.is_none() {
             return Err(e);
         }
         let (mut vector, mut error) = self.exception(e, bus)?;
@@ -474,7 +496,7 @@ impl X86Cpu {
         bus: &mut impl Bus,
         next: &mut u32,
     ) -> GuestResult<()> {
-        if self.flags.virtual_mode()
+        if (self.real() || self.flags.virtual_mode())
             && matches!(op, SysOp::Arpl | SysOp::Inspect(_) | SysOp::Group(0..=5))
         {
             return Err(Fault::Instruction {
@@ -541,8 +563,8 @@ impl X86Cpu {
                     let value = self.gpr[idx as usize];
                     *slot = match (debug, id) {
                         (false, 0) => {
-                            if value & 0x80000001 != 0x80000001 {
-                                return Err(Fault::Unsupported("leaving paged protected mode"));
+                            if value & 0x80000001 == 0x80000000 {
+                                return Err(Fault::Protection(0));
                             }
                             if value & 0x60000000 == 0x20000000 {
                                 return Err(Fault::Protection(0));
@@ -595,7 +617,7 @@ impl X86Cpu {
             SysOp::Sysenter(enter) => {
                 let [cs, sp, pc] = self.system.sysenter;
                 let cs = cs as u16 & !3;
-                if cs == 0 {
+                if self.real() || cs == 0 {
                     return Err(Fault::Protection(0));
                 }
                 let sel = if enter { cs } else { cs.wrapping_add(16) | 3 };
@@ -689,7 +711,9 @@ impl X86Cpu {
                 *next = self.far_transfer(bus, sel, pc, w, call, *next)?;
             }
             SysOp::Return { flags: true, .. }
-                if !self.flags.virtual_mode() && self.flags.materialize() & 0x4000 != 0 =>
+                if !self.real()
+                    && !self.flags.virtual_mode()
+                    && self.flags.materialize() & 0x4000 != 0 =>
             {
                 *next = self.return_task(bus, *next)?;
             }
@@ -836,7 +860,7 @@ impl X86Cpu {
                 12 => src.write(self.system.cr[0], self, bus, target)?,
                 14 => {
                     let v = src.read(self, bus, Word)?;
-                    self.system.cr[0] = (self.system.cr[0] & !14) | (v & 14);
+                    self.system.cr[0] = (self.system.cr[0] & !14) | (v & 15);
                 }
                 // HLE software mappings are checked at every bus access.
                 15 => {
