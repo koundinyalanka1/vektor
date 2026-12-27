@@ -56,45 +56,6 @@ fn edge(a: Vertex, b: Vertex, x: i64, y: i64) -> i64 {
 fn inclusive(a: Vertex, b: Vertex) -> bool {
     b.y < a.y || (b.y == a.y && b.x > a.x)
 }
-fn compare(function: u32, source: u32, stored: u32) -> bool {
-    match function {
-        0x201 => source < stored,
-        0x202 => source == stored,
-        0x203 => source <= stored,
-        0x204 => source > stored,
-        0x205 => source != stored,
-        0x206 => source >= stored,
-        0x207 => true,
-        _ => false,
-    }
-}
-fn blend(state: &Kelvin, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
-    if state.src == 0x302 && state.dst == 0x303 {
-        let alpha = u32::from(src[3]);
-        return std::array::from_fn(|i| {
-            ((u32::from(src[i]) * alpha + u32::from(dst[i]) * (255 - alpha) + 127) / 255) as u8
-        });
-    }
-    std::array::from_fn(|i| {
-        let factor = |mode: u32| -> u32 {
-            match mode {
-                0 => 0,
-                1 => 255,
-                0x300 => src[i] as u32,
-                0x301 => 255 - src[i] as u32,
-                0x302 => src[3] as u32,
-                0x303 => 255 - src[3] as u32,
-                0x304 => dst[3] as u32,
-                0x305 => 255 - dst[3] as u32,
-                0x306 => dst[i] as u32,
-                _ => 255 - dst[i] as u32,
-            }
-        };
-        let combined = src[i] as u32 * factor(state.src) + dst[i] as u32 * factor(state.dst);
-        ((combined + 127) / 255).min(255) as u8
-    })
-}
-
 /// Intersect the three half-planes with a horizontal row of pixel centers.
 /// Each edge test is affine in x. An exclusive edge needs a value of at least 1.
 struct Edges {
@@ -165,20 +126,9 @@ impl Gradient {
         self.z += step.z;
     }
     #[inline]
-    fn shade(
-        &self,
-        state: &Kelvin,
-        dst: [u8; 4],
-        source: Option<&Fragment>,
-        stq: [f64; 3],
-    ) -> [u8; 4] {
+    fn shade(&self, source: Option<&Fragment>, stq: [f64; 3]) -> [u8; 4] {
         let diffuse = self.color.map(|n| n as u8);
-        let src = source.map_or(diffuse, |shader| shader.apply(diffuse, stq));
-        if state.blend {
-            blend(state, src, dst)
-        } else {
-            src
-        }
+        source.map_or(diffuse, |shader| shader.apply(diffuse, stq))
     }
 }
 
@@ -360,11 +310,12 @@ impl Target {
                 let bytes =
                     mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
                 for pixel in bytes.chunks_exact_mut(4) {
-                    let dst: [u8; 4] = (&*pixel).try_into().unwrap();
-                    let color = u32::from_le_bytes(sample.shade(state, dst, program, coord));
-                    pixel.copy_from_slice(
-                        &((color & mask) | (u32::from_le_bytes(dst) & !mask)).to_le_bytes(),
-                    );
+                    let src = sample.shade(program, coord);
+                    if state.tests.alpha_passes(src[3]) {
+                        let old = u32::from_le_bytes((&*pixel).try_into().unwrap());
+                        let color = state.combine(src, old);
+                        pixel.copy_from_slice(&((color & mask) | (old & !mask)).to_le_bytes());
+                    }
                     sample.advance(&step, area);
                     if SHADE {
                         for i in 0..3 {
@@ -374,16 +325,22 @@ impl Target {
                 }
             } else if let Some(depth) = self.depth {
                 for x in range {
-                    let index = depth.at(x, y);
-                    let z = (sample.z / area) as u32;
-                    if compare(state.depth_func, z, get(mem, index) >> 8) {
-                        if state.depth_write {
-                            store(mem, index, z << 8, 0xffff_ff00)?;
+                    // Delay shading for occluded fragments unless the alpha test
+                    // must run before stencil and depth side effects.
+                    let shaded = state.tests.alpha.then(|| sample.shade(program, coord));
+                    if shaded.is_none_or(|src| state.tests.alpha_passes(src[3])) {
+                        let index = depth.at(x, y);
+                        let old = get(mem, index);
+                        let (visible, zeta) = state.test_zeta((sample.z / area) as u32, old);
+                        if zeta != old {
+                            mem.write_phys(index, &zeta.to_le_bytes())?;
                         }
-                        let index = self.color.at(x, y);
-                        let pixel =
-                            sample.shade(state, get(mem, index).to_le_bytes(), program, coord);
-                        store(mem, index, u32::from_le_bytes(pixel), mask)?;
+                        if visible && mask != 0 {
+                            let index = self.color.at(x, y);
+                            let src = shaded.unwrap_or_else(|| sample.shade(program, coord));
+                            let color = state.combine(src, get(mem, index));
+                            store(mem, index, color, mask)?;
+                        }
                     }
                     sample.advance(&step, area);
                     if SHADE {

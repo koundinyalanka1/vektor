@@ -147,7 +147,10 @@ impl Capture {
             || (g.transform.enabled() && g.primitive == 1)
             || g.color_mask.is_some_and(|mask| mask != u32::MAX)
             || g.depth_test && g.depth_func != 0x201
-            || g.blend && (g.src != 0x302 || g.dst != 0x303)
+            || g.tests.alpha
+            || g.tests.stencil
+            || g.tests.logic
+            || g.blend && (g.src != 0x302 || g.dst != 0x303 || g.equation != 0x8006)
         {
             return None;
         }

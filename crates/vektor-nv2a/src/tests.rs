@@ -642,3 +642,108 @@ fn blit_survives_object_rebind_and_mid_packet_snapshot() {
         }
     }
 }
+
+fn pixel_result(stream: &[u32]) -> (u32, u32) {
+    let (mut gpu, mut mem) = fixture();
+    send(&mut gpu, &mut mem, stream).unwrap();
+    let word = |at: usize| u32::from_le_bytes(mem.ram()[at..at + 4].try_into().unwrap());
+    (word(0x2000), word(0x3000))
+}
+#[test]
+fn alpha_discard_precedes_stencil_and_depth_side_effects() {
+    let mut s = setup();
+    s.extend([
+        method(0x290, 1),
+        1,
+        method(0x300, 1),
+        1,
+        method(0x33c, 2),
+        0x204,
+        0x7f,
+        method(0x30c, 1),
+        1,
+        method(0x354, 3),
+        0x201,
+        0x0101_0101,
+        1,
+        method(0x32c, 1),
+        1,
+        method(0x360, 7),
+        0x0f,
+        0x202,
+        0xbb,
+        0x0f,
+        0x150a,
+        0x1e03,
+        0x1e02,
+    ]);
+    quad(&mut s, 0x7f00_ff00, 1.);
+    assert_eq!(pixel_result(&s), (0xff00_0000, 0xffff_ffab));
+    quad(&mut s, 0x8000_ff00, 2.);
+    assert_eq!(pixel_result(&s), (0x8000_ff00, 0x02ac));
+    // Stencil fails. Invert the low nibble and preserve both color and Z.
+    quad(&mut s, 0xffff_ffff, 1.);
+    assert_eq!(pixel_result(&s), (0x8000_ff00, 0x02a3));
+    // Stencil passes, depth fails. Decrement exactly once per pixel.
+    s.extend([method(0x368, 1), 3]);
+    quad(&mut s, 0xffff_ffff, 10.);
+    assert_eq!(pixel_result(&s), (0x8000_ff00, 0x02a2));
+}
+
+#[test]
+fn stencil_only_obeys_control0_and_preserves_z() {
+    let mut s = setup();
+    s.extend([
+        method(0x32c, 1),
+        1,
+        method(0x368, 1),
+        0x55,
+        method(0x378, 1),
+        0x1e01,
+        method(0x35c, 1),
+        1,
+    ]);
+    quad(&mut s, 0xff00_00ff, 0.);
+    assert_eq!(pixel_result(&s), (0xffff_0000, 0xffff_ffab));
+    s.extend([method(0x290, 1), 1]);
+    quad(&mut s, 0xff00_ff00, 0.);
+    assert_eq!(pixel_result(&s), (0xff00_ff00, 0xffff_ff55));
+}
+
+#[test]
+fn constant_color_subtract_extrema_and_masked_logic() {
+    let mut s = setup();
+    s.extend([
+        method(0x304, 1),
+        1,
+        method(0x344, 4),
+        0x8001,
+        0,
+        0x8040_2010,
+        0x8006,
+    ]);
+    quad(&mut s, 0xffff_ffff, 1.);
+    assert_eq!(pixel_result(&s).0, 0x8040_2010);
+    s.extend([method(0x344, 2), 1, 1, method(0x350, 1), 0x800b]);
+    quad(&mut s, 0x1008_4020, 1.);
+    assert_eq!(pixel_result(&s).0, 0x7020_0008);
+    s.extend([method(0x344, 2), 0, 0, method(0x350, 1), 0x8008]);
+    quad(&mut s, 0x2000_ff40, 1.);
+    assert_eq!(pixel_result(&s).0, 0x7040_ff08);
+    s.extend([method(0x350, 1), 0x8007]);
+    quad(&mut s, 0xff02_88ff, 1.);
+    assert_eq!(pixel_result(&s).0, 0x7040_8802);
+    s.extend([method(0x17bc, 2), 1, 0x1506, method(0x358, 1), 0x0001_0001]);
+    quad(&mut s, 0xffff_ffff, 1.);
+    assert_eq!(pixel_result(&s).0, 0x70bf_88fd);
+}
+
+#[test]
+fn invalid_stencil_operation_rejected_before_any_sample() {
+    let (mut gpu, mut mem) = fixture();
+    let mut s = setup();
+    s.extend([method(0x32c, 1), 1, method(0x378, 1), 0x1e07]);
+    quad(&mut s, 0xffff_ffff, 1.);
+    assert!(send(&mut gpu, &mut mem, &s).is_err());
+    assert_eq!(&mem.ram()[0x2000..0x2004], &0xff00_0000u32.to_le_bytes());
+}

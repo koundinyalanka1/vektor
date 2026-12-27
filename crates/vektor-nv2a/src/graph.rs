@@ -39,6 +39,7 @@ pub(super) struct Kelvin {
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_func: u32,
+    pub tests: super::pixel::Tests,
     pub blend: bool,
     pub src: u32,
     pub dst: u32,
@@ -97,6 +98,7 @@ vektor_common::state_fields!(
         depth_test,
         depth_write,
         depth_func,
+        tests,
         blend,
         src,
         dst,
@@ -173,6 +175,9 @@ impl Kelvin {
             0x260..=0x27c | 0xa60..=0xadc | 0x1e40..=0x1e60 => self.combiners.set(offset, value)?,
             0x288 | 0x28c => {
                 self.final_words.get_or_insert([0; 2])[((offset - 0x288) / 4) as usize] = value
+            }
+            0x290 | 0x300 | 0x32c | 0x33c | 0x340 | 0x34c | 0x360..=0x378 | 0x17bc | 0x17c0 => {
+                self.tests.set(offset, value)?
             }
             0x304 => self.blend = value != 0,
             0x308 => self.cull = value != 0,
@@ -365,24 +370,14 @@ impl Kelvin {
             8 if count % 4 == 0 => count / 2,
             _ => return Err(Fault::Unsupported("incomplete Kelvin primitive")),
         };
-        let mut target = Target::new(self, mem, self.depth_test)?;
+        self.tests.validate(self)?;
+        let mut target = Target::new(self, mem, self.depth_test || self.tests.stencil)?;
         target.fragment = Fragment::compile(self, mem, pixels)?;
         if self.cull
             && (!matches!(self.face, 0x404 | 0x405 | 0x408)
                 || !matches!(self.winding, 0x900 | 0x901))
         {
             return Err(Fault::Unsupported("invalid face culling mode"));
-        }
-        if self.depth_test && !(0x200..=0x207).contains(&self.depth_func) {
-            return Err(Fault::Unsupported("Kelvin depth function"));
-        }
-        if self.blend
-            && (self.equation != 0x8006
-                || ![self.src, self.dst]
-                    .iter()
-                    .all(|v| matches!(v, 0 | 1 | 0x300..=0x307)))
-        {
-            return Err(Fault::Unsupported("Kelvin blend state"));
         }
         let mut capture = self.shaders.capture.take();
         if triangles != 0 {

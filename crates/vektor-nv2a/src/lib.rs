@@ -11,6 +11,7 @@ mod graph;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod pipeline_tests;
+mod pixel;
 mod raster;
 pub mod replay;
 mod spirv;
