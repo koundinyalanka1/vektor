@@ -3,6 +3,7 @@
 //! P, X and Y addresses are word indices. Only the host MMIO aperture
 //! uses four-byte spacing. Data words carry 24 bits and A/B carry 56.
 pub(crate) mod dma;
+mod parallel;
 use crate::voice::MixBuffer;
 use vektor_common::{Fault, GuestResult};
 const MASK: u32 = 0x00ff_ffff;
@@ -97,6 +98,7 @@ enum Transfer {
     None,
     Register(usize, u32),
     Store(bool, u32, u32),
+    Accumulator(usize, i64),
 }
 
 impl Dsp {
@@ -247,9 +249,7 @@ impl Dsp {
             return Err(Fault::Unsupported("DSP parallel move"));
         }
         let reg = (((field >> 9) & 24) | ((field >> 8) & 7)) as usize;
-        if reg < 4 {
-            return Err(Fault::Unsupported("DSP long move"));
-        }
+        debug_assert!(reg >= 4);
         let y = field & 0x800 != 0;
         let read = field & 0x80 != 0;
         let effective = field & 0x40 != 0;
@@ -257,27 +257,7 @@ impl Dsp {
         if effective && code == 0x34 && read {
             return Ok(Transfer::Register(reg, self.fetch()?));
         }
-        let addr = if !effective {
-            code
-        } else if code == 0x30 {
-            self.fetch()?
-        } else {
-            let r = (code & 7) as usize;
-            let base = self.core.r[r];
-            let n = self.core.n[r];
-            let (addr, post) = match code >> 3 {
-                0 => (base, base.wrapping_sub(n)),
-                1 => (base, base + n),
-                2 => (base, base.wrapping_sub(1)),
-                3 => (base, base + 1),
-                4 => (base, base),
-                5 => (base + n, base),
-                7 => (base.wrapping_sub(1), base.wrapping_sub(1)),
-                _ => return Err(Fault::Unsupported("DSP effective address")),
-            };
-            self.core.r[r] = post & MASK;
-            addr & MASK
-        };
+        let addr = self.address(effective, code)?;
         Ok(if read {
             Transfer::Register(reg, self.load(y, addr, mix)?)
         } else {
@@ -446,15 +426,18 @@ impl Dsp {
                     }
                 }
                 _ => {
-                    let mv = self.transfer(op, &mix)?;
+                    let moves = self.parallel(op, &mix)?;
                     self.alu(op as u8)?;
-                    match mv {
-                        Transfer::None => (),
-                        Transfer::Register(i, v) => self.set(i, v)?,
-                        Transfer::Store(false, addr, v) if addr >= 0xffffc0 => {
-                            self.peripheral_write(addr, v, &mut mix, bus)?
+                    for mv in moves {
+                        match mv {
+                            Transfer::None => (),
+                            Transfer::Accumulator(i, v) => self.core.acc[i] = v,
+                            Transfer::Register(i, v) => self.set(i, v)?,
+                            Transfer::Store(false, addr, v) if addr >= 0xffffc0 => {
+                                self.peripheral_write(addr, v, &mut mix, bus)?
+                            }
+                            Transfer::Store(y, addr, v) => self.store(y, addr, v, &mut mix)?,
                         }
-                        Transfer::Store(y, addr, v) => self.store(y, addr, v, &mut mix)?,
                     }
                 }
             }
