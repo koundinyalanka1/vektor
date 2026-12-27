@@ -1,5 +1,6 @@
 //! Coppermine floating-point and packed execution. The current x87 backend
 //! supports extended arithmetic and opt-in host f64. MMX shares its physical register file. No host SIMD required.
+mod env;
 mod extended;
 mod fx;
 mod mmx;
@@ -15,7 +16,8 @@ use vektor_common::{Bus, Fault, GuestResult};
 pub(super) enum NumericOp {
     X87 {
         opcode: u8,
-        reg: u8,
+        modrm: u8,
+        short: bool,
     },
     Mmx {
         opcode: u8,
@@ -40,6 +42,7 @@ pub struct NumericState {
     mmx: bool,
     control: u16,
     status: u16,
+    last: env::Last,
     /// Lane zero is the least significant dword. Preserve bit patterns on moves.
     pub xmm: [[u32; 4]; 8],
     pub mxcsr: u32,
@@ -53,7 +56,8 @@ vektor_common::state_fields!(
         control,
         status,
         xmm,
-        mxcsr
+        mxcsr,
+        last
     },
     |s| s.top < 8 && s.mxcsr & !0xffbf == 0
 );
@@ -67,6 +71,7 @@ impl Default for NumericState {
             mmx: false,
             control: 0x037f,
             status: 0,
+            last: env::Last::default(),
             xmm: [[0; 4]; 8],
             mxcsr: 0x1f80,
         }
@@ -111,7 +116,31 @@ impl X86Cpu {
         fast: bool,
     ) -> GuestResult<()> {
         match op {
-            NumericOp::X87 { opcode, reg } => self.x87(opcode, reg, rm, bus, fast),
+            NumericOp::X87 {
+                opcode,
+                modrm,
+                short,
+            } => {
+                let ext = (modrm >> 3) & 7;
+                let data = match rm {
+                    Source::Mem(address) => Some(address.resolve(self)),
+                    _ => None,
+                };
+                self.x87(opcode, ext, rm, bus, fast, short)?;
+                let control = match data {
+                    Some(_) => matches!(opcode, 0xd9 | 0xdd) && ext >= 4,
+                    None => matches!((opcode, modrm), (0xdb, 0xe0..=0xe4) | (0xdf, 0xe0)),
+                };
+                if !control {
+                    let last = &mut self.numeric.last;
+                    last.ip = self.eip;
+                    last.op = ((u16::from(opcode) & 7) << 8) | u16::from(modrm);
+                    if let Some(addr) = data {
+                        last.dp = addr;
+                    }
+                }
+                Ok(())
+            }
             NumericOp::Mmx {
                 opcode,
                 reg,

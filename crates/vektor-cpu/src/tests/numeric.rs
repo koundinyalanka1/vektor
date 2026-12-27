@@ -424,3 +424,113 @@ fn sse_reciprocal_estimate_and_special_values() {
     assert_eq!(b[1..], [0xff800000, 0x7f800000, (-0.25f32).to_bits()]);
     assert_eq!(cpu.numeric.mxcsr, 0x1f80);
 }
+
+#[test]
+fn legacy_environments_preserve_tags_pointers_and_registers() {
+    for short in [false, true] {
+        let mut code = vec![0xd9, 0xee, 0xdb, 0x03]; // FLDZ, FILD dword
+        if short {
+            code.push(0x66);
+        }
+        code.extend([0xdd, 0x73, 16]); // FNSAVE
+        if short {
+            code.push(0x66);
+        }
+        code.extend([0xdd, 0x63, 16]); // FRSTOR
+        let (mut cpu, mut bus, mut cache) = program(&code);
+        bus.write32(256, 123).unwrap();
+        cpu.run(&mut bus, &mut cache, 3).unwrap();
+        assert_eq!(cpu.numeric.st(0), None);
+        let u16_at =
+            |off: usize| u16::from_le_bytes(bus.0[272 + off..274 + off].try_into().unwrap());
+        let width = if short { 2 } else { 4 };
+        assert_eq!(u16_at(0), 0x037f);
+        assert_eq!(u16_at(width), 6 << 11);
+        assert_eq!(u16_at(width * 2), 0x4fff);
+        assert_eq!(u16_at(width * 3), 2);
+        assert_eq!(u16_at(width * 5), 256);
+        if !short {
+            assert_eq!(u16_at(18), 0x303);
+        }
+        cpu.run(&mut bus, &mut cache, 1).unwrap();
+        assert_eq!(cpu.numeric.st(0), Some(123.));
+        assert_eq!(cpu.numeric.st(1), Some(0.));
+    }
+}
+#[test]
+fn failed_fnsave_and_frstor_preserve_live_registers() {
+    for byte in [0x33, 0x23] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xd9, 0xe8, 0xdd, byte]);
+        cpu.gpr[3] = 405;
+        assert!(cpu.run(&mut bus, &mut cache, 2).is_err());
+        assert_eq!(cpu.eip, 2);
+        assert_eq!(cpu.numeric.st(0), Some(1.));
+    }
+}
+
+#[test]
+fn bcd_roundtrip_preserves_negative_zero_and_eighteen_digits() {
+    for digits in [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80],
+        [0x98, 0x76, 0x54, 0x32, 0x10, 0x98, 0x76, 0x54, 0x32, 0x80],
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xdf, 0x23, 0xdf, 0x73, 16]);
+        bus.write_bytes(256, &digits).unwrap();
+        cpu.run(&mut bus, &mut cache, 2).unwrap();
+        assert_eq!(bus.0[272..282], digits);
+        assert!(cpu.numeric.st(0).is_none());
+    }
+    let (mut cpu, mut bus, mut cache) = program(&[0xdf, 0x2b, 0xdf, 0x73, 16]);
+    bus.write_bytes(256, &1_000_000_000_000_000_000i64.to_le_bytes())
+        .unwrap();
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(bus.0[272..282], [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff]);
+    assert_eq!(cpu.numeric.status_word() & 1, 1);
+}
+
+#[test]
+fn conditional_moves_lazy_flags_and_fxam_class() {
+    for (flags, bit) in [(1, 0), (0x40, 1), (1, 2), (4, 3)] {
+        for (opcode, expected) in [(0xda, 1.), (0xdb, 0.)] {
+            let (mut cpu, mut bus, mut cache) = program(&[
+                0xd9,
+                0xe8,
+                0xd9,
+                0xee,
+                opcode,
+                0xc1 | (bit << 3),
+                0xd9,
+                0xe5,
+            ]);
+            cpu.flags.load_status(flags);
+            cpu.run(&mut bus, &mut cache, 4).unwrap();
+            assert_eq!(cpu.numeric.st(0), Some(expected));
+            assert_eq!(
+                cpu.numeric.status_word() & 0x4700,
+                if expected == 0. { 0x4000 } else { 0x400 }
+            );
+        }
+    }
+    let (mut cpu, mut bus, mut cache) = program(&[0xd9, 0xe8, 0xd9, 0xf7, 0xd9, 0xe5, 0xd9, 0xf6]);
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!(cpu.numeric.status_word() & 0x4700, 0x4100);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.numeric.st(0), Some(1.));
+}
+
+#[test]
+fn remainder_extract_and_scale_keep_extended_range() {
+    for (opcode, expected, cc) in [(0xf8, 2., 0x4200), (0xf5, -1., 0x0100)] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xdb, 0x03, 0xdb, 0x43, 4, 0xd9, opcode]);
+        bus.write32(256, 3).unwrap();
+        bus.write32(260, 11).unwrap();
+        cpu.run(&mut bus, &mut cache, 3).unwrap();
+        assert_eq!(cpu.numeric.st(0), Some(expected));
+        assert_eq!(cpu.numeric.status_word() & 0x4700, cc);
+    }
+    let (mut cpu, mut bus, mut cache) = program(&[0xdb, 0x03, 0xd9, 0xe8, 0xd9, 0xfd, 0xd9, 0xf4]);
+    bus.write32(256, 12000).unwrap();
+    cpu.run(&mut bus, &mut cache, 4).unwrap();
+    assert_eq!(cpu.numeric.st(0), Some(1.));
+    assert_eq!(cpu.numeric.st(1), Some(12000.));
+}

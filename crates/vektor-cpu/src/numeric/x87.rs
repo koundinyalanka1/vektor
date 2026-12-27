@@ -39,7 +39,8 @@ impl NumericState {
         self.valid &= !(1 << self.top);
         self.top = (self.top + 1) & 7;
     }
-    fn compare(&mut self, a: Extended, b: Extended) {
+    fn compare(&mut self, a: Extended, b: Extended, quiet: bool) -> GuestResult<()> {
+        self.exceptions(a.comparison_flags(b, quiet))?;
         self.status = (self.status & !0x4700)
             | match a.compare(b) {
                 Some(Ordering::Less) => 0x0100,
@@ -47,9 +48,23 @@ impl NumericState {
                 Some(Ordering::Greater) => 0,
                 None => 0x4500,
             };
+        Ok(())
     }
     // D8 writes ST(0), DC/DE register forms write ST(i). In both encodings
     // /4 subtracts the other operand from ST(0) and /5 reverses that order.
+    fn checked_store(
+        &mut self,
+        bus: &mut impl Bus,
+        va: u32,
+        data: &[u8],
+        flags: u16,
+    ) -> GuestResult<()> {
+        if flags & !self.control & 0x3f != 0 {
+            self.exceptions(flags)?;
+        }
+        bus.write_bytes(va, data)?;
+        self.exceptions(flags)
+    }
     fn exceptions(&mut self, flags: u16) -> GuestResult<()> {
         self.status = (self.status & !0x200) | flags;
         if flags & !self.control & 0x3f != 0 {
@@ -68,7 +83,7 @@ impl NumericState {
     ) -> GuestResult<()> {
         let a = self.raw(0)?;
         if matches!(ext, 2 | 3) {
-            self.compare(a, b);
+            self.compare(a, b, false)?;
         } else if fast {
             let (x, y) = (a.to_f64(), b.to_f64());
             self.set(
@@ -102,6 +117,7 @@ impl X86Cpu {
         rm: Source,
         bus: &mut impl Bus,
         fast: bool,
+        short: bool,
     ) -> GuestResult<()> {
         let bad = self.invalid_numeric(op);
         match rm {
@@ -122,6 +138,14 @@ impl X86Cpu {
                     (0xdd, 0) => f.push(f64::from_le_bytes(read(bus, va)?))?,
                     (0xdf, 0) => f.push(i16::from_le_bytes(read(bus, va)?) as f64)?,
                     (0xdb, 0) => f.push(i32::from_le_bytes(read(bus, va)?) as f64)?,
+                    (0xdf, 4) => f.push_raw(Extended::from_bcd(read(bus, va)?))?,
+                    (0xdf, 6) => {
+                        let (bytes, flags) = f.raw(0)?.bcd(f.control);
+                        f.checked_store(bus, va, &bytes, flags)?;
+                        f.pop();
+                    }
+                    (0xd9 | 0xdd, 4) => f.load_environment(bus, va, short, op == 0xdd)?,
+                    (0xd9 | 0xdd, 6) => f.store_environment(bus, va, short, op == 0xdd)?,
                     (0xdf, 5) => {
                         f.push_raw(Extended::from_i64(i64::from_le_bytes(read(bus, va)?)))?
                     }
@@ -132,30 +156,21 @@ impl X86Cpu {
                     }
                     (0xd9 | 0xdd | 0xdb | 0xdf, 2 | 3) | (0xdf, 7) => {
                         let x = f.raw(0)?;
-                        let mode = (f.control >> 10) as u32;
-                        // Complete the checked store before retiring a popping instruction.
-                        match op {
-                            0xd9 | 0xdd => {
-                                let (bits, flags) = x.narrow(op == 0xd9, f.control);
-                                if flags & !f.control & 0x3f != 0 {
-                                    f.exceptions(flags)?;
-                                }
-                                bus.write_bytes(
-                                    va,
-                                    &bits.to_le_bytes()[..if op == 0xd9 { 4 } else { 8 }],
-                                )?;
-                                f.exceptions(flags)?;
-                            }
-                            0xdb => {
-                                bus.write_bytes(va, &(x.integer(32, mode) as i32).to_le_bytes())?
-                            }
-                            0xdf if ext == 7 => {
-                                bus.write_bytes(va, &x.integer(64, mode).to_le_bytes())?
-                            }
-                            _ => {
-                                bus.write_bytes(va, &(x.integer(16, mode) as i16).to_le_bytes())?
-                            }
-                        }
+                        let (value, flags, count) = if matches!(op, 0xd9 | 0xdd) {
+                            let (bits, flags) = x.narrow(op == 0xd9, f.control);
+                            (bits, flags, if op == 0xd9 { 4 } else { 8 })
+                        } else {
+                            let bits = if op == 0xdb {
+                                32
+                            } else if ext == 7 {
+                                64
+                            } else {
+                                16
+                            };
+                            let (v, flags) = x.to_integer(bits, f.control);
+                            (v as u64, flags, bits as usize / 8)
+                        };
+                        f.checked_store(bus, va, &value.to_le_bytes()[..count], flags)?;
                         if ext != 2 {
                             f.pop();
                         }
@@ -174,9 +189,18 @@ impl X86Cpu {
                         f.arithmetic(ext, f.raw(i)?, i, op == 0xde, fast)?
                     }
                     (0xde, 3, 1) | (0xda, 5, 1) => {
-                        f.compare(f.raw(0)?, f.raw(1)?);
+                        f.compare(f.raw(0)?, f.raw(1)?, op == 0xda)?;
                         f.pop();
                         f.pop();
+                    }
+                    (0xda | 0xdb, 0..=3, _) => {
+                        let cc = [2, 4, 6, 10][ext as usize] ^ u8::from(op == 0xdb);
+                        if self.flags.condition(cc) {
+                            let x = f.raw(i)?;
+                            f.raw(0)?;
+                            f.put(0, x);
+                        }
+                        f.status &= !0x200;
                     }
                     (0xd9, 0, _) => f.push_raw(f.raw(i)?)?,
                     (0xd9, 1, _) => {
@@ -194,7 +218,32 @@ impl X86Cpu {
                         }
                         f.put(0, x);
                     }
-                    (0xd9, 4, 4) => f.compare(f.raw(0)?, Extended::default()),
+                    (0xd9, 4, 4) => f.compare(f.raw(0)?, Extended::default(), false)?,
+                    (0xd9, 4, 5) => {
+                        f.status = (f.status & !0x4700)
+                            | f.slots[f.top as usize].examine(f.valid & (1 << f.top) == 0);
+                    }
+                    (0xd9, 6, 6 | 7) => {
+                        f.top = (f.top + if i == 6 { 7 } else { 1 }) & 7;
+                        f.status &= !0x200;
+                    }
+                    (0xd9, 6, 4) => {
+                        let (sig, exp, flags) = f.raw(0)?.extract();
+                        f.exceptions(flags)?;
+                        f.push_raw(sig)?;
+                        f.put(1, exp);
+                    }
+                    (0xd9, 7, 5) => {
+                        let (x, flags) = f.raw(0)?.scale(f.raw(1)?, f.control);
+                        f.exceptions(flags)?;
+                        f.put(0, x);
+                    }
+                    (0xd9, 6, 5) | (0xd9, 7, 0) => {
+                        let (x, flags, cc) = f.raw(0)?.remainder(f.raw(1)?, ext == 6);
+                        f.exceptions(flags)?;
+                        f.status = (f.status & !0x4700) | cc;
+                        f.put(0, x);
+                    }
                     (0xd9, 5, 0..=6) => f.push_raw(Extended::constant(i, f.control))?,
                     (0xd9, 7, 2 | 4) if !fast => {
                         let a = f.raw(0)?;
@@ -209,20 +258,22 @@ impl X86Cpu {
                     (0xd9, 7, 2) => f.set(0, f.get(0)?.sqrt()),
                     (0xd9, 7, 4) => f.set(0, rounded(f.get(0)?, (f.control >> 10) as u32)),
                     (0xdb, 4, 2) => f.status &= !0x80ff, // FNCLEX
-                    (0xdb, 4, 3) => {
-                        f.top = 0;
-                        f.valid = 0;
-                        f.mmx = false;
-                        f.status = 0;
-                        f.control = 0x037f;
-                    }
+                    (0xdb, 4, 0 | 1 | 4) => (),          // Legacy no-ops on P6
+                    (0xdb, 4, 3) => f.init_x87(),
                     (0xdb | 0xdf, 5 | 6, _) => {
-                        self.flags.float_compare(f.raw(0)?.compare(f.raw(i)?));
+                        let (x, y) = (f.raw(0)?, f.raw(i)?);
+                        f.exceptions(x.comparison_flags(y, ext == 5))?;
+                        self.flags.float_compare(x.compare(y));
                         if op == 0xdf {
                             f.pop()
                         }
                     }
-                    (0xdd, 0, _) => f.valid &= !(1 << ((f.top + i) & 7)),
+                    (0xdd | 0xdf, 0, _) => {
+                        f.valid &= !(1 << ((f.top + i) & 7));
+                        if op == 0xdf {
+                            f.pop();
+                        }
+                    }
                     (0xdd, 2 | 3, _) => {
                         f.put(i, f.raw(0)?);
                         if ext == 3 {
@@ -230,7 +281,7 @@ impl X86Cpu {
                         }
                     }
                     (0xdd, 4 | 5, _) => {
-                        f.compare(f.raw(0)?, f.raw(i)?);
+                        f.compare(f.raw(0)?, f.raw(i)?, true)?;
                         if ext == 5 {
                             f.pop();
                         }

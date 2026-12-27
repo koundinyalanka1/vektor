@@ -9,6 +9,11 @@ impl NumericState {
         data[..2].copy_from_slice(&self.control.to_le_bytes());
         data[2..4].copy_from_slice(&self.status_word().to_le_bytes());
         data[4] = self.valid;
+        data[6..8].copy_from_slice(&self.last.op.to_le_bytes());
+        data[8..12].copy_from_slice(&self.last.ip.to_le_bytes());
+        data[12..14].copy_from_slice(&self.last.cs.to_le_bytes());
+        data[16..20].copy_from_slice(&self.last.dp.to_le_bytes());
+        data[20..22].copy_from_slice(&self.last.ds.to_le_bytes());
         data[24..28].copy_from_slice(&self.mxcsr.to_le_bytes());
         data[28..32].copy_from_slice(&0xffbfu32.to_le_bytes());
         for (i, xmm) in self.xmm.iter().enumerate() {
@@ -30,6 +35,11 @@ impl NumericState {
         self.top = ((status >> 11) & 7) as u8;
         self.status = status & !0x3800;
         self.valid = data[4];
+        self.last.op = u16::from_le_bytes([data[6], data[7]]) & 0x7ff;
+        self.last.ip = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        self.last.cs = u16::from_le_bytes([data[12], data[13]]);
+        self.last.dp = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        self.last.ds = u16::from_le_bytes([data[20], data[21]]);
         self.mxcsr = mxcsr;
         for (i, xmm) in self.xmm.iter_mut().enumerate() {
             let off = 32 + i * 16;

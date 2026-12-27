@@ -1,6 +1,6 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration and x87 mode. Version 4 adds vertex instructions, constants, input registers and upload cursors. Decoded operations are rebuilt on demand. Versions 1–3 restore with the programmable stage disabled. Version 3 adds semaphore, mutant and timer records and multi-object waits. It reads version 2 states. Version 2 adds the x87 fast-mode bit. To resume a version 1 state use `--fast-fpu` or enable the corresponding Libretro option before loading the guest. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration and x87 mode. Version 5 records the last x87 opcode and instruction and data pointers for every saved CPU. Versions 1–4 restore those fields as zero. Version 4 adds vertex instructions, constants, input registers and upload cursors. Decoded operations are rebuilt on demand. Versions 1–3 restore with the programmable stage disabled. Version 3 adds semaphore, mutant and timer records and multi-object waits. It reads version 2 states. Version 2 adds the x87 fast-mode bit. To resume a version 1 state use `--fast-fpu` or enable the corresponding Libretro option before loading the guest. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
 
 ## Wire format
 
@@ -9,7 +9,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 4 |
+| 8 | 4 | Version 5 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |

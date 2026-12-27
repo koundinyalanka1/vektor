@@ -1,6 +1,7 @@
 //! Integer reference arithmetic for the x87 extended format. Finite
 //! intermediates put the implicit radix point after bit 126. Bit 127
 //! holds an addition carry. Any discarded nonzero tail sets bit zero.
+mod special;
 use super::Extended;
 use std::cmp::Ordering;
 

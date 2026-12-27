@@ -41,6 +41,9 @@ impl<B: Bus> Reader<'_, B> {
     }
     fn modrm(&mut self) -> GuestResult<(u8, Source)> {
         let m = self.byte()?;
+        self.parse_modrm(m)
+    }
+    fn parse_modrm(&mut self, m: u8) -> GuestResult<(u8, Source)> {
         let (mode, reg, rm) = (m >> 6, (m >> 3) & 7, m & 7);
         if mode == 3 {
             return Ok((reg, Reg(rm)));
@@ -431,10 +434,15 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 _ => Op::Branch(opcode & 15),
             }
         }
-        0xd8..=0xdf if width == Dword => {
-            let (reg, rm) = r.modrm()?;
+        0xd8..=0xdf => {
+            let modrm = r.byte()?;
+            let (_, rm) = r.parse_modrm(modrm)?;
             src = rm;
-            Op::Numeric(NumericOp::X87 { opcode, reg })
+            Op::Numeric(NumericOp::X87 {
+                opcode,
+                modrm,
+                short: width == Word,
+            })
         }
         0x0f => {
             let second = r.byte()?;
