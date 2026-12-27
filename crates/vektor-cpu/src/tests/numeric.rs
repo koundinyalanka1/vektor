@@ -838,3 +838,72 @@ fn x87_memory_arithmetic_recognizes_denormal_before_rounding() {
         );
     }
 }
+
+#[test]
+fn x87_unmasked_result_exceptions_retire_before_wait() {
+    // FNSTSW followed by FNCLEX and an exact extended store, EPYC 7763.
+    for (cw, exp, op, status, result) in [
+        (0x377u32, 0x7ffeu16, 0xc9, 0xb888, 0x1fffu16),
+        (0x36f, 1, 0xf9, 0xb890, 0x6000),
+        (0x35f, 0x7ffe, 0xc9, 0xbaa8, 0x7fff),
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[
+            0xd9, 0x2b, 0xdb, 0x6b, 8, 0xdd, 0x43, 24, // control, extended x and double 2
+            0xde, op, 0xdf, 0xe0, 0x9b, // FMULP or FDIVP, FNSTSW, WAIT
+            0xdb, 0xe2, 0xdb, 0x7b, 32,
+        ]);
+        bus.write32(256, cw).unwrap();
+        bus.write_bytes(264, &(1u64 << 63).to_le_bytes()).unwrap();
+        bus.write_bytes(272, &exp.to_le_bytes()).unwrap();
+        bus.write_bytes(280, &2.0f64.to_le_bytes()).unwrap();
+        assert_eq!(cpu.run(&mut bus, &mut cache, 6), Err(Fault::FloatingPoint));
+        assert_eq!(cpu.eip, 12);
+        assert_eq!(cpu.gpr[EAX], status);
+        cpu.eip += 1;
+        cpu.run(&mut bus, &mut cache, 2).unwrap();
+        assert_eq!(bus.0[288..296], (1u64 << 63).to_le_bytes());
+        assert_eq!(bus.0[296..298], result.to_le_bytes());
+        assert_eq!(cpu.numeric.st(0), None);
+    }
+}
+
+#[test]
+fn x87_precision_commits_stores_but_range_fault_preserves_destination_and_top() {
+    for (cw, x, op, sw, value) in [
+        (0x35f, 2.0 / 3.0, 0xd9, 0x82a0, 0x3f2aaaab),
+        (0x35f, 2.0 / 3.0, 0xdb, 0x82a0, 1),
+        (0x377, 2.0f64.powi(128), 0xd9, 0xb888, 0xcafebabe),
+        (0x36f, 2.0f64.powi(-127), 0xd9, 0xb890, 0xcafebabe),
+        (0x36f, 2.0f64.powi(-155), 0xd9, 0xb890, 0xcafebabe),
+        (0x35f, 2.0f64.powi(-155), 0xd9, 0x80b0, 0),
+    ] {
+        let (mut cpu, mut bus, mut cache) =
+            program(&[0xd9, 0x2b, 0xdd, 0x43, 8, op, 0x5b, 16, 0xdf, 0xe0, 0x9b]);
+        bus.write32(256, cw).unwrap();
+        bus.write_bytes(264, &x.to_le_bytes()).unwrap();
+        bus.write32(272, 0xcafebabe).unwrap();
+        assert_eq!(cpu.run(&mut bus, &mut cache, 5), Err(Fault::FloatingPoint));
+        assert_eq!(cpu.gpr[EAX], sw);
+        assert_eq!(bus.read32(272), Ok(value));
+        assert_eq!(cpu.numeric.st(0), (value == 0xcafebabe).then_some(x));
+    }
+}
+
+#[test]
+fn x87_register_aliases_match_two_value_stack_captures() {
+    for (opcode, modrm, sw, st) in [
+        (0xd9, 0xd9, 0x3800, 0.0),
+        (0xdc, 0xd1, 0x3100, 0.0),
+        (0xdc, 0xd9, 0x3900, 1.0),
+        (0xdd, 0xc9, 0x3000, 1.0),
+        (0xde, 0xd1, 0x3900, 1.0),
+        (0xdf, 0xc9, 0x3000, 1.0),
+        (0xdf, 0xd1, 0x3800, 0.0),
+        (0xdf, 0xd9, 0x3800, 0.0),
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xd9, 0xe8, 0xd9, 0xee, opcode, modrm]);
+        cpu.run(&mut bus, &mut cache, 3).unwrap();
+        assert_eq!(cpu.numeric.status_word(), sw);
+        assert_eq!(cpu.numeric.st(0), Some(st));
+    }
+}

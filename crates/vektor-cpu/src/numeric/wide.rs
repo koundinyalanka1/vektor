@@ -73,6 +73,37 @@ fn pack(sign: u16, mut exponent: i32, mut value: u128, cw: u16) -> Result80 {
     }
     let p = precision(cw);
     let tiny = (1 - BIAS - exponent).max(0) as u32;
+    // With an unmasked range exception the x87 delivers a normalized
+    // register result, rounded at the requested precision and scaled by
+    // 2^24576 in the opposite direction. Even an exact tiny value traps.
+    if (tiny != 0 && cw & UNDERFLOW == 0) || (exponent >= BIAS && cw & OVERFLOW == 0) {
+        let (mut mantissa, flags) = round(value, 127 - p, sign, cw);
+        let mut e = exponent;
+        if mantissa == 1u128 << p {
+            mantissa >>= 1;
+            e += 1;
+        }
+        let fault = if e > BIAS {
+            OVERFLOW
+        } else if e < 1 - BIAS {
+            UNDERFLOW
+        } else {
+            0
+        };
+        if fault != 0 {
+            let shift = if fault == OVERFLOW { -24576 } else { 24576 };
+            let scaled = e + shift + BIAS;
+            if (1..0x7fff).contains(&scaled) {
+                return (
+                    Extended {
+                        sign_exp: sign | scaled as u16,
+                        significand: (mantissa << (64 - p)) as u64,
+                    },
+                    fault | flags,
+                );
+            }
+        }
+    }
     let (n, mut status) = round(value, 127 - p + tiny, sign, cw);
     let mut sig = n << (64 - p);
     exponent = exponent.max(1 - BIAS);
@@ -383,17 +414,22 @@ impl Extended {
         let (sig, mut flags) = round(u128::from(m), 64 - p + tiny, self.sign(), cw);
         let magnitude = (((exp + max - 1).clamp(0, 2 * max) as u64) << (p - 1)) + sig as u64;
         if exp > max || magnitude >= infinity {
+            if cw & OVERFLOW == 0 {
+                return (0, OVERFLOW);
+            }
             let up = cw & 0xc00 == 0 || away(self.sign(), cw);
             return (
                 sign | if up { infinity } else { infinity - 1 },
                 OVERFLOW | INEXACT | if up { ROUND_UP } else { 0 },
             );
         }
-        if tiny != 0
-            && flags & INEXACT != 0
-            && (tiny > 1 || round(u128::from(m), 64 - p, self.sign(), cw).0 < 1 << p)
-        {
-            flags |= UNDERFLOW;
+        if tiny != 0 && (tiny > 1 || round(u128::from(m), 64 - p, self.sign(), cw).0 < 1 << p) {
+            if cw & UNDERFLOW == 0 {
+                return (0, UNDERFLOW);
+            }
+            if flags & INEXACT != 0 {
+                flags |= UNDERFLOW;
+            }
         }
         (sign | magnitude, flags)
     }
@@ -402,6 +438,46 @@ impl Extended {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hardware_exponent_range_fingerprint() {
+        // EPYC 7763. FNINIT, FLDCW, two extended loads, FMULP or
+        // FDIVP, FNSTSW, FNCLEX and FSTP to an extended destination.
+        let mut state = 0xabcu64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+        let mut hash = 0xcbf29ce484222325u64;
+        for pc in [0, 2, 3] {
+            for rc in 0..4 {
+                for mask in [8, 16, 32, 56] {
+                    let cw = (0x7fu16 ^ mask) | (pc << 8) | (rc << 10);
+                    for i in 0..2000 {
+                        let exp = if i & 1 == 0 {
+                            0x7ffe - (next() % 5) as u16
+                        } else {
+                            1 + (next() % 5) as u16
+                        };
+                        let a = Extended {
+                            sign_exp: (next() as u16 & SIGN) | exp,
+                            significand: next() | INT,
+                        };
+                        let b = Extended {
+                            sign_exp: (next() as u16 & SIGN) | (0x3ff8 + (next() % 15) as u16),
+                            significand: next() | INT,
+                        };
+                        for ext in [1, 6] {
+                            let (r, s) = a.arithmetic(ext, b, cw);
+                            for byte in r.bytes().into_iter().chain((s & 0x23f).to_le_bytes()) {
+                                hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(hash, 0x21b816e49058f469);
+    }
     #[test]
     fn hardware_arithmetic_fingerprint() {
         // x86-64 EPYC 7763, fresh FNINIT + FLDCW per operation. Store the

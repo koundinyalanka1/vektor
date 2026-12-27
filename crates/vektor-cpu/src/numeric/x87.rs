@@ -82,17 +82,26 @@ impl NumericState {
         data: &[u8],
         flags: u16,
     ) -> GuestResult<()> {
-        if flags & !self.control & 0x3f != 0 {
+        // A memory range error leaves the destination and TOP unchanged.
+        // Unmasked precision alone still retires the store and its pop.
+        if flags & !self.control & 0x1f != 0 {
             self.exceptions(flags)?;
+            return Err(Fault::FloatingPoint);
         }
         bus.write_bytes(va, data)?;
         self.exceptions(flags)
     }
     fn exceptions(&mut self, flags: u16) -> GuestResult<()> {
+        // Operand errors prevent the operation. Result exceptions are
+        // deferred until the next waiting instruction and write ST first.
+        let operand = flags & !self.control & 7 != 0;
+        let flags = if operand { flags & 0x247 } else { flags };
         self.status = (self.status & !0x200) | flags;
         if flags & !self.control & 0x3f != 0 {
             self.status |= 0x8080;
-            return Err(Fault::FloatingPoint);
+            if operand {
+                return Err(Fault::FloatingPoint);
+            }
         }
         Ok(())
     }
@@ -107,7 +116,7 @@ impl NumericState {
         let a = self.raw(0)?;
         if matches!(ext, 2 | 3) {
             self.compare(a, b, false)?;
-        } else if fast {
+        } else if fast && self.control & 0x3f == 0x3f {
             let (x, y) = (a.to_f64(), b.to_f64());
             self.set(
                 dest,
@@ -167,6 +176,9 @@ impl X86Cpu {
                 };
                 let store = op & 1 != 0 && matches!(ext, 2 | 3 | 6 | 7);
                 let va = addr.access(self, len, store)?;
+                if store {
+                    bus.validate_write(va, len)?;
+                }
                 let f = &mut self.numeric;
                 match (op, ext) {
                     (0xd8 | 0xda | 0xdc | 0xde, _) => {
@@ -244,9 +256,11 @@ impl X86Cpu {
             Source::Reg(i) => {
                 let f = &mut self.numeric;
                 match (op, ext, i) {
-                    (0xd8, _, _) => {
+                    // The P6 family also accepts register aliases for
+                    // FCOM, FCOMP, FXCH and FSTP.
+                    (0xd8, _, _) | (0xdc, 2 | 3, _) | (0xde, 2, _) => {
                         let x = f.raw(i)?;
-                        f.arithmetic(ext, x, 0, false, fast)?
+                        f.arithmetic(ext, x, 0, op == 0xde, fast)?
                     }
                     (0xdc | 0xde, 0 | 1 | 4..=7, _) => {
                         let x = f.raw(i)?;
@@ -271,7 +285,7 @@ impl X86Cpu {
                         let x = f.raw(i)?;
                         f.push_raw(x)?
                     }
-                    (0xd9, 1, _) => {
+                    (0xd9 | 0xdd | 0xdf, 1, _) => {
                         let (a, b) = (f.raw(0)?, f.raw(i)?);
                         f.put(0, b);
                         f.put(i, a);
@@ -355,7 +369,7 @@ impl X86Cpu {
                         f.put(0, x);
                     }
                     (0xd9, 5, 0..=6) => f.push_raw(Extended::constant(i, f.control))?,
-                    (0xd9, 7, 2 | 4) if !fast => {
+                    (0xd9, 7, 2 | 4) if !fast || f.control & 63 != 63 => {
                         let a = f.raw(0)?;
                         let (value, flags) = if i == 2 {
                             a.sqrt(f.control)
@@ -390,10 +404,10 @@ impl X86Cpu {
                             f.pop();
                         }
                     }
-                    (0xdd, 2 | 3, _) => {
+                    (0xdd | 0xdf, 2 | 3, _) | (0xd9, 3, _) => {
                         let x = f.raw(0)?;
                         f.put(i, x);
-                        if ext == 3 {
+                        if ext == 3 || op == 0xdf {
                             f.pop();
                         }
                     }
