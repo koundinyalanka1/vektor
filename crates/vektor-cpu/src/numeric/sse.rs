@@ -149,7 +149,7 @@ impl X86Cpu {
                 let Source::Mem(addr) = rm else {
                     return Err(bad);
                 };
-                let va = addr.resolve(self);
+                let va = addr.access(self, if reg <= 1 { 512 } else { 4 }, matches!(reg, 0 | 3))?;
                 match reg {
                     0 => self.numeric.fxsave(bus, aligned(va)?)?,
                     1 => self.numeric.fxrstor(bus, aligned(va)?)?,
@@ -183,7 +183,7 @@ impl X86Cpu {
                         }
                     }
                     Source::Mem(addr) => {
-                        let bits = u64::from_le_bytes(read(bus, addr.resolve(self))?);
+                        let bits = u64::from_le_bytes(read(bus, addr.access(self, 8, false)?)?);
                         [bits as u32, (bits >> 32) as u32]
                     }
                     _ => return Err(bad),
@@ -198,7 +198,7 @@ impl X86Cpu {
                 };
                 let start = if op == 0x13 { 0 } else { 8 };
                 return bus.write_bytes(
-                    addr.resolve(self),
+                    addr.access(self, 8, true)?,
                     &a.map(u32::to_le_bytes).as_flattened()[start..start + 8],
                 );
             }
@@ -210,7 +210,7 @@ impl X86Cpu {
                     Source::Reg(i) if scalar => self.numeric.xmm[i as usize][0] = a[0],
                     Source::Reg(i) => self.numeric.xmm[i as usize] = a,
                     Source::Mem(addr) => {
-                        let va = addr.resolve(self);
+                        let va = addr.access(self, if scalar { 4 } else { 16 }, true)?;
                         if matches!(op, 0x29 | 0x2b) {
                             aligned(va)?;
                         }
@@ -227,7 +227,9 @@ impl X86Cpu {
                 } else {
                     match rm {
                         Source::Reg(i) => self.numeric.slots[i as usize].significand,
-                        Source::Mem(addr) => u64::from_le_bytes(read(bus, addr.resolve(self))?),
+                        Source::Mem(addr) => {
+                            u64::from_le_bytes(read(bus, addr.access(self, 8, false)?)?)
+                        }
                         _ => return Err(bad),
                     }
                 };
@@ -264,7 +266,14 @@ impl X86Cpu {
         let b = match rm {
             Source::Reg(i) => self.numeric.xmm[i as usize],
             Source::Mem(addr) => {
-                let va = addr.resolve(self);
+                let size = if scalar || matches!(op, 0x2e | 0x2f) {
+                    4
+                } else if matches!(op, 0x2c | 0x2d) {
+                    8
+                } else {
+                    16
+                };
+                let va = addr.access(self, size, false)?;
                 if scalar || matches!(op, 0x2e | 0x2f) {
                     [u32::from_le_bytes(read(bus, va)?), 0, 0, 0]
                 } else if matches!(op, 0x2c | 0x2d) {

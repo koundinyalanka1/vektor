@@ -1,4 +1,4 @@
-use super::{Bus, Extended, GuestResult, Source, Width, X86Cpu, read};
+use super::{Bus, Extended, Fault, GuestResult, Source, Width, X86Cpu, read};
 
 /// MMX shifts saturate the entire count operand, not its low five bits.
 fn shift(op: u8, x: u64, count: u64) -> u64 {
@@ -169,13 +169,21 @@ impl X86Cpu {
                 };
                 let mask = self.numeric.slots[i as usize].significand;
                 let base = mode.resolve(self.gpr[7], self);
+                for (i, byte) in mask.to_le_bytes().iter().enumerate() {
+                    if byte & 128 != 0 {
+                        let offset = (self.gpr[7] & mode.mask())
+                            .checked_add(i as u32)
+                            .ok_or(Fault::Protection(0))?;
+                        self.data_address(mode.segment, offset, 1, true)?;
+                    }
+                }
                 bus.masked_store(base, a.to_le_bytes(), mask.to_le_bytes())?;
             }
             0xe7 => {
                 let Source::Mem(addr) = rm else {
                     return Err(self.invalid_numeric(0x0f));
                 };
-                bus.write_bytes(addr.resolve(self), &a.to_le_bytes())?;
+                bus.write_bytes(addr.access(self, 8, true)?, &a.to_le_bytes())?;
             }
             0x6e => {
                 self.numeric.slots[reg] = Extended::mmx(rm.read(self, bus, Width::Dword)? as u64)
@@ -183,16 +191,20 @@ impl X86Cpu {
             0x7e => rm.write(a as u32, self, bus, Width::Dword)?,
             0x7f => match rm {
                 Source::Reg(i) => self.numeric.slots[i as usize] = Extended::mmx(a),
-                Source::Mem(addr) => bus.write_bytes(addr.resolve(self), &a.to_le_bytes())?,
+                Source::Mem(addr) => {
+                    bus.write_bytes(addr.access(self, 8, true)?, &a.to_le_bytes())?
+                }
                 _ => return Err(self.invalid_numeric(0x0f)),
             },
             _ => {
                 let b = match rm {
                     Source::Reg(i) => self.numeric.slots[i as usize].significand,
                     Source::Mem(addr) if matches!(op, 0x60..=0x62) => {
-                        u64::from(u32::from_le_bytes(read(bus, addr.resolve(self))?))
+                        u64::from(u32::from_le_bytes(read(bus, addr.access(self, 4, false)?)?))
                     }
-                    Source::Mem(addr) => u64::from_le_bytes(read(bus, addr.resolve(self))?),
+                    Source::Mem(addr) => {
+                        u64::from_le_bytes(read(bus, addr.access(self, 8, false)?)?)
+                    }
                     _ => return Err(self.invalid_numeric(0x0f)),
                 };
                 self.numeric.slots[reg] = Extended::mmx(match op {

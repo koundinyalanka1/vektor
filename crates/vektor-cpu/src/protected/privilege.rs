@@ -64,9 +64,13 @@ impl X86Cpu {
             write_protect: cr[0] & (1 << 16) != 0,
         })
     }
-    pub(super) fn segment(&self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<u32> {
+    pub(super) fn segment(&self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<Descriptor> {
         if sel & !3 == 0 && !matches!(s, 1 | 2) {
-            return Ok(0);
+            return Ok(Descriptor {
+                base: 0,
+                limit: 0,
+                rights: 0,
+            });
         }
         let d = self.descriptor(bus, sel)?.ok_or_else(|| fault(sel, 13))?;
         let ok = match s {
@@ -93,7 +97,7 @@ impl X86Cpu {
         if !d.present() {
             return Err(fault(sel, if s == 2 { 12 } else { 11 }));
         }
-        Ok(d.base)
+        Ok(d)
     }
 
     fn task(&self, bus: &impl Bus) -> GuestResult<Option<Table>> {
@@ -216,6 +220,7 @@ impl X86Cpu {
             self.install(2, ss, 0);
         }
         self.install(1, (cs & !3) | level, 0);
+        self.system.bounds[1] = d.into();
         self.flags
             .load_flags(flags & !(0x4100 | if kind == 14 { 512 } else { 0 }), Dword);
         self.flags.set_resume(false);
@@ -264,10 +269,7 @@ impl X86Cpu {
             let (esp, ss) = self.pointer(bus, cursor, w)?;
             self.check_stack(bus, ss, level, false)?;
             for i in [0, 3, 4, 5] {
-                let sel = self.system.selectors[i];
-                clear[i] = self
-                    .descriptor(bus, sel)?
-                    .is_none_or(|d| !d.conforming() && d.dpl() < level);
+                clear[i] = self.system.bounds[i].clear_on_return(level);
             }
             (esp.wrapping_add(u32::from(pop)), ss)
         } else {
@@ -287,6 +289,7 @@ impl X86Cpu {
             }
         }
         self.install(1, cs, 0);
+        self.system.bounds[1] = d.into();
         self.gpr[ESP] = new_sp;
         Ok(pc)
     }

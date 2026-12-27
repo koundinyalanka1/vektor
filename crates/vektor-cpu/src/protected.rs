@@ -5,6 +5,8 @@ use Width::{Dword, Word};
 mod counters;
 mod debug;
 mod privilege;
+mod segments;
+use segments::Bounds;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +60,7 @@ impl Table {
 pub(super) struct SystemState {
     selectors: [u16; 6],
     bases: [u32; 6],
+    bounds: [Bounds; 6],
     gdt: Option<Table>,
     idt: Option<Table>,
     ldt: Table,
@@ -77,6 +80,7 @@ impl Default for SystemState {
         Self {
             selectors: [16, 8, 16, 16, 48, 0],
             bases: [0; 6],
+            bounds: Bounds::initial([16, 8, 16, 16, 48, 0]),
             gdt: None,
             idt: None,
             ldt: Table::default(),
@@ -97,6 +101,7 @@ impl Snapshot for SystemState {
     fn encode(&self, out: &mut Vec<u8>) {
         self.selectors.encode(out);
         self.bases.encode(out);
+        self.bounds.encode(out);
         self.gdt.encode(out);
         self.idt.encode(out);
         self.ldt.encode(out);
@@ -115,9 +120,15 @@ impl Snapshot for SystemState {
         if input.version() < 9 {
             return Ok(Self::default());
         }
+        let selectors = input.read()?;
         Ok(Self {
-            selectors: input.read()?,
+            selectors,
             bases: input.read()?,
+            bounds: if input.version() >= 23 {
+                input.read()?
+            } else {
+                Bounds::initial(selectors)
+            },
             gdt: input.read()?,
             idt: input.read()?,
             ldt: input.read()?,
@@ -189,9 +200,9 @@ fn word_at(bus: &impl Bus, address: u32, w: Width) -> GuestResult<u32> {
     bus.read_bytes(address, &mut bytes[..w.bytes()])?;
     Ok(u32::from_le_bytes(bytes))
 }
-fn memory(src: Source, cpu: &X86Cpu) -> GuestResult<u32> {
+fn memory(src: Source, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32> {
     if let Source::Mem(a) = src {
-        Ok(a.resolve(cpu))
+        a.access(cpu, len, write)
     } else {
         Err(Fault::Unsupported("expected memory operand"))
     }
@@ -236,6 +247,7 @@ impl X86Cpu {
     fn install(&mut self, s: u8, sel: u16, base: u32) {
         self.system.selectors[s as usize] = sel;
         self.system.bases[s as usize] = base;
+        self.system.bounds[s as usize] = Bounds::flat(s as usize, sel);
         if s == 2 {
             self.system.shadow = 4; // SS additionally inhibits debug exceptions
         }
@@ -244,8 +256,9 @@ impl X86Cpu {
         }
     }
     fn load_segment(&mut self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<()> {
-        let base = self.segment(bus, s, sel)?;
-        self.install(s, sel, base);
+        let d = self.segment(bus, s, sel)?;
+        self.install(s, sel, d.base);
+        self.system.bounds[s as usize] = d.into();
         Ok(())
     }
     fn save_frame(&mut self, bus: &mut impl Bus, w: Width, values: &[u32]) -> GuestResult<()> {
@@ -546,14 +559,13 @@ impl X86Cpu {
                     }
                     let index = if input { 7 } else { 6 };
                     if input {
-                        let to = self
-                            .segment_base(0)
-                            .wrapping_add(self.gpr[index] & mode.mask());
+                        let to =
+                            self.data_address(0, self.gpr[index] & mode.mask(), w.bytes(), true)?;
                         bus.validate_write(to, w.bytes())?;
                         let value = bus.io_read(port, w.bytes())?;
                         bus.write_bytes(to, &value.to_le_bytes()[..w.bytes()])?;
                     } else {
-                        let from = mode.resolve(self.gpr[index], self);
+                        let from = mode.access(self.gpr[index], self, w.bytes(), false)?;
                         let value = word_at(bus, from, w)?;
                         bus.io_write(port, w.bytes(), value)?;
                     }
@@ -596,7 +608,7 @@ impl X86Cpu {
                 self.push(u32::from(self.system.selectors[s as usize]), w, bus)?
             }
             SysOp::Load(s) => {
-                let (v, sel) = self.pointer(bus, memory(src, self)?, w)?;
+                let (v, sel) = self.pointer(bus, memory(src, self, w.bytes() + 2, false)?, w)?;
                 self.load_segment(bus, s, sel)?;
                 i.dst.write(v, self, bus, w)?;
             }
@@ -604,13 +616,14 @@ impl X86Cpu {
                 let (pc, sel) = if let Source::Imm(pc) = src {
                     (pc, i.dst.read(self, bus, Word)? as u16)
                 } else {
-                    self.pointer(bus, memory(src, self)?, w)?
+                    self.pointer(bus, memory(src, self, w.bytes() + 2, false)?, w)?
                 };
-                let base = self.segment(bus, 1, sel)?;
+                let d = self.segment(bus, 1, sel)?;
                 if call {
                     self.save_frame(bus, w, &[*next, u32::from(self.system.selectors[1])])?;
                 }
-                self.install(1, (sel & !3) | self.cpl(), base);
+                self.install(1, (sel & !3) | self.cpl(), d.base);
+                self.system.bounds[1] = d.into();
                 *next = pc;
             }
             SysOp::Return { flags, pop } => *next = self.return_far(bus, w, flags, pop)?,
@@ -631,7 +644,7 @@ impl X86Cpu {
                 }
             }
             SysOp::Bound => {
-                let p = memory(src, self)?;
+                let p = memory(src, self, 2 * w.bytes(), false)?;
                 let lo = w.signed(word_at(bus, p, w)?);
                 let hi = w.signed(word_at(bus, p.wrapping_add(n), w)?);
                 let v = w.signed(i.dst.read(self, bus, w)?);
@@ -725,11 +738,11 @@ impl X86Cpu {
                     let mut bytes = [0; 6];
                     bytes[..2].copy_from_slice(&(t.limit as u16).to_le_bytes());
                     bytes[2..].copy_from_slice(&t.base.to_le_bytes());
-                    bus.write_bytes(memory(src, self)?, &bytes)?;
+                    bus.write_bytes(memory(src, self, 6, true)?, &bytes)?;
                 }
                 10 | 11 => {
                     let mut bytes = [0; 6];
-                    bus.read_bytes(memory(src, self)?, &mut bytes)?;
+                    bus.read_bytes(memory(src, self, 6, false)?, &mut bytes)?;
                     let t = Some(Table {
                         limit: u16::from_le_bytes([bytes[0], bytes[1]]) as u32,
                         base: u32::from_le_bytes([
@@ -752,7 +765,7 @@ impl X86Cpu {
                 }
                 // HLE software mappings are checked at every bus access.
                 15 => {
-                    memory(src, self)?;
+                    memory(src, self, 1, false)?;
                 }
                 _ => return Err(Fault::Unsupported("system group")),
             },

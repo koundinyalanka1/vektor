@@ -34,6 +34,9 @@ impl AddressMode {
     fn resolve(self, offset: u32, cpu: &X86Cpu) -> u32 {
         (offset & self.mask()).wrapping_add(cpu.segment_base(self.segment))
     }
+    fn access(self, offset: u32, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32> {
+        cpu.data_address(self.segment, offset & self.mask(), len, write)
+    }
     /// Address-size changes the low half only, even for dword strings.
     fn adjust(self, reg: &mut u32, delta: u32) {
         *reg = (*reg & !self.mask()) | (reg.wrapping_add(delta) & self.mask());
@@ -54,6 +57,9 @@ impl Address {
             .wrapping_add(reg(self.index) << self.shift)
             .wrapping_add(self.disp)
             & self.mode.mask()
+    }
+    fn access(self, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32> {
+        self.mode.access(self.offset(cpu), cpu, len, write)
     }
     fn resolve(self, cpu: &X86Cpu) -> u32 {
         self.mode.resolve(self.offset(cpu), cpu)
@@ -105,10 +111,15 @@ impl Source {
                 cpu.gpr[n] >> shift
             }
             Self::Imm(v) => v,
-            Self::Mem(a) if width == Width::Dword => bus.read32(a.resolve(cpu))?,
+            Self::Mem(a) if width == Width::Dword => {
+                bus.read32(a.access(cpu, width.bytes(), false)?)?
+            }
             Self::Mem(a) => {
                 let mut bytes = [0; 4];
-                bus.read_bytes(a.resolve(cpu), &mut bytes[..width.bytes()])?;
+                bus.read_bytes(
+                    a.access(cpu, width.bytes(), false)?,
+                    &mut bytes[..width.bytes()],
+                )?;
                 u32::from_le_bytes(bytes)
             }
         };
@@ -127,10 +138,13 @@ impl Source {
                 let mask = width.mask() << shift;
                 cpu.gpr[n] = (cpu.gpr[n] & !mask) | ((value << shift) & mask);
             }
-            Self::Mem(a) if width == Width::Dword => bus.write32(a.resolve(cpu), value)?,
-            Self::Mem(a) => {
-                bus.write_bytes(a.resolve(cpu), &value.to_le_bytes()[..width.bytes()])?
+            Self::Mem(a) if width == Width::Dword => {
+                bus.write32(a.access(cpu, width.bytes(), true)?, value)?
             }
+            Self::Mem(a) => bus.write_bytes(
+                a.access(cpu, width.bytes(), true)?,
+                &value.to_le_bytes()[..width.bytes()],
+            )?,
             Self::Imm(_) => return Err(Fault::Unsupported("immediate destination")),
         }
         Ok(())

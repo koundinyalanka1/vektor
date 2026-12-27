@@ -219,7 +219,7 @@ impl X86Cpu {
             Translate(mode) => {
                 let offset = self.gpr[3].wrapping_add(self.gpr[EAX] & 255);
                 let mut byte = [0];
-                bus.read_bytes(mode.resolve(offset, self), &mut byte)?;
+                bus.read_bytes(mode.access(offset, self, 1, false)?, &mut byte)?;
                 self.gpr[EAX] = (self.gpr[EAX] & !255) | u32::from(byte[0]);
             }
             Salc => {
@@ -294,7 +294,7 @@ impl X86Cpu {
                 let Source::Mem(addr) = dst else {
                     return Err(Fault::Unsupported("CMPXCHG8B requires memory"));
                 };
-                let va = addr.resolve(self);
+                let va = addr.access(self, 8, true)?;
                 let mut bytes = [0; 8];
                 bus.read_bytes(va, &mut bytes)?;
                 let old = u64::from_le_bytes(bytes);
@@ -455,20 +455,20 @@ impl X86Cpu {
         let n = width.bytes();
         let mut lhs = self.gpr[EAX].to_le_bytes();
         if from {
-            let va = mode.resolve(self.gpr[6], self);
+            let va = mode.access(self.gpr[6], self, n, false)?;
             bus.read_bytes(va, &mut lhs[..n])?;
         }
         let mut again = true;
         match kind {
             Move | Store => bus.write_bytes(
-                (self.gpr[7] & mode.mask()).wrapping_add(self.segment_base(0)),
+                self.data_address(0, self.gpr[7] & mode.mask(), n, true)?,
                 &lhs[..n],
             )?,
             Load => Source::Reg(0).write(u32::from_le_bytes(lhs), self, bus, width)?,
             Compare | Scan => {
                 let mut rhs = [0; 4];
                 bus.read_bytes(
-                    (self.gpr[7] & mode.mask()).wrapping_add(self.segment_base(0)),
+                    self.data_address(0, self.gpr[7] & mode.mask(), n, false)?,
                     &mut rhs[..n],
                 )?;
                 let a = u32::from_le_bytes(lhs) & width.mask();

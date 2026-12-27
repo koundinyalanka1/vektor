@@ -775,3 +775,83 @@ fn salc_keeps_flags_and_82_alias_uses_a_byte_immediate() {
         (0x12345600, 0x40)
     );
 }
+
+fn load_gs(instruction: &[u8], limit: u16, rights: u8, big: bool) -> (X86Cpu, Flat, BlockCache) {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x15, 100, 0, 0, 0, 0x8e, 0xe8]);
+    m.write_bytes(9, instruction).unwrap();
+    m.write_bytes(100, &[31, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(152, 0x01000000 | u32::from(limit)).unwrap();
+    m.write32(156, (u32::from(rights) << 8) | (u32::from(big) << 22))
+        .unwrap();
+    c.gpr[EAX] = 24;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    (c, m, cache)
+}
+
+#[test]
+fn cached_descriptor_limit_applies_to_last_byte_of_each_operand() {
+    for (instruction, len) in [
+        (&[0x65, 0xa1, 0, 0, 0, 0][..], 4),            // MOV
+        (&[0x65, 0xdb, 0x2d, 0, 0, 0, 0], 10),         // FLD extended
+        (&[0x65, 0xdd, 0x35, 0, 0, 0, 0], 108),        // FNSAVE
+        (&[0x65, 0x0f, 0x6f, 5, 0, 0, 0, 0], 8),       // MOVQ
+        (&[0x65, 0x0f, 0x10, 5, 0, 0, 0, 0], 16),      // MOVUPS
+        (&[0x65, 0xf3, 0x0f, 0x10, 5, 0, 0, 0, 0], 4), // MOVSS
+        (&[0x65, 0x0f, 0x01, 5, 0, 0, 0, 0], 6),       // SGDT
+        (&[0x65, 0x0f, 0xc7, 0x0d, 0, 0, 0, 0], 8),    // CMPXCHG8B
+    ] {
+        let (mut c, mut m, mut cache) = load_gs(instruction, len - 2, 0x93, true);
+        m.write32(152, 0x010000ff).unwrap(); // no reload
+        use vektor_common::snapshot::{Decoder, Snapshot};
+        let mut bytes = vec![];
+        c.encode(&mut bytes);
+        c = X86Cpu::decode(&mut Decoder::new(&bytes)).unwrap();
+        assert_eq!(
+            c.run(&mut m, &mut cache, 1),
+            Err(Fault::Protection(0)),
+            "{instruction:x?}"
+        );
+        assert_eq!(c.eip, 9);
+        let (mut c, mut m, mut cache) = load_gs(instruction, len - 1, 0x93, true);
+        c.run(&mut m, &mut cache, 1).unwrap();
+    }
+}
+#[test]
+fn readonly_null_and_expand_down_segments_check_before_data_access() {
+    let (mut c, mut m, mut cache) = load_gs(
+        &[0x65, 0xa1, 0, 0, 0, 0, 0x65, 0xa3, 4, 0, 0, 0],
+        7,
+        0x91,
+        true,
+    );
+    m.write32(256, 0xabc).unwrap();
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(c.gpr[EAX], 0xabc);
+    assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
+    assert_eq!(m.read32(260), Ok(0));
+    let (mut c, mut m, mut cache) =
+        program(&[0x8e, 0xe8, 0x65, 0x8d, 0x40, 4, 0x65, 0xa1, 0, 0, 0, 0]);
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!(c.gpr[EAX], 4);
+    assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
+    for (offset, expected) in [
+        (7, Err(Fault::Protection(0))),
+        (8, Ok(())),
+        (0xfffd, Err(Fault::Protection(0))),
+    ] {
+        let (mut c, mut m, mut cache) = load_gs(&[0x65, 0x8b, 3], 7, 0x97, false);
+        c.gpr[3] = offset;
+        assert_eq!(c.run(&mut m, &mut cache, 1).map(|_| ()), expected);
+    }
+}
+#[test]
+fn repeated_string_fault_keeps_first_untransferred_element() {
+    let (mut c, mut m, mut cache) = load_gs(&[0x65, 0xf3, 0xa4], 1, 0x93, true);
+    c.gpr[6] = 0;
+    c.gpr[7] = 88;
+    c.gpr[1] = 3;
+    m.write_bytes(256, &[11, 22, 33]).unwrap();
+    assert_eq!(c.run(&mut m, &mut cache, 3), Err(Fault::Protection(0)));
+    assert_eq!((c.gpr[1], c.gpr[6], c.gpr[7], c.eip), (1, 2, 90, 9));
+    assert_eq!(m.0[88..91], [11, 22, 0]);
+}

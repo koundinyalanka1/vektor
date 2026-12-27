@@ -124,7 +124,28 @@ impl X86Cpu {
         let bad = self.invalid_numeric(op);
         match rm {
             Source::Mem(addr) => {
-                let va = addr.resolve(self);
+                let len = match (op, ext) {
+                    (0xd9, 4 | 6) => {
+                        if short {
+                            14
+                        } else {
+                            28
+                        }
+                    }
+                    (0xdd, 4 | 6) => {
+                        if short {
+                            94
+                        } else {
+                            108
+                        }
+                    }
+                    (0xd9, 5 | 7) | (0xdd, 7) | (0xde, _) | (0xdf, 0 | 2 | 3) => 2,
+                    (0xdb, 5 | 7) | (0xdf, 4 | 6) => 10,
+                    (0xdc | 0xdd, _) | (0xdf, 5 | 7) => 8,
+                    _ => 4,
+                };
+                let store = op & 1 != 0 && matches!(ext, 2 | 3 | 6 | 7);
+                let va = addr.access(self, len, store)?;
                 let f = &mut self.numeric;
                 match (op, ext) {
                     (0xd8 | 0xda | 0xdc | 0xde, _) => {
