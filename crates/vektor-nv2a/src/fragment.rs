@@ -80,10 +80,14 @@ pub(super) struct Fragment {
     plan: Plan,
     pub(super) program: FinalCombiner,
     factors: [Rgba; FACTORS],
-    pub image: Option<Texture>,
+    pub image: Option<std::sync::Arc<Texture>>,
 }
 impl Fragment {
-    pub fn compile(g: &Kelvin, mem: &XboxMemory, budget: &mut usize) -> GuestResult<Option<Self>> {
+    pub fn compile(
+        g: &mut Kelvin,
+        mem: &XboxMemory,
+        budget: &mut usize,
+    ) -> GuestResult<Option<Self>> {
         if g.final_words.is_none() && g.texture.program == 0 && g.combiners.control == 0 {
             return Ok(None);
         }
@@ -91,7 +95,7 @@ impl Fragment {
             return Err(Fault::Unsupported("missing final combiner"));
         }
         let program = g.combiners.program(g.final_words)?;
-        let image = g.texture.snapshot(g.regions, mem, budget)?;
+        let image = g.decoded.lookup(g.texture, g.regions, mem, budget)?;
         if image.is_none() && program.textured {
             return Err(Fault::Unsupported("missing stage zero texture"));
         }

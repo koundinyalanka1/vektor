@@ -149,6 +149,7 @@ impl Nv2aState {
         Ok(())
     }
     pub fn begin_host_frame(&mut self) {
+        self.graph.decoded = Default::default();
         self.graph.shaders.capture = None;
     }
     pub fn enable_replay(&mut self, enabled: bool) {

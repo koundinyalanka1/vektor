@@ -164,11 +164,14 @@ impl Operation {
 #[derive(Debug)]
 pub struct VertexProgram {
     ops: Vec<Operation>,
+    pub(super) fixed: bool,
 }
 impl VertexProgram {
     /// Shader used for fixed-function matrix transforms.
     pub fn fixed_matrix() -> Self {
-        Self::decode(&fixed::PROGRAM).expect("constant vertex program")
+        let mut p = Self::decode(&fixed::PROGRAM).expect("constant vertex program");
+        p.fixed = true;
+        p
     }
     /// Pass screen-space input vertices to the shared shader epilogue.
     pub fn screen() -> Self {
@@ -185,7 +188,7 @@ impl VertexProgram {
             op.abc
                 .iter()
                 .flatten()
-                .all(|s| !matches!(s.reg,Register::Input(n) if !matches!(n,0|3|9)))
+                .all(|s| !matches!(s.reg,Register::Input(n) if !matches!(n,0|2|3|9)))
         })
     }
     /// Stop at the first FINAL bit. There is no guest branch or host code generation.
@@ -202,7 +205,7 @@ impl VertexProgram {
                 if position != 15 {
                     return Err(Fault::Unsupported("incomplete vertex position"));
                 }
-                return Ok(Self { ops });
+                return Ok(Self { ops, fixed: false });
             }
         }
         Err(Fault::Unsupported("unterminated vertex program"))
@@ -477,10 +480,7 @@ impl Transform {
     pub fn run(&mut self, budget: &mut usize, color: Vector) -> GuestResult<Inputs> {
         if !self.programmable() {
             if self.lowered.is_none() {
-                self.lowered = Some((
-                    VertexProgram::decode(&fixed::PROGRAM)?,
-                    self.fixed.constants(),
-                ));
+                self.lowered = Some((VertexProgram::fixed_matrix(), self.fixed.constants()));
             }
             let (program, constants) = self.lowered.as_ref().unwrap();
             *budget = budget

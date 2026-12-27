@@ -1,6 +1,8 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 33 saves created directories and one filtered listing per active directory scan, including its handle, search pattern, entries and next index. Each restored scan continues from the captured listing until the guest requests a restart. Earlier checkpoints have no scans or empty virtual folders.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 34 adds sampler registers for stages 1–3. Older states initialize these banks at reset. Decoded textures and physical generation stamps are discarded on restore.
+
+Version 33 saves created directories and one filtered listing per active directory scan, including its handle, search pattern, entries and next index. Each restored scan continues from the captured listing until the guest requests a restart. Earlier checkpoints have no scans or empty virtual folders.
 
 Version 32 preserves HAL shutdown registrations and PGRAPH setup state, including indexed CRTC and RDI ports, DMA bindings, flip counters and pending notification registers. Older checkpoints start with those fields at reset. XBEs importing MmClaimGpuInstanceMemory now put their main stack below the last 128 KiB of RAM. The PRAMIN alias is derived from the matching XBE. A checkpoint for such an XBE that still has a stack mapped over the instance area requires a fresh boot.
 
@@ -15,7 +17,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 33 |
+| 8 | 4 | Version 34 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |

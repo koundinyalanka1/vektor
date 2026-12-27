@@ -178,6 +178,7 @@ jobs:
             tools/fp20compiler
             tools/vp20compiler
             samples/triangle
+            samples/mesh
             samples/hello
             samples/winapi_filefind
             lib
@@ -231,6 +232,16 @@ jobs:
           "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/triangle-runtime/default.xbe \
             -TITLE:NxdkTriangle target/triangle-runtime/main.exe
           cargo test --release --locked -p vektor-core --test triangle -- --ignored --nocapture
+          mkdir -p target/mesh-runtime
+          make -C "$NXDK_DIR/samples/mesh" -j4 ps.inl vs.inl
+          for unit in main math3d; do
+            nxdk-cc -c -o target/mesh-runtime/$unit.obj "$NXDK_DIR/samples/mesh/$unit.c"
+          done
+          nxdk-link -include:_automount_d_drive -out:target/mesh-runtime/main.exe \
+            target/mesh-runtime/{main,math3d}.obj "$NXDK_DIR/lib/pbkit.lib" "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/mesh-runtime/default.xbe \
+            -TITLE:NxdkMesh target/mesh-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test mesh -- --ignored --nocapture
   cpu-recordings:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -7,7 +7,7 @@ const OFFSET: u64 = 4096;
 const FACTORS: u64 = 3328;
 const FACTOR_BYTES: u64 = vektor_core::replay::FACTOR_BYTES as u64;
 const _: () = assert!(FACTORS + FACTOR_BYTES <= OFFSET);
-const TEXTURE: u64 = OFFSET + 65536 * 48;
+const TEXTURE: u64 = OFFSET + 65536 * 64;
 const INITIAL: u64 = TEXTURE + 512 * 512 * 4;
 pub(super) fn capacity(scale: Scale) -> u64 {
     INITIAL + scale.color_bytes()
@@ -285,7 +285,7 @@ impl Graphics {
             };
             check((a.allocate_set)(d, &allocation, &mut h))?;
             self.set = h;
-            let uniform = [frame.buffer, 0, 193 * 16];
+            let uniform = [frame.buffer, 0, 194 * 16];
             let write = DescriptorWrite {
                 set: h,
                 count: 1,
@@ -344,14 +344,19 @@ impl Graphics {
             ..Default::default()
         };
         let stages = [stage(0, 1), stage(1, 16)];
-        let binding = [0u32, 48, 0];
-        // R32G32B32A32_SFLOAT position, diffuse and TEX0. All attributes
+        let binding = [0u32, 64, 0];
+        // R32G32B32A32_SFLOAT position, diffuse, TEX0 and normal. All attributes
         // originate in expanded, range-checked Vektor triangles.
-        let attrs = [[0u32, 0, 109, 0], [3, 0, 109, 16], [9, 0, 109, 32]];
+        let attrs = [
+            [0u32, 0, 109, 0],
+            [3, 0, 109, 16],
+            [9, 0, 109, 32],
+            [2, 0, 109, 48],
+        ];
         let vertex = VertexInfo {
             bindings: 1,
             binding: ptr(&binding),
-            attributes: 3,
+            attributes: attrs.len() as u32,
             attribute: ptr(&attrs),
             ..Default::default()
         };
@@ -486,6 +491,11 @@ impl Graphics {
             }
             let scale = [2. / WIDTH as f32, 2. / HEIGHT as f32, 1. / 16777215., 1.];
             std::ptr::copy_nonoverlapping(scale.as_ptr(), base.add(192 * 16).cast(), 4);
+            let uv = match pass.sampler() {
+                Some(s) if !s.normalized => [1. / s.width as f32, 1. / s.height as f32, 1., 1.],
+                _ => [1.0f32; 4],
+            };
+            std::ptr::copy_nonoverlapping(uv.as_ptr(), base.add(193 * 16).cast(), 4);
             std::ptr::copy_nonoverlapping(
                 pass.vertices.as_ptr().cast::<u8>(),
                 base.add(OFFSET as usize),

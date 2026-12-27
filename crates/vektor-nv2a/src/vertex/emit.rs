@@ -61,8 +61,8 @@ fn merge(m: &mut Module, dst: &mut Id, src: Id, mask: u8) {
 }
 impl VertexProgram {
     /// Vulkan 1.0 vertex shader. Locations match v0..v15. Set 0 binding 0
-    /// is a std140 block containing c[0..192] then one normalization vector
-    /// [2/width, 2/height, 1/max_depth, 1]. Use a positive-height viewport.
+    /// is a std140 block containing c[0..192] then two normalization vectors
+    /// for window coordinates and TEX0. Use a positive-height viewport.
     pub fn spirv(&self) -> Vec<u32> {
         let mut m = Module::new(Stage::Vertex);
         let mut r = Registers {
@@ -70,7 +70,7 @@ impl VertexProgram {
             temp: [ZEROS; 12],
             outputs: [ZEROS; 16],
             address: m.int(0),
-            block: m.uniforms(0, 193),
+            block: m.uniforms(0, 194),
         };
         for op in &self.ops {
             let [a, b, c] = op.abc.map(|src| r.read(&mut m, src));
@@ -104,13 +104,24 @@ impl VertexProgram {
         let scale = m.uniform(r.block, index);
         let pos = r.outputs[0];
         let w = m.lane(pos, 3);
+        // Programmable outputs already include perspective division.
+        // Vulkan performs its own divide, so restore clip-space XYZ here.
+        let pos = if self.fixed {
+            pos
+        } else {
+            let restore = m.vector([w, w, w, ONE]);
+            m.op(133, V4, &[pos, restore])
+        };
         let bias = m.vector([w, w, ZERO, ZERO]);
         let scaled = m.op(133, V4, &[pos, scale]);
         let clip = m.op(131, V4, &[scaled, bias]);
         m.store(None, clip);
         let color = m.clamp(r.outputs[3]);
         m.store(Some(0), color);
-        m.store(Some(1), r.outputs[9]);
+        let index = m.int(193);
+        let uv_scale = m.uniform(r.block, index);
+        let tex = m.op(133, V4, &[r.outputs[9], uv_scale]);
+        m.store(Some(1), tex);
         m.finish()
     }
 }

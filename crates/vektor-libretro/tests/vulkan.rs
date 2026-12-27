@@ -205,6 +205,12 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         render(&sub, &orbit, &library, "vulkan-draw", 2498, 1);
         compare_draw(&sub);
     }
+    let panels = home.join("panels.xbe");
+    fs::write(&panels, prism::panels_xbe()).unwrap();
+    let sub = home.join("panels");
+    render(&sub, &panels, &library, "software", 4, 1);
+    render(&sub, &panels, &library, "vulkan-draw", 4, 1);
+    compare_draw(&sub);
     let fixed = home.join("fixed.xbe");
     fs::write(&fixed, prism::fixed_xbe()).unwrap();
     let sub = home.join("fixed");

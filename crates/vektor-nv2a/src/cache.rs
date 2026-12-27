@@ -14,7 +14,7 @@ use std::{
 };
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
-const MAGIC: &[u8; 8] = b"VKTSPV02";
+const MAGIC: &[u8; 8] = b"VKTSPV03";
 const MAX_BYTES: usize = 256 * 1024;
 const SLOTS: u64 = 256;
 const RESIDENT: usize = 64;
@@ -35,7 +35,7 @@ pub(super) struct Shaders {
     pub stats: ShaderStats,
     work: u32,
     pub replay: bool,
-    pub raw: Vec<[f32; 12]>,
+    pub raw: Vec<[f32; 16]>,
     pub capture: Option<super::replay::Capture>,
 }
 // Paths, cached binaries and statistics belong to the host session.
@@ -181,9 +181,14 @@ impl Shaders {
             return None;
         }
         let vertex = if let Some((words, program)) = transform.current_program() {
-            // Vertex keys are always a multiple of four words. Fragment keys
-            // are three words plus four words per general stage. Uniform values are intentionally absent.
-            self.resolve(words.as_flattened(), || program.spirv())
+            // Fixed projection has a one-word key. Guest programs use a
+            // multiple of four words, fragments use 3 + 4 per stage.
+            let key = if program.fixed {
+                &[1][..]
+            } else {
+                words.as_flattened()
+            };
+            self.resolve(key, || program.spirv())
         } else {
             self.resolve(&[], || VertexProgram::screen().spirv())
         }?;

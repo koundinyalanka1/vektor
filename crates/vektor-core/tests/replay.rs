@@ -67,3 +67,21 @@ fn fixed_function_prism_submits_matrix_constants_and_restores_materials() {
     assert!(c.render_pass().unwrap().valid_modules());
     assert_eq!(c.video(), expected);
 }
+
+#[test]
+fn programmable_window_coordinates_normal_input_and_rectangle_texture() {
+    let mut machine = XboxCore::boot(Some(&prism::panels_xbe()), RamSize::Retail).unwrap();
+    machine.enable_replay(true);
+    machine.run_frame([Pad::default(); 4]).unwrap();
+    let scene = machine.render_pass().unwrap();
+    assert!(scene.valid_modules());
+    assert_eq!(scene.vertices.len(), 12);
+    let sampler = scene.sampler().unwrap();
+    assert!(!sampler.normalized && sampler.linear);
+    assert_eq!(scene.vertices[1][3], 2.);
+    let pixel = |x: usize| machine.video()[240 * 640 + x] & 0xffffff;
+    assert_ne!(pixel(280), 0);
+    assert_ne!(pixel(590), 0);
+    assert_eq!(pixel(320), 0);
+    assert_ne!(pixel(280), pixel(580));
+}

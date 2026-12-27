@@ -25,6 +25,7 @@ pub struct Sampler {
     pub width: u32,
     pub height: u32,
     pub linear: bool,
+    pub normalized: bool,
     pub wrap: [u32; 2],
 }
 pub struct Image {
@@ -33,6 +34,7 @@ pub struct Image {
 }
 pub struct Material {
     program: Vec<[u32; 4]>,
+    fixed: bool,
     combiner: super::FinalCombiner,
     pub modules: Modules,
 }
@@ -41,7 +43,7 @@ pub struct RenderPass {
     pub initial_color: Option<Vec<u8>>,
     pub clear: [f32; 4],
     pub depth: f32,
-    pub vertices: Vec<[f32; 12]>,
+    pub vertices: Vec<[f32; 16]>,
     pub batches: Vec<Batch>,
     pub materials: Vec<Material>,
     pub image: Option<Image>,
@@ -52,7 +54,9 @@ impl RenderPass {
     pub fn valid_modules(&self) -> bool {
         use super::vertex::VertexProgram;
         self.materials.iter().all(|m| {
-            let program = if m.program.is_empty() {
+            let program = if m.fixed {
+                VertexProgram::fixed_matrix()
+            } else if m.program.is_empty() {
                 VertexProgram::screen()
             } else {
                 let Ok(p) = VertexProgram::decode(&m.program) else {
@@ -190,13 +194,14 @@ impl Capture {
             &[]
         };
         if let Some(texture) = t.fragment.as_ref().and_then(|f| f.image.as_ref()) {
-            if !texture.normalized || texture.width > 512 || texture.height > 512 {
+            if texture.width > 512 || texture.height > 512 {
                 return None;
             }
             let sampler = Sampler {
                 width: texture.width as u32,
                 height: texture.height as u32,
                 linear: texture.linear,
+                normalized: texture.normalized,
                 wrap: texture.wrap,
             };
             if let Some(image) = &pass.image {
@@ -211,10 +216,11 @@ impl Capture {
             }
         }
         let combiner = g.combiners.program(g.final_words).ok()?;
+        let fixed = g.transform.enabled() && !g.transform.programmable();
         let material = if let Some(i) = pass
             .materials
             .iter()
-            .position(|m| m.program == code && m.combiner == combiner)
+            .position(|m| m.fixed == fixed && m.program == code && m.combiner == combiner)
         {
             i
         } else {
@@ -224,6 +230,7 @@ impl Capture {
             }
             pass.materials.push(Material {
                 program: code.to_vec(),
+                fixed,
                 combiner,
                 modules: modules?,
             });
@@ -247,7 +254,7 @@ impl Capture {
         }
         Some(())
     }
-    pub fn emit(&mut self, tri: [Vertex; 3], raw: Option<[[f32; 12]; 3]>) {
+    pub fn emit(&mut self, tri: [Vertex; 3], raw: Option<[[f32; 16]; 3]>) {
         let Some(pass) = &mut self.pass else {
             return;
         };
@@ -270,6 +277,10 @@ impl Capture {
                 v.stq[1] as f32,
                 0.,
                 v.stq[2] as f32,
+                0.,
+                0.,
+                0.,
+                1.,
             ]);
         }
     }

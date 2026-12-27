@@ -1,11 +1,12 @@
 //! NV097 stage zero. Decode a bounded snapshot of the DMA image at BEGIN/END
 //! submission. All prior CPU stores and render-target writes are visible.
 use super::dma::Region;
+use std::sync::Arc;
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;
 
 type Pixel = [u8; 4]; // BGRA
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TextureState {
     pub offset: u32,
     pub format: u32,
@@ -16,6 +17,23 @@ pub(super) struct TextureState {
     pub rect: u32,
     pub palette: u32,
     pub program: u32,
+}
+/// Preserve setup writes to all four samplers, including stages disabled
+/// by the texture shader program. Active sampling currently requires TEX0.
+#[derive(Default)]
+pub(super) struct AdditionalStages(pub [TextureState; 3]);
+impl vektor_common::snapshot::Snapshot for AdditionalStages {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+    fn decode(
+        d: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        if d.version() < 34 {
+            return Ok(Self::default());
+        }
+        Ok(Self(d.read()?))
+    }
 }
 pub(super) struct Texture {
     pub width: usize,
@@ -129,16 +147,79 @@ vektor_common::state_fields!(TextureState {
     program
 });
 
+struct Span {
+    base: u32,
+    len: usize,
+    stamps: Vec<u64>,
+}
+struct Decoded {
+    registers: TextureState,
+    regions: [Option<Region>; 2],
+    reads: Vec<Span>,
+    cost: usize,
+    image: Arc<Texture>,
+}
+/// One decoded image per Kelvin context, bounded to 4 MiB plus page
+/// generations. No host-derived data is part of a checkpoint.
+#[derive(Default)]
+pub(super) struct TextureCache(Option<Decoded>);
+impl vektor_common::snapshot::Snapshot for TextureCache {
+    fn encode(&self, _: &mut Vec<u8>) {}
+    fn decode(
+        _: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        Ok(Self::default())
+    }
+}
+impl TextureCache {
+    pub fn lookup(
+        &mut self,
+        registers: TextureState,
+        regions: [Option<Region>; 2],
+        mem: &XboxMemory,
+        budget: &mut usize,
+    ) -> GuestResult<Option<Arc<Texture>>> {
+        if registers.program == 0 {
+            return Ok(None);
+        }
+        if let Some(item) = &self.0 {
+            if item.registers == registers
+                && item.regions == regions
+                && item
+                    .reads
+                    .iter()
+                    .all(|s| mem.physical_versions(s.base, s.len) == Some(s.stamps.as_slice()))
+            {
+                // The guest's work allowance must be identical after restore.
+                if *budget >= item.cost {
+                    *budget -= item.cost;
+                    return Ok(Some(item.image.clone()));
+                }
+            }
+        }
+        let start = *budget;
+        let mut reads = vec![];
+        let image = Arc::new(registers.snapshot(regions, mem, budget, &mut reads)?);
+        if image.pixels.len() <= 1024 * 1024 {
+            self.0 = Some(Decoded {
+                registers,
+                regions,
+                reads,
+                cost: start - *budget,
+                image: image.clone(),
+            });
+        }
+        Ok(Some(image))
+    }
+}
 impl TextureState {
-    pub fn snapshot(
+    fn snapshot(
         &self,
         regions: [Option<Region>; 2],
         mem: &XboxMemory,
         budget: &mut usize,
-    ) -> GuestResult<Option<Texture>> {
-        if self.program == 0 {
-            return Ok(None);
-        }
+        reads: &mut Vec<Span>,
+    ) -> GuestResult<Texture> {
         if self.program != 1
             || self.control & (1 << 30) == 0
             || self.control & 7 != 0
@@ -154,6 +235,7 @@ impl TextureState {
         let linear = match (self.filter >> 16) & 0xfff {
             0x101 => false,
             0x202 => true,
+            0x407 if self.filter & 0xe000 == 0x4000 => true,
             _ => return Err(Fault::Unsupported("Kelvin texture filter")),
         };
         let format = (self.format >> 8) & 255;
@@ -169,16 +251,25 @@ impl TextureState {
         if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
             return Err(Fault::Display);
         }
-        let read = |index: usize, offset: u32, len: usize| -> GuestResult<&[u8]> {
+        let mut read = |index: usize, offset: u32, len: usize| -> GuestResult<&[u8]> {
             let base = regions
                 .get(index)
                 .copied()
                 .flatten()
                 .ok_or(Fault::Display)?
                 .address(offset, len, mem.ram().len())? as usize;
+            let stamps = mem
+                .physical_versions(base as u32, len)
+                .ok_or(Fault::Display)?
+                .to_vec();
+            reads.push(Span {
+                base: base as u32,
+                len,
+                stamps,
+            });
             Ok(&mem.ram()[base..base + len])
         };
-        let image = |len| {
+        let mut image = |len| {
             read(
                 ((self.format & 3).wrapping_sub(1)) as usize,
                 self.offset,
@@ -265,15 +356,42 @@ impl TextureState {
                 }
             }
         }
-        Ok(Some(Texture {
+        if self.filter >> 16 & 0xfff == 0x407 {
+            *budget = budget
+                .checked_sub(8 * width * height)
+                .ok_or(Fault::Unsupported("texture convolution limit"))?;
+            pixels = gaussian(&pixels, width, height, wrap);
+        }
+        Ok(Texture {
             width,
             height,
             normalized,
             wrap,
             linear,
             pixels,
-        }))
+        })
     }
+}
+// Approximate the Gaussian convolution mode on the decoded image. Each
+// channel accumulates the outer product of [1,2,1] in its own 16-bit lane.
+// Wrapping must be applied to each tap, even on a one-texel dimension.
+fn gaussian(src: &[Pixel], width: usize, height: usize, wrap: [u32; 2]) -> Vec<Pixel> {
+    let mut dst = Vec::with_capacity(src.len());
+    for y in 0..height {
+        let top = address(y as i64 - 1, height, wrap[1]) * width;
+        let bottom = address(y as i64 + 1, height, wrap[1]) * width;
+        for x in 0..width {
+            let left = address(x as i64 - 1, width, wrap[0]);
+            let right = address(x as i64 + 1, width, wrap[0]);
+            let row = |base: usize| {
+                spread(src[base + left]) + 2 * spread(src[base + x]) + spread(src[base + right])
+            };
+            let sum = row(top) + 2 * row(y * width) + row(bottom);
+            let v = ((sum + 0x0008_0008_0008_0008) >> 4) & LANES;
+            dst.push(((v | (v >> 24)) as u32).to_le_bytes());
+        }
+    }
+    dst
 }
 // B and R occupy the lower half, G and A the upper. Each weighted
 // sum is <= 255 * 256, so the four 16-bit lanes never carry into one
@@ -462,9 +580,54 @@ mod tests {
             }); 2],
             mem,
             &mut 1024,
-        )?
-        .ok_or(Fault::Display)
+            &mut Vec::new(),
+        )
     }
+    #[test]
+    fn cache_checks_separate_image_and_palette_pages_and_charges_work() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        let mut t = state();
+        t.palette = 4096;
+        let regions = [Some(Region {
+            base: 0,
+            limit: 16383,
+        }); 2];
+        mem.write_phys(4096, &[2, 4, 6, 8, 1, 2, 3, 4]).unwrap();
+        let mut cache = TextureCache::default();
+        let mut budget = 48;
+        let mut sample =
+            |mem: &XboxMemory, t| cache.lookup(t, regions, mem, &mut budget).unwrap().unwrap();
+        let a = sample(&mem, t);
+        mem.write_phys(8192, &[1]).unwrap();
+        let b = sample(&mem, t);
+        assert!(Arc::ptr_eq(&a, &b));
+        mem.write_phys(4096, &[9]).unwrap();
+        let c = sample(&mem, t);
+        assert_eq!(a.pixels[0], [2, 4, 6, 8]);
+        assert_eq!(c.pixels[0], [9, 4, 6, 8]);
+        mem.write_phys(0, &[1]).unwrap();
+        let d = sample(&mem, t);
+        assert_eq!(d.pixels[0], [1, 2, 3, 4]);
+        t.filter = 0x0202_0000;
+        let f = sample(&mem, t);
+        assert!(f.linear && !d.linear);
+        assert!(Arc::ptr_eq(&sample(&mem, t), &f));
+        assert_eq!(budget, 0);
+        assert!(cache.lookup(t, regions, &mem, &mut budget).is_err());
+    }
+
+    #[test]
+    fn gaussian_weights_and_wrap_apply_to_all_channels() {
+        let mut src = [[0; 4]; 9];
+        src[4] = [16, 32, 64, 128];
+        let mut dst = gaussian(&src, 3, 3, [3; 2]);
+        assert_eq!(dst[0], [1, 2, 4, 8]);
+        assert_eq!(dst[1], [2, 4, 8, 16]);
+        assert_eq!(dst[4], [4, 8, 16, 32]);
+        dst = gaussian(&[[255; 4], [0; 4], [0; 4]], 3, 1, [1, 3]);
+        assert_eq!(dst, [[128; 4], [64; 4], [64; 4]]);
+    }
+
     #[test]
     fn palette_swizzle_and_filtering() {
         let mut mem = XboxMemory::new(RamSize::Retail);

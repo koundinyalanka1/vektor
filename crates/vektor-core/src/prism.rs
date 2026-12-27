@@ -148,6 +148,44 @@ impl Scene {
         }
         self.end();
     }
+    fn panels(&mut self) {
+        self.emit(0x184, &[2]);
+        self.emit(0x1e9c, &[0]);
+        // MOV oPos, v0. MOV oD0, v2. MOV oT0, v9.
+        self.emit(
+            0xb00,
+            &[
+                0, 0x0020001b, 0x0836106c, 0x2070f800, 0, 0x0020041b, 0x0836106c, 0x2070f818, 0,
+                0x0020121b, 0x0836106c, 0x2070f849,
+            ],
+        );
+        self.emit(0x1ea0, &[0]);
+        self.emit(0x1e94, &[2]);
+        self.emit(
+            0x1b00,
+            &[0x11c00, 0x00011229, 0x303, 1 << 30, 64 << 16, 0x04074000],
+        );
+        self.emit(0x1b1c, &[(16 << 16) | 16]);
+        self.emit(0x1e70, &[1]);
+        self.emit(0x288, &[0x04080000, 0x1400]);
+        for stage in 1..4 {
+            self.emit(0x1b08 + stage * 64, &[0x30303, 0x3ffc0]);
+        }
+        self.begin(8);
+        for (base, tint) in [(36., [1.0f32, 0.6, 0.35]), (336., [0.4, 0.8, 1.0])] {
+            self.emit(0x1530, &tint.map(f32::to_bits));
+            for (x, y, w, u, v) in [
+                (0., 56., 1., 0., 0.),
+                (268., 136., 2., 16., 0.),
+                (268., 344., 2., 16., 16.),
+                (0., 424., 1., 0., 16.),
+            ] {
+                self.emit(0x1590, &[u, v].map(f32::to_bits));
+                self.emit(0x1518, &[base + x, y, 1., w].map(f32::to_bits));
+            }
+        }
+        self.end();
+    }
     fn frame(index: u32, variant: Variant) -> Vec<u32> {
         let time = TAU * f64::from(index) / f64::from(FRAMES);
         let mut scene = Self::default();
@@ -160,6 +198,12 @@ impl Scene {
         scene.emit(0x1d98, &[639 << 16, 479 << 16]);
         scene.emit(0x1d8c, &[0xffff_ff00, 0xff00_0000, 0xf3]);
         scene.emit(0x30c, &[0]);
+        if matches!(variant, Variant::Panels) {
+            scene.panels();
+            scene.emit(0x110, &[0]);
+            scene.emit(0x50, &[index]);
+            return scene.0;
+        }
         if !matches!(variant, Variant::Screen) {
             // Exercise the fixed transform and diffuse lighting without
             // changing the original screen-space regression guest.
@@ -202,14 +246,31 @@ pub fn fixed_xbe() -> Vec<u8> {
 pub fn clipped_xbe() -> Vec<u8> {
     make(Variant::Clipped)
 }
+/// Exercise programmable window coordinates, normals and a pitched texture.
+pub fn panels_xbe() -> Vec<u8> {
+    make(Variant::Panels)
+}
 #[derive(Clone, Copy)]
 enum Variant {
+    Panels,
     Screen,
     Fixed,
     Clipped,
 }
 fn make(variant: Variant) -> Vec<u8> {
     let mut file = probe::xbe();
+    if matches!(variant, Variant::Panels) {
+        for y in 0..16 {
+            for x in 0..16 {
+                let color = if (x / 4 + y / 4) % 2 == 0 {
+                    0xffffffff
+                } else {
+                    0xff183048
+                };
+                put(&mut file, 0x1c00 + 4 * (16 * y + x), color);
+            }
+        }
+    }
     let stride = (Scene::frame(0, variant).len() * 4) as u32;
     let span = stride * FRAMES;
     for index in 0..FRAMES {

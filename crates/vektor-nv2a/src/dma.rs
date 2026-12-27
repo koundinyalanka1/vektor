@@ -12,7 +12,7 @@ const FRAME_WORDS: usize = 262144;
 const FRAME_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_CONTROL_WORDS: usize = 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Region {
     pub base: u32,
     pub limit: u32, // last legal byte, relative to base

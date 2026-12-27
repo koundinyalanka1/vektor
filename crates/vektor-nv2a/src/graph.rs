@@ -47,6 +47,8 @@ pub(super) struct Kelvin {
     pub equation: u32,
     pub regions: [Option<Region>; 2],
     pub texture: TextureState,
+    extra_textures: super::texture::AdditionalStages,
+    pub decoded: super::texture::TextureCache,
     pub combiners: super::fragment::Registers,
     pub factors: [u32; 2],
     pub final_words: Option<[u32; 2]>,
@@ -106,6 +108,8 @@ vektor_common::state_fields!(
         equation,
         regions,
         texture,
+        extra_textures,
+        decoded,
         combiners,
         factors,
         final_words,
@@ -287,14 +291,25 @@ impl Kelvin {
                     self.array_vertex(attrs, pixels)?;
                 }
             }
-            0x1b00 => self.texture.offset = value,
-            0x1b04 => self.texture.format = value,
-            0x1b08 => self.texture.address = value,
-            0x1b0c => self.texture.control = value,
-            0x1b10 => self.texture.pitch = value,
-            0x1b14 => self.texture.filter = value,
-            0x1b1c => self.texture.rect = value,
-            0x1b20 => self.texture.palette = value,
+            0x1b00..=0x1be0 => {
+                let stage = ((offset - 0x1b00) >> 6) as usize;
+                let state = if stage == 0 {
+                    &mut self.texture
+                } else {
+                    &mut self.extra_textures.0[stage - 1]
+                };
+                match offset & 63 {
+                    0 => state.offset = value,
+                    4 => state.format = value,
+                    8 => state.address = value,
+                    12 => state.control = value,
+                    16 => state.pitch = value,
+                    20 => state.filter = value,
+                    28 => state.rect = value,
+                    32 => state.palette = value,
+                    _ => return Err(Fault::InvalidPacket(offset.into())),
+                }
+            }
             0x1e20 | 0x1e24 => self.factors[((offset - 0x1e20) / 4) as usize] = value,
             0x1e70 => self.texture.program = value,
             0x1d8c => self.clear_depth = value,
@@ -338,10 +353,11 @@ impl Kelvin {
             let color = self.transform.color();
             if self.shaders.capture.is_some() {
                 let input = self.transform.inputs();
-                let mut vertex = [0.; 12];
+                let mut vertex = [0.; 16];
                 vertex[..4].copy_from_slice(&input[0]);
                 vertex[4..8].copy_from_slice(&color);
-                vertex[8..].copy_from_slice(&input[9]);
+                vertex[8..12].copy_from_slice(&input[9]);
+                vertex[12..].copy_from_slice(&input[2]);
                 self.shaders.raw.push(vertex);
             }
             let out = self.transform.run(budget, color)?;
@@ -357,12 +373,25 @@ impl Kelvin {
                     "nonfinite vertex or invalid texture divisor",
                 ));
             }
-            let p = Position { xyzw: out[0], stq };
+            // Vertex programs write post-divide window coordinates. Keep W
+            // for interpolation and reconstruct homogeneous clip inputs.
+            // The fixed transform produces homogeneous coordinates directly.
+            let xyzw = if self.transform.programmable() {
+                [x * w, y * w, z * w, w]
+            } else {
+                out[0]
+            };
+            if !xyzw.iter().all(|n| n.is_finite()) {
+                return Err(Fault::Unsupported("vertex projection overflow"));
+            }
+            let p = Position { xyzw, stq };
             homogeneous = Some(p);
             let projected = if p.outside() {
                 [0., 0., 0., 1.]
+            } else if self.transform.programmable() {
+                out[0]
             } else {
-                [x / w, y / w, z / w, w]
+                [xyzw[0] / w, xyzw[1] / w, xyzw[2] / w, w]
             };
             (projected, pack_color(out[3]), out[9])
         } else {
@@ -405,8 +434,7 @@ impl Kelvin {
         Ok(())
     }
     fn finish(&mut self, mem: &mut XboxMemory, pixels: &mut usize) -> GuestResult<()> {
-        let vertices = &self.vertices;
-        let count = vertices.len();
+        let count = self.vertices.len();
         let triangles = match self.primitive {
             1 => count * 2,
             9 if count % 2 == 0 => count.saturating_sub(2),
@@ -419,6 +447,7 @@ impl Kelvin {
         self.tests.validate(self)?;
         let mut target = Target::new(self, mem, self.depth_test || self.tests.stencil)?;
         target.fragment = Fragment::compile(self, mem, pixels)?;
+        let vertices = &self.vertices;
         if self.cull
             && (!matches!(self.face, 0x404 | 0x405 | 0x408)
                 || !matches!(self.winding, 0x900 | 0x901))
