@@ -243,13 +243,30 @@ impl Frame {
                     ..Default::default()
                 },
             ))?;
+            self.transfer(a, self.image, 0, EXTENT, false);
+            check((a.end)(cmd))?;
+        }
+        Ok(())
+    }
+    // SAFETY: caller is recording the current slot with enough uploaded
+    // bytes for this tightly packed image, after waiting for slot reuse.
+    unsafe fn transfer(
+        &self,
+        a: &Api,
+        image: u64,
+        offset: u64,
+        extent: [u32; 3],
+        attachment: bool,
+    ) {
+        let cmd = self.cmd;
+        unsafe {
             let transition = |src, dst, old, new, src_access, dst_access| {
                 let barrier = Barrier {
                     src_access,
                     dst_access,
                     old,
                     new,
-                    image: self.image,
+                    image,
                     range: COLOR,
                     src_family: u32::MAX,
                     dst_family: u32::MAX,
@@ -258,21 +275,23 @@ impl Frame {
                 (a.barrier)(cmd, src, dst, 0, 0, null(), 0, null(), 1, &barrier);
             };
             // Discard the whole previous image. Copy a tightly packed frame,
-            // then make transfer writes visible to frontend shader reads.
+            // then make transfer writes visible to sampling or attachment loads.
             transition(1, 0x1000, 0, TRANSFER_DST, 0, 0x1000);
             let region = CopyRegion {
-                offset: 0,
+                offset,
                 row_length: 0,
                 image_height: 0,
                 layers: [1, 0, 0, 1],
                 origin: [0; 3],
-                extent: EXTENT,
+                extent,
             };
-            (a.copy)(cmd, self.buffer, self.image, TRANSFER_DST, 1, &region);
-            transition(0x1000, 0x80, TRANSFER_DST, SHADER_READ, 0x1000, 0x20);
-            check((a.end)(cmd))?;
+            (a.copy)(cmd, self.buffer, image, TRANSFER_DST, 1, &region);
+            if attachment {
+                transition(0x1000, 0x400, TRANSFER_DST, 2, 0x1000, 0x180);
+            } else {
+                transition(0x1000, 0x80, TRANSFER_DST, SHADER_READ, 0x1000, 0x20);
+            }
         }
-        Ok(())
     }
 }
 
@@ -311,7 +330,7 @@ impl Renderer {
         }
         Ok(Self {
             vk: v,
-            can_draw: color[1] & 0x180 == 0x180 && depth[1] & 0x200 != 0,
+            can_draw: color[1] & 0x1181 == 0x1181 && depth[1] & 0x200 != 0,
             api,
             props,
             frames: BTreeMap::new(),
@@ -348,6 +367,17 @@ impl Renderer {
             }
         };
         if let Some(scene) = pass.filter(|_| draw) {
+            if frame
+                .graphics
+                .as_ref()
+                .is_some_and(|g| !g.compatible(scene))
+            {
+                // SAFETY: wait_sync_index fenced the last use of this pool.
+                check(unsafe { (a.reset_pool)(v.device, frame.pool, 0) })?;
+                if let Some(g) = frame.graphics.take() {
+                    g.free(v.device, a);
+                }
+            }
             let mut g = match frame.graphics.take() {
                 Some(g) => g,
                 None => {

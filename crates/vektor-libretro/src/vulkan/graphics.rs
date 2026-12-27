@@ -1,10 +1,13 @@
 //! Geometry-shader-free replay of complete Kelvin triangle batches. All
 //! resources here belong to a single frontend sync index.
 use super::*;
-use vektor_core::replay::{Pipeline, RenderPass};
+use vektor_core::replay::{Modules, Pipeline, RenderPass, Sampler};
 const DEPTH: u32 = 126; // D32_SFLOAT
 const OFFSET: u64 = 4096;
-pub(super) const CAPACITY: u64 = OFFSET + 65536 * 48;
+const FACTORS: u64 = 3328;
+const TEXTURE: u64 = OFFSET + 65536 * 48;
+const INITIAL: u64 = TEXTURE + 512 * 512 * 4;
+pub(super) const CAPACITY: u64 = INITIAL + BYTES;
 fn ptr<T>(v: &T) -> usize {
     std::ptr::from_ref(v) as usize
 }
@@ -21,11 +24,27 @@ pub(super) struct Graphics {
     layout: u64,
     pool: u64,
     set: u64,
-    shaders: [u64; 2],
+    shaders: Vec<[u64; 2]>,
+    codes: Vec<Modules>,
+    sampling: Option<Sampler>,
+    texture: u64,
+    tex_memory: u64,
+    tex_view: u64,
+    sampler: u64,
+    preserve: bool,
     pipelines: BTreeMap<Pipeline, u64>,
 }
 
 impl Graphics {
+    pub fn compatible(&self, scene: &RenderPass) -> bool {
+        scene.sampler() == self.sampling
+            && self.preserve == scene.initial_color.is_some()
+            && scene
+                .materials
+                .iter()
+                .map(|m| &m.modules)
+                .eq(self.codes.iter())
+    }
     pub fn setup(
         &mut self,
         frame: &Frame,
@@ -80,10 +99,58 @@ impl Graphics {
             check((a.create_view)(d, &info, null(), &mut h))?;
             self.view = h;
 
+            self.sampling = scene.sampler();
+            if let Some(t) = self.sampling {
+                let image = ImageInfo {
+                    ty: 1,
+                    format: FORMAT,
+                    extent: [t.width, t.height, 1],
+                    levels: 1,
+                    layers: 1,
+                    samples: 1,
+                    usage: 2 | 4,
+                    ..Default::default()
+                };
+                check((a.create_image)(d, &image, null(), &mut h))?;
+                self.texture = h;
+                (a.image_requirements)(d, h, &mut req);
+                let index = memory_type(props, &req, 1)
+                    .or_else(|| memory_type(props, &req, 0))
+                    .ok_or("Vulkan texture memory unavailable")?;
+                let allocation = AllocateInfo {
+                    size: req.size,
+                    index,
+                    ..Default::default()
+                };
+                check((a.allocate)(d, &allocation, null(), &mut h))?;
+                self.tex_memory = h;
+                check((a.bind_image)(d, self.texture, h, 0))?;
+                let view = ViewInfo {
+                    image: self.texture,
+                    ty: 1,
+                    format: FORMAT,
+                    range: COLOR,
+                    ..Default::default()
+                };
+                check((a.create_view)(d, &view, null(), &mut h))?;
+                self.tex_view = h;
+                let sample = SamplerInfo {
+                    mag: t.linear.into(),
+                    min: t.linear.into(),
+                    u: t.wrap[0] - 1,
+                    v: t.wrap[1] - 1,
+                    w: 2,
+                    ..Default::default()
+                };
+                check((a.create_sampler)(d, &sample, null(), &mut h))?;
+                self.sampler = h;
+            }
+            self.preserve = scene.initial_color.is_some();
             let color = Attachment {
                 format: FORMAT,
                 samples: 1,
-                load: 1,
+                load: u32::from(!self.preserve),
+                initial: if self.preserve { 2 } else { 0 },
                 store: 0,
                 stencil_load: 2,
                 stencil_store: 1,
@@ -94,6 +161,8 @@ impl Graphics {
                 color,
                 Attachment {
                     format: DEPTH,
+                    initial: 0,
+                    load: 1,
                     store: 1,
                     final_layout: 3,
                     ..color
@@ -136,8 +205,26 @@ impl Graphics {
                 stages: 1,
                 samplers: 0,
             };
+            let binding = [
+                binding,
+                Binding {
+                    binding: 1,
+                    ty: 6,
+                    count: 1,
+                    stages: 16,
+                    samplers: 0,
+                },
+                Binding {
+                    binding: 2,
+                    ty: 1,
+                    count: 1,
+                    stages: 16,
+                    samplers: 0,
+                },
+            ];
+            let textures = u32::from(self.sampling.is_some());
             let desc = DescriptorLayout {
-                bindings: 1,
+                bindings: 2 + textures,
                 binding: ptr(&binding),
                 ..Default::default()
             };
@@ -150,10 +237,10 @@ impl Graphics {
             };
             check((a.create_layout)(d, &pipeline, null(), &mut h))?;
             self.layout = h;
-            let sizes = [6u32, 1];
+            let sizes = [[6u32, 2], [1, 1]];
             let pool = DescriptorPool {
                 max_sets: 1,
-                types: 1,
+                types: 1 + textures,
                 sizes: ptr(&sizes),
                 ..Default::default()
             };
@@ -175,15 +262,45 @@ impl Graphics {
                 buffer: ptr(&uniform),
                 ..Default::default()
             };
-            (a.update_set)(d, 1, &write, 0, null());
-            for (i, words) in [&scene.modules.0, &scene.modules.1].into_iter().enumerate() {
-                let info = ShaderInfo {
-                    size: words.len() * 4,
-                    code: words.as_ptr() as usize,
+            let factors = [frame.buffer, FACTORS, 32];
+            let image = ImageBinding {
+                sampler: self.sampler,
+                view: self.tex_view,
+                layout: SHADER_READ,
+            };
+            let writes = [
+                write,
+                DescriptorWrite {
+                    set: h,
+                    binding: 1,
+                    count: 1,
+                    ty: 6,
+                    buffer: ptr(&factors),
                     ..Default::default()
-                };
-                check((a.create_shader)(d, &info, null(), &mut h))?;
-                self.shaders[i] = h;
+                },
+                DescriptorWrite {
+                    set: h,
+                    binding: 2,
+                    count: 1,
+                    ty: 1,
+                    image: ptr(&image),
+                    ..Default::default()
+                },
+            ];
+            (a.update_set)(d, 2 + textures, writes.as_ptr(), 0, null());
+            for m in &scene.materials {
+                self.codes.push(m.modules.clone());
+                self.shaders.push([0; 2]);
+                let pair = self.shaders.last_mut().unwrap();
+                for (i, words) in [&m.modules.0, &m.modules.1].into_iter().enumerate() {
+                    let info = ShaderInfo {
+                        size: words.len() * 4,
+                        code: words.as_ptr() as usize,
+                        ..Default::default()
+                    };
+                    check((a.create_shader)(d, &info, null(), &mut h))?;
+                    pair[i] = h;
+                }
             }
         }
         Ok(())
@@ -191,7 +308,7 @@ impl Graphics {
     fn pipeline(&self, d: usize, a: &Api, state: Pipeline) -> Result<u64> {
         let stage = |index: usize, stage| ShaderStage {
             stage,
-            module: self.shaders[index],
+            module: self.shaders[state.material][index],
             name: c"main".as_ptr() as usize,
             ..Default::default()
         };
@@ -277,11 +394,19 @@ impl Graphics {
     ) -> Result<()> {
         let cmd = frame.cmd;
         let bytes = std::mem::size_of_val(pass.vertices.as_slice());
-        if bytes as u64 > CAPACITY - OFFSET
+        if bytes as u64 > TEXTURE - OFFSET
             || pass
-                .batches
-                .iter()
-                .any(|b| b.first as u64 + b.count as u64 > pass.vertices.len() as u64)
+                .initial_color
+                .as_ref()
+                .is_some_and(|c| c.len() != BYTES as usize)
+            || pass.image.as_ref().is_some_and(|im| {
+                im.pixels.len() != im.sampler.width as usize * im.sampler.height as usize
+                    || im.pixels.len() > 512 * 512
+            })
+            || pass.batches.iter().any(|b| {
+                b.pipeline.material >= self.shaders.len()
+                    || b.first as u64 + b.count as u64 > pass.vertices.len() as u64
+            })
         {
             return Err("Vulkan replay range");
         }
@@ -297,6 +422,29 @@ impl Graphics {
         unsafe {
             check((a.map)(v.device, frame.upload, 0, CAPACITY, 0, &mut mapped))?;
             let base = mapped.cast::<u8>();
+            base.write_bytes(0, OFFSET as usize);
+            if let Some(rows) = &pass.constants {
+                std::ptr::copy_nonoverlapping(rows.as_ptr(), base.cast(), 192);
+            }
+            std::ptr::copy_nonoverlapping(
+                pass.factors.as_ptr(),
+                base.add(FACTORS as usize).cast(),
+                2,
+            );
+            if let Some(image) = &pass.image {
+                std::ptr::copy_nonoverlapping(
+                    image.pixels.as_ptr(),
+                    base.add(TEXTURE as usize).cast(),
+                    image.pixels.len(),
+                );
+            }
+            if let Some(color) = &pass.initial_color {
+                std::ptr::copy_nonoverlapping(
+                    color.as_ptr(),
+                    base.add(INITIAL as usize),
+                    color.len(),
+                );
+            }
             let scale = [2. / WIDTH as f32, 2. / HEIGHT as f32, 1. / 16777215., 1.];
             std::ptr::copy_nonoverlapping(scale.as_ptr(), base.add(192 * 16).cast(), 4);
             std::ptr::copy_nonoverlapping(
@@ -313,6 +461,12 @@ impl Graphics {
                     ..Default::default()
                 },
             ))?;
+            if self.preserve {
+                frame.transfer(a, frame.image, INITIAL, EXTENT, true);
+            }
+            if let Some(t) = self.sampling {
+                frame.transfer(a, self.texture, TEXTURE, [t.width, t.height, 1], false);
+            }
             let mut clear = [pass.clear, [pass.depth, 0., 0., 0.]];
             clear[0][3] = 1.;
             let begin = RenderBegin {
@@ -353,10 +507,14 @@ impl Graphics {
             for pipeline in self.pipelines.into_values() {
                 (a.destroy_graphics)(d, pipeline, null());
             }
-            for shader in self.shaders {
+            for shader in self.shaders.into_iter().flatten() {
                 (a.destroy_shader)(d, shader, null());
             }
             (a.destroy_sets)(d, self.pool, null());
+            (a.destroy_sampler)(d, self.sampler, null());
+            (a.destroy_view)(d, self.tex_view, null());
+            (a.destroy_image)(d, self.texture, null());
+            (a.free)(d, self.tex_memory, null());
             (a.destroy_layout)(d, self.layout, null());
             (a.destroy_set_layout)(d, self.descriptors, null());
             (a.destroy_fb)(d, self.framebuffer, null());

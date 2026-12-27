@@ -175,6 +175,14 @@ impl VertexProgram {
         .expect("static screen transform")
     }
 
+    pub(super) fn replayable(&self) -> bool {
+        self.ops.iter().all(|op| {
+            op.abc
+                .iter()
+                .flatten()
+                .all(|s| !matches!(s.reg,Register::Input(n) if !matches!(n,0|3|9)))
+        })
+    }
     /// Stop at the first FINAL bit. There is no guest branch or host code generation.
     pub fn decode(words: &[[u32; 4]]) -> GuestResult<Self> {
         let mut ops = Vec::new();
@@ -419,6 +427,9 @@ impl Transform {
             &self.state.words[self.state.start..][..decoded.ops.len()],
             decoded,
         ))
+    }
+    pub fn constants(&self) -> &Constants {
+        &self.state.constants
     }
     pub fn inputs(&mut self) -> &mut Inputs {
         &mut self.state.current

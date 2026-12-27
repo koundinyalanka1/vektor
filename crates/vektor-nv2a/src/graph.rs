@@ -129,6 +129,9 @@ fn pack_color(value: [f32; 4]) -> [u8; 4] {
 }
 
 impl Kelvin {
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
     pub fn method(
         &mut self,
         method: Method,
@@ -223,6 +226,7 @@ impl Kelvin {
             0x1760..=0x179c => self.arrays.formats[((offset - 0x1760) / 4) as usize] = value,
             0x17fc if value == 0 => self.finish(mem, pixels)?,
             0x17fc if matches!(value, 1 | 5..=10) && self.primitive == 0 => {
+                self.shaders.raw.clear();
                 self.primitive = value;
                 self.vertices.clear();
             }
@@ -296,6 +300,14 @@ impl Kelvin {
         let (position, color, tex) = if self.transform.enabled() {
             self.transform.inputs()[0] = self.position;
             self.transform.inputs()[9] = tex;
+            if self.shaders.capture.is_some() {
+                let input = self.transform.inputs();
+                let mut vertex = [0.; 12];
+                vertex[..4].copy_from_slice(&input[0]);
+                vertex[4..8].copy_from_slice(&input[3]);
+                vertex[8..].copy_from_slice(&input[9]);
+                self.shaders.raw.push(vertex);
+            }
             let out = self.transform.run(budget)?;
             let [x, y, z, w] = out[0];
             if !w.is_finite() || w <= 0. {
@@ -398,7 +410,7 @@ impl Kelvin {
                     ..point
                 });
                 if let Some(frame) = &mut capture {
-                    frame.emit(tri);
+                    frame.emit(tri, None);
                 }
                 target.triangle(self, mem, tri, pixels)?;
                 self.triangles = self.triangles.wrapping_add(1);
@@ -422,7 +434,12 @@ impl Kelvin {
             };
             let tri = indices.map(|i| vertices[i]);
             if let Some(frame) = &mut capture {
-                frame.emit(tri);
+                frame.emit(
+                    tri,
+                    self.transform
+                        .enabled()
+                        .then(|| indices.map(|i| self.shaders.raw[i])),
+                );
             }
             target.triangle(self, mem, tri, pixels)?;
             self.triangles = self.triangles.wrapping_add(1);
@@ -431,6 +448,7 @@ impl Kelvin {
             frame.snapshot(mem);
         }
         self.shaders.capture = capture;
+        self.shaders.raw.clear();
         self.primitive = 0;
         self.vertices.clear();
         Ok(())

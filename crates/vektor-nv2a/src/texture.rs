@@ -18,12 +18,12 @@ pub(super) struct TextureState {
     pub program: u32,
 }
 pub(super) struct Texture {
-    width: usize,
-    height: usize,
-    normalized: bool,
-    wrap: [u32; 2],
-    linear: bool,
-    pixels: Vec<Pixel>,
+    pub width: usize,
+    pub height: usize,
+    pub normalized: bool,
+    pub wrap: [u32; 2],
+    pub linear: bool,
+    pub pixels: Vec<Pixel>,
 }
 
 // Interleave only the coordinate bits that exist. For 8x2 the address

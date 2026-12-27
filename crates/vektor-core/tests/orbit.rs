@@ -30,12 +30,18 @@ fn verify(folder: &str) {
         ("orbit.xiso", RamSize::Retail, 257),
     ] {
         let mut machine = XboxCore::load(Some(&root.join(file)), ram).unwrap();
+        machine.enable_replay(true);
         let mut first = Vec::new();
         for n in 1..=frames {
             machine.run_frame([Pad::default(); 4]).unwrap();
             assert_eq!(machine.state(), State::Running);
             assert_eq!(machine.gpu_work(), (12098 * n, 2498 * n), "frame {n}");
+            let pass = machine.render_pass().unwrap();
+            assert_eq!(pass.vertices.len(), 2498 * 3);
+            assert_eq!(pass.materials.len(), 3);
+            assert!(pass.image.is_some() && pass.constants.is_some());
             if n == 1 {
+                assert!(pass.valid_modules());
                 first.extend_from_slice(machine.video());
             }
             if n == 257 {

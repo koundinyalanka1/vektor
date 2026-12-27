@@ -42,7 +42,7 @@ impl Input {
 pub(super) struct Fragment {
     args: [Input; 7],
     factors: [Color; 2],
-    image: Option<Texture>,
+    pub image: Option<Texture>,
     copy_texture: bool,
 }
 impl Fragment {

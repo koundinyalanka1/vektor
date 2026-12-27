@@ -148,6 +148,8 @@ api! {
     update_set:c"vkUpdateDescriptorSets"(usize,u32,*const DescriptorWrite,u32,*const c_void),
     create_layout:c"vkCreatePipelineLayout"(usize,*const LayoutInfo,Allocator,*mut u64)->Status,
     destroy_layout:c"vkDestroyPipelineLayout"(usize,u64,Allocator),
+    create_sampler:c"vkCreateSampler"(usize,*const SamplerInfo,Allocator,*mut u64)->Status,
+    destroy_sampler:c"vkDestroySampler"(usize,u64,Allocator),
     create_shader:c"vkCreateShaderModule"(usize,*const ShaderInfo,Allocator,*mut u64)->Status,
     destroy_shader:c"vkDestroyShaderModule"(usize,u64,Allocator),
     create_graphics:c"vkCreateGraphicsPipelines"(usize,u64,u32,*const GraphicsInfo,Allocator,*mut u64)->Status,
@@ -229,6 +231,13 @@ info!(DescriptorPool,33,flags:u32,max_sets:u32,types:u32,sizes:usize);
 info!(DescriptorAlloc,34,pool:u64,layouts:u32,layout:usize);
 info!(DescriptorWrite,35,set:u64,binding:u32,index:u32,count:u32,ty:u32,image:usize,buffer:usize,texel:usize);
 info!(LayoutInfo,30,flags:u32,layouts:u32,layout:usize,ranges:u32,range:usize);
+info!(SamplerInfo,31,flags:u32,mag:u32,min:u32,mipmap:u32,u:u32,v:u32,w:u32,bias:f32,anisotropy:u32,max_anisotropy:f32,compare:u32,op:u32,min_lod:f32,max_lod:f32,border:u32,unnormalized:u32);
+#[repr(C)]
+pub struct ImageBinding {
+    pub sampler: u64,
+    pub view: u64,
+    pub layout: u32,
+}
 info!(ShaderInfo,16,flags:u32,size:usize,code:usize);
 info!(ShaderStage,18,flags:u32,stage:u32,module:u64,name:usize,specialization:usize);
 info!(VertexInfo,19,flags:u32,bindings:u32,binding:usize,attributes:u32,attribute:usize);

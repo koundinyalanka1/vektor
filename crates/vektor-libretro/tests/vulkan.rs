@@ -10,7 +10,7 @@ use std::{
 };
 use vektor_core::prism;
 
-fn render(home: &Path, content: &Path, library: &Path, mode: &str) -> Vec<u8> {
+fn render(home: &Path, content: &Path, library: &Path, mode: &str, triangles: u32) -> Vec<u8> {
     let cfg = home.join("test.cfg");
     let png = home.join(format!("{mode}.png"));
     let options = home.join("options.cfg");
@@ -82,7 +82,7 @@ savefile_directory = "{}"
     check(!log.contains("guest stopped") && !log.contains("Vulkan command failed"));
     check(log.contains("Vulkan v5 context ready") == (mode != "software"));
     if mode == "vulkan-draw" {
-        check(log.contains("Vulkan draw submitted 318 triangles"));
+        check(log.contains(&format!("Vulkan draw submitted {triangles} triangles")));
     }
     let bytes = fs::read(png).unwrap();
     check(bytes.len() > 10_000 && bytes.starts_with(b"\x89PNG"));
@@ -110,13 +110,18 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         })
         .canonicalize()
         .unwrap();
-    let software = render(&home, &content, &library, "software");
-    let vulkan = render(&home, &content, &library, "vulkan");
+    let software = render(&home, &content, &library, "software", 318);
+    let vulkan = render(&home, &content, &library, "vulkan", 318);
     assert!(
         software == vulkan,
         "screenshots differ, see {}",
         home.display()
     );
-    render(&home, &content, &library, "vulkan-draw");
+    render(&home, &content, &library, "vulkan-draw", 318);
+    if let Some(orbit) = env::var_os("VEKTOR_ORBIT") {
+        let orbit = PathBuf::from(orbit).canonicalize().unwrap();
+        let sub = home.join("orbit");
+        render(&sub, &orbit, &library, "vulkan-draw", 2498);
+    }
     fs::remove_dir_all(home).unwrap();
 }

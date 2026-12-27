@@ -35,6 +35,7 @@ pub(super) struct Shaders {
     pub stats: ShaderStats,
     work: u32,
     pub replay: bool,
+    pub raw: Vec<[f32; 12]>,
     pub capture: Option<super::replay::Capture>,
 }
 // Paths, cached binaries and statistics belong to the host session.

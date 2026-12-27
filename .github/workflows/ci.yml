@@ -40,6 +40,10 @@ jobs:
         run: |
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
+          rustup toolchain install 1.85.0 --profile minimal --target i686-pc-windows-msvc
+          rustc +1.85.0 --edition 2024 -Dwarnings homebrew/dusk/package.rs -o target/package-dusk
+          target/package-dusk --orbit
+          export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
           timeout 120s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan -- --ignored
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
       - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725

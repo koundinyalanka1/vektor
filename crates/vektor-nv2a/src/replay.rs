@@ -13,29 +13,67 @@ pub struct Pipeline {
     pub depth: bool,
     pub write: bool,
     pub blend: bool,
+    pub material: usize,
 }
 pub struct Batch {
     pub pipeline: Pipeline,
     pub first: u32,
     pub count: u32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampler {
+    pub width: u32,
+    pub height: u32,
+    pub linear: bool,
+    pub wrap: [u32; 2],
+}
+pub struct Image {
+    pub sampler: Sampler,
+    pub pixels: Vec<[u8; 4]>,
+}
+pub struct Material {
+    program: Vec<[u32; 4]>,
+    final_words: [u32; 2],
+    pub modules: Modules,
+}
 pub struct RenderPass {
+    pub initial_color: Option<Vec<u8>>,
     pub clear: [f32; 4],
     pub depth: f32,
     pub vertices: Vec<[f32; 12]>,
     pub batches: Vec<Batch>,
-    pub modules: Modules,
+    pub materials: Vec<Material>,
+    pub image: Option<Image>,
+    pub constants: Option<Box<super::vertex::Constants>>,
+    pub factors: [[f32; 4]; 2],
 }
 impl RenderPass {
     pub fn valid_modules(&self) -> bool {
         use super::{FinalCombiner, vertex::VertexProgram};
-        *self.modules.0 == VertexProgram::screen().spirv()
-            && *self.modules.1 == FinalCombiner::decode([4, 0x1400]).unwrap().spirv()
+        self.materials.iter().all(|m| {
+            let program = if m.program.is_empty() {
+                VertexProgram::screen()
+            } else {
+                let Ok(p) = VertexProgram::decode(&m.program) else {
+                    return false;
+                };
+                if !p.replayable() {
+                    return false;
+                }
+                p
+            };
+            *m.modules.0 == program.spirv()
+                && FinalCombiner::decode(m.final_words).is_ok_and(|f| *m.modules.1 == f.spirv())
+        })
+    }
+    pub fn sampler(&self) -> Option<Sampler> {
+        self.image.as_ref().map(|t| t.sampler)
     }
 }
 pub(super) struct Capture {
     targets: [u32; 2],
     stamps: [Vec<u64>; 2],
+    initial_color: Option<Vec<u8>>,
     clear: u32,
     depth: u32,
     pass: Option<RenderPass>,
@@ -47,9 +85,7 @@ fn rgba(bytes: [u8; 4]) -> [f32; 4] {
 }
 impl Capture {
     pub fn clear(g: &Kelvin, target: &Target, mem: &XboxMemory, flags: u32) -> Option<Self> {
-        if flags & 0xf3 != 0xf3
-            || g.clear != [((WIDTH - 1) as u32) << 16, ((HEIGHT - 1) as u32) << 16]
-        {
+        if flags & 3 != 3 || g.clear != [((WIDTH - 1) as u32) << 16, ((HEIGHT - 1) as u32) << 16] {
             return None;
         }
         let (color, depth) = target.full_frame()?;
@@ -57,7 +93,21 @@ impl Capture {
         if (color.abs_diff(depth) as usize) < BYTES {
             return None;
         }
+        // Depth-only clears preserve the prior target, including CPU stores.
+        let initial_color = if flags & 0xf0 != 0xf0 {
+            let mut bytes = mem
+                .ram()
+                .get(color as usize..color as usize + BYTES)?
+                .to_vec();
+            for a in bytes.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
         let mut capture = Self {
+            initial_color,
             targets: [color, depth],
             clear: g.clear_color,
             depth: g.clear_depth,
@@ -94,26 +144,90 @@ impl Capture {
             || z.is_some_and(|p| p != self.targets[1])
             || !self.unchanged(mem)
             || g.cull
-            || g.transform.enabled()
-            || g.texture.program != 0
-            || !matches!(g.final_words, None | Some([4, 0x1400]))
+            || (g.transform.enabled() && g.primitive == 1)
             || g.color_mask.is_some_and(|mask| mask != u32::MAX)
             || g.depth_test && g.depth_func != 0x201
             || g.blend && (g.src != 0x302 || g.dst != 0x303)
         {
             return None;
         }
-        let pass = self.pass.get_or_insert(RenderPass {
+        let factors = g.factors.map(|v| rgba(v.to_le_bytes()));
+        let pass = self.pass.get_or_insert_with(|| RenderPass {
+            initial_color: self.initial_color.take(),
             clear: rgba(self.clear.to_le_bytes()),
             depth: (self.depth >> 8) as f32 / 16777215.,
             vertices: Vec::new(),
             batches: Vec::new(),
-            modules: modules?,
+            materials: vec![],
+            image: None,
+            constants: None,
+            factors,
         });
         if pass.vertices.len() + 3 * n > 65536 || pass.batches.len() >= 1024 {
             return None;
         }
+        if pass.factors != factors {
+            return None;
+        }
+        let code = if g.transform.enabled() {
+            let (words, program) = g.transform.current_program()?;
+            if !program.replayable() || g.shaders.raw.len() != g.vertex_count() {
+                return None;
+            }
+            let constants = g.transform.constants();
+            if let Some(earlier) = &pass.constants {
+                if **earlier != *constants {
+                    return None;
+                }
+            } else {
+                pass.constants = Some(Box::new(*constants));
+            }
+            words
+        } else {
+            &[]
+        };
+        if let Some(texture) = t.fragment.as_ref().and_then(|f| f.image.as_ref()) {
+            if !texture.normalized || texture.width > 512 || texture.height > 512 {
+                return None;
+            }
+            let sampler = Sampler {
+                width: texture.width as u32,
+                height: texture.height as u32,
+                linear: texture.linear,
+                wrap: texture.wrap,
+            };
+            if let Some(image) = &pass.image {
+                if image.sampler != sampler || image.pixels != texture.pixels {
+                    return None;
+                }
+            } else {
+                pass.image = Some(Image {
+                    sampler,
+                    pixels: texture.pixels.clone(),
+                });
+            }
+        }
+        let final_words = g.final_words.unwrap_or([4, 0x1400]);
+        let material = if let Some(i) = pass
+            .materials
+            .iter()
+            .position(|m| m.program == code && m.final_words == final_words)
+        {
+            i
+        } else {
+            let next = pass.materials.len();
+            if next >= 16 {
+                return None;
+            }
+            pass.materials.push(Material {
+                program: code.to_vec(),
+                final_words,
+                modules: modules?,
+            });
+            next
+        };
         let pipeline = Pipeline {
+            material,
             depth: g.depth_test,
             write: g.depth_test && g.depth_write,
             blend: g.blend,
@@ -130,10 +244,14 @@ impl Capture {
         }
         Some(())
     }
-    pub fn emit(&mut self, tri: [Vertex; 3]) {
+    pub fn emit(&mut self, tri: [Vertex; 3], raw: Option<[[f32; 12]; 3]>) {
         let Some(pass) = &mut self.pass else {
             return;
         };
+        if let Some(raw) = raw {
+            pass.vertices.extend(raw);
+            return;
+        }
         for v in tri {
             let [r, g, b, a] = rgba(v.color);
             pass.vertices.push([
@@ -145,10 +263,10 @@ impl Capture {
                 g,
                 b,
                 a,
+                v.stq[0] as f32,
+                v.stq[1] as f32,
                 0.,
-                0.,
-                0.,
-                1.,
+                v.stq[2] as f32,
             ]);
         }
     }
