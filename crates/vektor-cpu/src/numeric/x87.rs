@@ -3,7 +3,28 @@ use super::{
 };
 use std::cmp::Ordering;
 
+fn read_real(bus: &impl Bus, va: u32, single: bool) -> GuestResult<(Extended, u16)> {
+    let bits = if single {
+        u64::from(u32::from_le_bytes(read(bus, va)?))
+    } else {
+        u64::from_le_bytes(read(bus, va)?)
+    };
+    Ok(Extended::real(bits, single))
+}
 impl NumericState {
+    fn push_real(&mut self, mut x: Extended, flags: u16) -> GuestResult<()> {
+        if self.valid & (1 << ((self.top + 7) & 7)) != 0 {
+            return self.push_raw(x);
+        }
+        // Invalid suppresses the push if unmasked. FLD of a denormal
+        // completes the push even when it latches a pending #MF.
+        if flags == 1 {
+            self.exceptions(flags)?;
+            x.significand |= 1 << 62;
+        }
+        self.push_raw(x)?;
+        self.exceptions(flags)
+    }
     fn raw(&mut self, index: u8) -> GuestResult<Extended> {
         let slot = (self.top + index) & 7;
         self.mmx = false;
@@ -149,16 +170,29 @@ impl X86Cpu {
                 let f = &mut self.numeric;
                 match (op, ext) {
                     (0xd8 | 0xda | 0xdc | 0xde, _) => {
-                        let value = match op {
-                            0xd8 => f32::from_le_bytes(read(bus, va)?) as f64,
-                            0xda => i32::from_le_bytes(read(bus, va)?) as f64,
-                            0xdc => f64::from_le_bytes(read(bus, va)?),
-                            _ => i16::from_le_bytes(read(bus, va)?) as f64,
+                        let (b, flags) = match op {
+                            0xd8 | 0xdc => read_real(bus, va, op == 0xd8)?,
+                            0xda => (
+                                Extended::from_i64(i32::from_le_bytes(read(bus, va)?) as i64),
+                                0,
+                            ),
+                            _ => (
+                                Extended::from_i64(i16::from_le_bytes(read(bus, va)?) as i64),
+                                0,
+                            ),
                         };
-                        f.arithmetic(ext, Extended::from_f64(value), 0, false, fast)?;
+                        if flags == 2 {
+                            let a = f.raw(0)?;
+                            if a.compare(b).is_some() && !(ext == 7 && a.significand == 0) {
+                                f.exceptions(2)?;
+                            }
+                        }
+                        f.arithmetic(ext, b, 0, false, fast)?;
                     }
-                    (0xd9, 0) => f.push(f32::from_le_bytes(read(bus, va)?) as f64)?,
-                    (0xdd, 0) => f.push(f64::from_le_bytes(read(bus, va)?))?,
+                    (0xd9 | 0xdd, 0) => {
+                        let (value, flags) = read_real(bus, va, op == 0xd9)?;
+                        f.push_real(value, flags)?;
+                    }
                     (0xdf, 0) => f.push(i16::from_le_bytes(read(bus, va)?) as f64)?,
                     (0xdb, 0) => f.push(i32::from_le_bytes(read(bus, va)?) as f64)?,
                     (0xdf, 4) => f.push_raw(Extended::from_bcd(read(bus, va)?))?,

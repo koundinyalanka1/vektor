@@ -766,3 +766,75 @@ fn mmx_hardware_fingerprints() {
         assert_eq!(got, expected, "MMX opcode 0F {op:02X}");
     }
 }
+
+/// AMD EPYC 7763, FLDCW, FLD m32real or m64real, FNSTSW, FNSAVE.
+/// Compare the physical status and the logical ST(0) in the saved image.
+#[test]
+fn real_loads_keep_nan_payload_and_denormal_exception_priority() {
+    let mut cases = vec![
+        (0xd9, 1u64, 0x37f, 0x3802, 0x8000000000000000u64, 0x3f6au16),
+        (0xd9, 1, 0x37d, 0xb882, 0x8000000000000000, 0x3f6a),
+        (0xd9, 0x7fa12345, 0x37f, 0x3801, 0xe123450000000000, 0x7fff),
+        (0xd9, 0xffc12345, 0x37f, 0x3800, 0xc123450000000000, 0xffff),
+        (0xd9, 0x80000000, 0x37f, 0x3800, 0, 0x8000),
+        (0xdd, 1, 0x37d, 0xb882, 0x8000000000000000, 0x3bcd),
+        (
+            0xdd,
+            0x7ff0000000000001,
+            0x37f,
+            0x3801,
+            0xc000000000000800,
+            0x7fff,
+        ),
+    ];
+    for op in [0xd9, 0xdd] {
+        cases.push((
+            op,
+            if op == 0xd9 {
+                0x7fa12345
+            } else {
+                0x7ff0000000000001
+            },
+            0x37e,
+            0x8081,
+            0,
+            0,
+        ));
+    }
+    for (op, bits, cw, sw, sig, exp) in cases {
+        let (mut c, mut m, mut cache) = program(&[
+            0xd9, 0x6b, 8, // FLDCW [ebx+8]
+            op, 3, 0xdf, 0xe0, // FNSTSW AX
+            0xdd, 0x73, 16, // FNSAVE [ebx+16]
+        ]);
+        m.write_bytes(256, &bits.to_le_bytes()).unwrap();
+        m.write32(264, cw).unwrap();
+        c.run(&mut m, &mut cache, 4).unwrap();
+        assert_eq!(c.gpr[EAX], sw, "op={op:x} bits={bits:x} cw={cw:x}");
+        if sw != 0x8081 {
+            assert_eq!(&m.0[300..308], &sig.to_le_bytes());
+            assert_eq!(&m.0[308..310], &exp.to_le_bytes());
+        } else {
+            assert_eq!(&m.0[280..282], &[0xff, 0xff]);
+        }
+    }
+}
+#[test]
+fn x87_memory_arithmetic_recognizes_denormal_before_rounding() {
+    for (bits, cw, status) in [
+        (1, 0x37f, 0x3822),
+        (1, 0x37d, 0xb882),
+        (0x7fa12345, 0x37e, 0xb881),
+    ] {
+        let (mut c, mut m, mut cache) = program(&[0xd9, 0x6b, 8, 0xd9, 0xe8, 0xd8, 3, 0x9b]);
+        m.write32(256, bits).unwrap();
+        m.write32(264, cw).unwrap();
+        c.run(&mut m, &mut cache, 3).unwrap();
+        assert_eq!(c.numeric.status_word(), status);
+        assert_eq!(c.numeric.st(0), Some(1.));
+        assert_eq!(
+            c.run(&mut m, &mut cache, 1).err(),
+            (cw != 0x37f).then_some(Fault::FloatingPoint)
+        );
+    }
+}

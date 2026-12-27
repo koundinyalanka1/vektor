@@ -53,20 +53,42 @@ impl Extended {
         Self::normalized(if value < 0 { 0x8000 } else { 0 }, value.unsigned_abs(), 63)
     }
     pub fn from_f64(value: f64) -> Self {
-        let bits = value.to_bits();
-        let sign = (bits >> 48) as u16 & 0x8000;
-        let exponent = (bits >> 52) as i32 & 0x7ff;
-        let significand = (bits << 12) >> 1;
-        match exponent {
-            0 => Self::normalized(sign, significand, -1022),
-            0x7ff => Self {
-                significand: INTEGER | significand,
-                sign_exp: sign | 0x7fff,
-            },
-            _ => Self {
-                significand: INTEGER | significand,
-                sign_exp: sign | (exponent - 1023 + BIAS) as u16,
-            },
+        Self::real(value.to_bits(), false).0
+    }
+    /// Decode before widening. Host casts can quiet a signaling NaN or
+    /// normalize a subnormal before the x87 sees the original operand.
+    pub fn real(bits: u64, single: bool) -> (Self, u16) {
+        let (fraction, max_exp, bias) = if single {
+            (23, 255, 127)
+        } else {
+            (52, 2047, 1023)
+        };
+        let sign = if single {
+            (bits >> 16) as u16
+        } else {
+            (bits >> 48) as u16
+        } & 0x8000;
+        let exp = (bits >> fraction) as i32 & max_exp;
+        let sig = (bits << (64 - fraction)) >> 1;
+        match exp {
+            0 => (
+                Self::normalized(sign, sig, 1 - bias),
+                if sig != 0 { 2 } else { 0 },
+            ),
+            n if n == max_exp => (
+                Self {
+                    significand: INTEGER | sig,
+                    sign_exp: sign | 0x7fff,
+                },
+                u16::from(sig != 0 && sig & (1 << 62) == 0),
+            ),
+            _ => (
+                Self {
+                    significand: INTEGER | sig,
+                    sign_exp: sign | (exp - bias + BIAS) as u16,
+                },
+                0,
+            ),
         }
     }
     pub fn to_f64(self) -> f64 {
