@@ -27,7 +27,7 @@ retroarch -L target/release/libvektor_libretro.so target/orbit/orbit.xiso
 3. The guest draws a background, star points and triangle fans. The planet uses triangle strips. Z24S8 testing places the moons and ring segments on either side of the planet. Translucent rings use quad strips, source alpha blending and read-only depth.
 4. The guest publishes PUT and waits for GET. It then clears the PCRTC vertical blank bit and polls it between short kernel sleeps. The [test](../../crates/vektor-core/tests/orbit.rs) checks 12,112 FIFO words and 2,498 expanded triangles per display frame, a pair of video fingerprints and exact equality of frames 1 and 257.
 
-The first 257 frames matched the earlier guest CPU projection pixel for pixel in a Linux comparison. The XBE changed, so earlier Orbit save states require the earlier executable. Frame comparisons use Vektor's software renderer. The scene has no sound. The guest's 60 Hz timeline can run slower than real time. Console behavior and stock SDK initialization remain unverified.
+The first 257 frames matched the earlier guest CPU projection pixel for pixel in a Linux comparison. The XBE changed, so earlier Orbit save states require the earlier executable. Frame comparisons use Vektor's software renderer. The scene has no sound. The guest's 60 Hz timeline can run slower than real time. Console behavior remains unverified. The optional runtime test below runs the same Rust object through NXDK startup.
 
 ## Optional independent packaging check
 
@@ -40,3 +40,25 @@ cargo test --release --locked -p vektor-core --test orbit nxdk_packaged_orbit --
 ```
 
 The two PE32 executables must match byte for byte. The XBE layouts may differ. Both the loose executable and disc must pass the same regression checks.
+
+## Optional NXDK runtime comparison
+
+This test keeps the emulator and Orbit source in Rust. It links an independent copy of the Rust guest object with the stock NXDK CRT, thread startup and libraries. Only the comparison XBE uses those libraries. The normal guest, emulator and download bundles have no SDK dependency.
+
+Start with the Rust build above and the pinned NXDK checkout from the packaging comparison. In Bash on Linux, install Clang, LLD and LLVM with `llvm-lib` and `llvm-dlltool` on PATH. Expand a sparse checkout with `git -C target/nxdk sparse-checkout add bin lib`. Run these commands from Vektor’s root.
+
+```sh
+export NXDK_DIR="$PWD/target/nxdk"
+export PATH="$NXDK_DIR/bin:$PATH"
+git -C "$NXDK_DIR" submodule update --init --depth=1 lib/pdclib lib/net/lwip
+mkdir -p target/orbit-runtime
+libs=("$NXDK_DIR"/lib/{xboxkrnl,pdclib,winapi,nxdk_hal,nxdk,nxdk_automount_d,xboxrt}.lib)
+make -C target/orbit-runtime -f "$NXDK_DIR/Makefile" -j4 "${libs[@]}"
+nxdk-link -include:_automount_d_drive -alternatename:_main=_launch \
+  -out:target/orbit-runtime/main.exe target/orbit/orbit.obj "${libs[@]}"
+"$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/orbit-runtime/default.xbe \
+  -TITLE:VektorOrbit target/orbit-runtime/main.exe
+cargo test --release --locked -p vektor-core --test orbit nxdk_runtime_orbit -- --ignored
+```
+
+The linker resolves the runtime’s `main` reference to Orbit’s `launch` symbol. The initial entry remains the SDK startup routine. The test verifies the XcSHA calls, creation and exit of the launcher thread, the worker's DOS link lookup and AV setup, then checks the same GPU packet counts and video fingerprints as the freestanding guest. It loads the state after frame 17 into a fresh machine before rendering the rest of the rotation. This tests runtime startup and guest pushbuffers. It does not test the full pbkit initialization sequence.

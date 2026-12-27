@@ -1,5 +1,6 @@
 //! Xbox byte streams. The guest never supplies an absolute host path.
 mod information;
+mod namespace;
 mod requests;
 use super::{ACCESS, INVALID, INVALID_HANDLE, NO_MEMORY, NOT_SUPPORTED};
 use std::{
@@ -39,6 +40,7 @@ pub(super) struct Storage {
     root: Option<PathBuf>,
     title: String,
     files: BTreeMap<u32, OpenFile>,
+    namespace: namespace::Namespace,
     pending: std::collections::VecDeque<requests::Request>,
     cache: BTreeMap<String, Vec<u8>>,
 }
@@ -49,63 +51,11 @@ impl Storage {
         self.title = title;
     }
     pub fn close(&mut self, handle: u32) -> bool {
-        self.files.remove(&handle).is_some()
+        self.files.remove(&handle).is_some() || self.namespace.open.remove(&handle).is_some()
     }
     pub fn count(&self) -> usize {
-        self.files.len()
+        self.files.len() + self.namespace.open.len()
     }
-    fn key(mem: &XboxMemory, attrs: u32) -> Nt<String> {
-        let mut obj = [0; 12];
-        mem.copy_from_guest(attrs, &mut obj).map_err(|_| ACCESS)?;
-        if obj[..4] != [0; 4] {
-            return Err(NOT_SUPPORTED);
-        }
-        let mut name = [0; 8];
-        mem.copy_from_guest(u32::from_le_bytes(obj[4..8].try_into().unwrap()), &mut name)
-            .map_err(|_| ACCESS)?;
-        let len = u16::from_le_bytes([name[0], name[1]]);
-        if len == 0 || len > 1024 || len > u16::from_le_bytes([name[2], name[3]]) {
-            return Err(INVALID_NAME);
-        }
-        let mut path = vec![0; len as usize];
-        mem.copy_from_guest(
-            u32::from_le_bytes(name[4..8].try_into().unwrap()),
-            &mut path,
-        )
-        .map_err(|_| ACCESS)?;
-        let path = std::str::from_utf8(&path)
-            .map_err(|_| INVALID_NAME)?
-            .to_ascii_lowercase()
-            .replace('\\', "/");
-        let path = path.strip_prefix("/??/").unwrap_or(&path);
-        let (drive, tail) = if let Some(dev) = path.strip_prefix("/device/") {
-            let (name, tail) = dev
-                .strip_prefix("harddisk0/")
-                .map(|p| p.split_once('/').unwrap_or((p, "")))
-                .unwrap_or_else(|| dev.split_once('/').unwrap_or((dev, "")));
-            let drive = match (dev.starts_with("harddisk0/"), name) {
-                (false, "cdrom0") => "d",
-                (true, "partition1") => "u",
-                (true, "partition3") => "x",
-                (true, "partition4") => "y",
-                (true, "partition5") => "z",
-                _ => return Err(INVALID_NAME),
-            };
-            (drive, tail)
-        } else if let Some(drive) = path.strip_suffix(':') {
-            (drive, "")
-        } else {
-            path.split_once(":/").ok_or(INVALID_NAME)?
-        };
-        if !matches!(drive, "d" | "t" | "u" | "x" | "y" | "z")
-            || tail.split('/').count() > 32
-            || (!tail.is_empty() && !tail.split('/').all(valid_component))
-        {
-            return Err(INVALID_NAME);
-        }
-        Ok(format!("{drive}/{tail}"))
-    }
-
     // Keep parent directories inside a frontend-selected root. Persist a whole
     // file via a new sibling and rename, so opening a file never truncates a link.
     fn backing(&self, key: &str, create: bool) -> Nt<Option<PathBuf>> {
@@ -221,7 +171,7 @@ impl Storage {
             return Err(NOT_SUPPORTED);
         }
         mem.validate(args[0], 4, true).map_err(|_| ACCESS)?;
-        let key = Self::key(mem, args[2])?;
+        let key = self.key(mem, args[2])?;
         let rights =
             u32::from(args[1] & 0x90000001 != 0) | (u32::from(args[1] & 0x50000002 != 0) << 1);
         if self
@@ -434,9 +384,10 @@ impl Storage {
         for request in &self.pending {
             request.encode(out)
         }
+        self.namespace.encode(out);
     }
     pub(super) fn handles(&self) -> impl Iterator<Item = u32> + '_ {
-        self.files.keys().copied()
+        self.files.keys().chain(self.namespace.open.keys()).copied()
     }
     pub(super) fn restore(
         &self,
@@ -449,12 +400,7 @@ impl Storage {
         };
         fn key(input: &mut Decoder<'_>) -> StateResult<String> {
             let name = std::str::from_utf8(input.blob(1024)?).map_err(|_| Corrupt)?;
-            let (drive, tail) = name.split_once('/').ok_or(Corrupt)?;
-            if !matches!(drive, "d" | "u" | "t" | "x" | "y" | "z")
-                || tail.split('/').count() > 32
-                || name.bytes().any(|b| b.is_ascii_uppercase())
-                || (!tail.is_empty() && !tail.split('/').all(valid_component))
-            {
+            if !namespace::valid_key(name) {
                 return Err(Corrupt);
             }
             Ok(name.to_owned())
@@ -537,6 +483,17 @@ impl Storage {
         if input.version() >= 17 {
             candidate.restore_requests(input)?;
         }
+        if input.version() >= 28 {
+            candidate.namespace = input.read()?;
+            if candidate
+                .namespace
+                .open
+                .keys()
+                .any(|h| candidate.files.contains_key(h))
+            {
+                return Err(Corrupt);
+            }
+        }
         Ok(candidate)
     }
 }
@@ -567,7 +524,7 @@ mod tests {
             "Y:\\name\0",
         ] {
             object(&mut m, path);
-            assert_eq!(Storage::key(&m, BASE), Err(INVALID_NAME));
+            assert_eq!(Storage::default().key(&m, BASE), Err(INVALID_NAME));
         }
         for path in [
             r"D:\Art\Test",
@@ -575,7 +532,7 @@ mod tests {
             r"\??\D:\Art\Test",
         ] {
             object(&mut m, path);
-            assert_eq!(Storage::key(&m, BASE).unwrap(), "d/art/test");
+            assert_eq!(Storage::default().key(&m, BASE).unwrap(), "d/art/test");
         }
     }
     #[test]

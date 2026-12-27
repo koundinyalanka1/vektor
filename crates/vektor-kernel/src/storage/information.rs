@@ -294,7 +294,7 @@ impl Storage {
     }
     pub(crate) fn information(&mut self, n: u16, a: &[u32], mem: &mut XboxMemory) -> Nt<u32> {
         if n == 210 {
-            let key = Self::key(mem, a[0])?;
+            let key = self.key(mem, a[0])?;
             let d = self.attributes(&key)?.record(34)?;
             output(mem, a[1], 56, &d)?;
             return Ok(0);

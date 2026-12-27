@@ -24,6 +24,7 @@ use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
 const LAUNCH_PA: u32 = 0x804;
+const SYMLINK_TYPE: u32 = KERNEL + 0x920;
 const THREAD_TYPE_PA: u32 = 0x900;
 const TICK_PA: u32 = 0x800;
 const HARDWARE_PA: u32 = 0x810;
@@ -114,6 +115,8 @@ exports! {
     56=>InterlockedFlushSList(Fastcall,1),
     57=>InterlockedPopEntrySList(Fastcall,1),
     58=>InterlockedPushEntrySList(Fastcall,2),
+    67=>IoCreateSymbolicLink(Stdcall,2),
+    69=>IoDeleteSymbolicLink(Stdcall,1),
     97=>KeCancelTimer(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
     101=>KeEnterCriticalRegion(Stdcall,0),
@@ -168,15 +171,19 @@ exports! {
     196=>NtDeviceIoControlFile(Stdcall,10),
     198=>NtFlushBuffersFile(Stdcall,2),
     199=>NtFreeVirtualMemory(Stdcall,3),
+    201=>NtOpenDirectoryObject(Stdcall,2),
     202=>NtOpenFile(Stdcall,6),
+    203=>NtOpenSymbolicLinkObject(Stdcall,2),
     204=>NtProtectVirtualMemory(Stdcall,4),
     205=>NtPulseEvent(Stdcall,2),
     206=>NtQueueApcThread(Stdcall,5),
+    208=>NtQueryDirectoryObject(Stdcall,6),
     209=>NtQueryEvent(Stdcall,2),
     210=>NtQueryFullAttributesFile(Stdcall,2),
     211=>NtQueryInformationFile(Stdcall,5),
     213=>NtQueryMutant(Stdcall,2),
     214=>NtQuerySemaphore(Stdcall,2),
+    215=>NtQuerySymbolicLinkObject(Stdcall,3),
     216=>NtQueryTimer(Stdcall,2),
     217=>NtQueryVirtualMemory(Stdcall,2),
     218=>NtQueryVolumeInformationFile(Stdcall,5),
@@ -277,6 +284,11 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
                 mem.write_phys(LAUNCH_PA, &[0; 4])?;
                 KERNEL + LAUNCH_PA
             }
+            249 => {
+                mem.write_phys(SYMLINK_TYPE - KERNEL, &[0; 24])?;
+                mem.write_phys(SYMLINK_TYPE - KERNEL + 24, b"Symb")?;
+                SYMLINK_TYPE
+            }
             259 => {
                 // Native HLE owns object lifetime. Guest code identifies the
                 // object type by this stable address, never a host pointer.
@@ -325,7 +337,6 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             | 162
             | 240
             | 245
-            | 249
             | 321
             | 323
             | 325
@@ -599,6 +610,16 @@ impl KernelState {
                 .memory
                 .virtual_call(n, &a, mem)
                 .unwrap_or_else(|status| status),
+            67 | 69 | 201 | 203 | 208 | 215 => {
+                let handle = if matches!(n, 201 | 203) {
+                    self.new_handle()
+                } else {
+                    Ok(0)
+                };
+                handle
+                    .and_then(|h| self.storage.namespace_call(n, &a, mem, h))
+                    .unwrap_or_else(|status| status)
+            }
             206 => self.queue_apc(t, &a).unwrap_or_else(|e| e),
             185..=187
             | 189

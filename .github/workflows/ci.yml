@@ -172,8 +172,9 @@ jobs:
           path: target/nxdk
           persist-credentials: false
           sparse-checkout: |
+            bin
             tools/cxbe
-            lib/xboxkrnl
+            lib
       - name: Compare an independent NXDK link and package
         run: |
           NXDK_DIR="$PWD/target/nxdk" cargo test --locked -p vektor-kernel --test abi -- --ignored --nocapture
@@ -184,6 +185,23 @@ jobs:
           cargo test --release --locked -p vektor-core --test orbit nxdk_packaged_orbit -- --ignored
           cmp target/dusk/dusk.exe target/dusk-nxdk/dusk.exe
           cargo test --release --locked -p vektor-core --test dusk nxdk_packaged_dusk -- --ignored
+      - name: Run Rust Orbit through the external NXDK runtime and resume frame 17
+        run: |
+          if ! command -v llvm-lib >/dev/null || ! command -v lld >/dev/null || ! command -v clang >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld llvm
+          fi
+          export NXDK_DIR="$PWD/target/nxdk"
+          export PATH="$NXDK_DIR/bin:$PATH"
+          git -C "$NXDK_DIR" submodule update --init --depth=1 lib/pdclib lib/net/lwip
+          mkdir -p target/orbit-runtime
+          libs=("$NXDK_DIR"/lib/{xboxkrnl,pdclib,winapi,nxdk_hal,nxdk,nxdk_automount_d,xboxrt}.lib)
+          make -C target/orbit-runtime -f "$NXDK_DIR/Makefile" -j4 "${libs[@]}"
+          nxdk-link -include:_automount_d_drive -alternatename:_main=_launch \
+            -out:target/orbit-runtime/main.exe target/orbit/orbit.obj "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/orbit-runtime/default.xbe \
+            -TITLE:VektorOrbit target/orbit-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test orbit nxdk_runtime_orbit -- --ignored
   arm64-profile:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
