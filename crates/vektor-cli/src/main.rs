@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod imports;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -14,6 +15,7 @@ const HELP: &str =
        [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--system-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
+vektor --imports PATH\nvektor --kernel-exports
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
 
 PATH may be an XBE, an Xbox disc image, or a directory containing default.xbe.
@@ -52,7 +54,23 @@ fn main() -> ExitCode {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if matches!(
+        args.peek().map(String::as_str),
+        Some("--kernel-exports" | "--imports")
+    ) {
+        let input = if args.next().as_deref() == Some("--imports") {
+            Some(PathBuf::from(
+                args.next().ok_or("--imports requires a path")?,
+            ))
+        } else {
+            None
+        };
+        if args.next().is_some() {
+            return Err("inspection does not accept execution options".into());
+        }
+        return Ok(imports::run(input.as_deref())?);
+    }
     let mut path = None;
     let mut frames = 1u64;
     let mut output = None;

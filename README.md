@@ -74,6 +74,15 @@ cargo run --release -p vektor-cli -- --dsp-probe --dsp --frames 2 --expect-audio
 cargo run --release -p vektor-cli -- --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
 ```
 
+### Inspect a title before running it
+
+```sh
+cargo run --release -p vektor-cli -- --imports path/to/default.xbe > imports.csv
+cargo run --release -p vektor-cli -- --kernel-exports > exports.csv
+```
+
+`--imports` also accepts an XISO or a directory. It reads the XBE and reports every kernel thunk in image order, including duplicates, without running guest instructions or creating saves. The title and counts go to standard error. `--kernel-exports` lists all 374 ordinal slots. A `missing_data` entry prevents linking. Calling a `missing_function` or `reserved` slot faults at execution. A listed function can still have unsupported argument combinations. Use `--trace-kernel` during a run to see which calls actually occur.
+
 ### Homebrew and saves
 
 The optional system partition uses only the `vektor/C` folder inside RetroArch’s system directory or the CLI’s `--system-dir PATH`. Guests can mount it as read-only `C:`. Keep only files you intend to share with the guest there. The stock NXDK File Find test enumerates an example folder and file and reaches its completion message without a dashboard image.

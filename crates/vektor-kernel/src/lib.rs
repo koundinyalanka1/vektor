@@ -3,6 +3,7 @@
 mod apc;
 mod atomic;
 mod calendar;
+pub mod catalog;
 mod console;
 mod data;
 mod deferred;
@@ -68,7 +69,7 @@ pub enum Abi {
     Fastcall,
     Cdecl,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Export {
     pub name: &'static str,
     pub abi: Abi,

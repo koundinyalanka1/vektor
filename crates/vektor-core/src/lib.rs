@@ -1,6 +1,7 @@
 //! Single-owner machine shared by RetroArch and the headless runner.
 #![forbid(unsafe_code)]
 mod checkpoint;
+pub mod inspect;
 mod monitor;
 mod ohci;
 mod ports;
@@ -540,7 +541,7 @@ impl XboxCore {
                         cycles: self.kernel.cycles,
                         thread: t.id,
                         ordinal: n,
-                        name: vektor_kernel::EXPORTS[n as usize].map_or("Unknown", |e| e.name),
+                        name: vektor_kernel::catalog::symbol(n).name,
                         result,
                         eax: returning.then_some(t.cpu.gpr[vektor_cpu::EAX]),
                     });
