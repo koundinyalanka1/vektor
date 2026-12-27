@@ -67,12 +67,14 @@ impl Mmio for Devices {
     }
     fn read_bytes(&self, d: Device, va: u32, out: &mut [u8]) -> GuestResult<()> {
         match d {
+            Device::Nv2a => self.gpu.read_bytes(va, out),
             Device::Aci => self.aci.read(va, out),
             _ => Err(Fault::Mmio(va)),
         }
     }
     fn write_bytes(&mut self, d: Device, va: u32, data: &[u8]) -> GuestResult<()> {
         match d {
+            Device::Nv2a => self.gpu.write_bytes(va, data),
             Device::Aci => self.aci.write(va, data),
             _ => Err(Fault::Mmio(va)),
         }

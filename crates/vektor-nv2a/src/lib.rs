@@ -5,6 +5,7 @@ mod blit;
 mod cache;
 mod clip;
 pub use cache::ShaderStats;
+mod dac;
 mod dma;
 mod fragment;
 pub use fragment::FinalCombiner;
@@ -104,6 +105,7 @@ pub struct Nv2aState {
     pitch: u32,
     intr: u32,
     enable: u32,
+    ramp: dac::Ramp,
 }
 vektor_common::state_fields!(
     PfifoCommandProcessor {
@@ -128,7 +130,8 @@ vektor_common::state_fields!(Nv2aState {
     start,
     pitch,
     intr,
-    enable
+    enable,
+    ramp
 });
 
 impl Nv2aState {
@@ -147,6 +150,10 @@ impl Nv2aState {
         self.begin_host_frame();
     }
     pub fn render_pass(&self, mem: &XboxMemory) -> Option<&replay::RenderPass> {
+        // Custom DAC curves require the corrected scanout image.
+        if !self.ramp.identity() {
+            return None;
+        }
         self.graph
             .shaders
             .capture
@@ -222,6 +229,7 @@ impl Nv2aState {
                 *pixel = u32::from_le_bytes(bytes.try_into().unwrap()) & 0x00ff_ffff;
             }
         }
+        self.ramp.apply(pixels);
         Ok(())
     }
 }
