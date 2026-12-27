@@ -15,7 +15,22 @@ const VULKAN: u32 = 6;
 const FORMAT: u32 = 44; // B8G8R8A8_UNORM
 const PIXELS: usize = WIDTH * HEIGHT;
 const BYTES: u64 = (PIXELS * 4) as u64;
-const EXTENT: [u32; 3] = [WIDTH as u32, HEIGHT as u32, 1];
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Scale {
+    #[default]
+    X1 = 1,
+    X2,
+    X3,
+    X4,
+}
+impl Scale {
+    pub(super) fn extent(self) -> [u32; 3] {
+        [WIDTH as u32 * self as u32, HEIGHT as u32 * self as u32, 1]
+    }
+    fn color_bytes(self) -> u64 {
+        BYTES * self as u64 * self as u64
+    }
+}
 const COLOR: [u32; 5] = [1, 0, 1, 0, 1];
 const SHADER_READ: u32 = 5;
 const TRANSFER_DST: u32 = 7;
@@ -129,6 +144,7 @@ fn memory_type(props: &MemoryProperties, req: &Requirements, flags: u32) -> Opti
 
 #[derive(Default)]
 struct Frame {
+    scale: Scale,
     buffer: u64,
     upload: u64,
     image: u64,
@@ -172,7 +188,11 @@ impl Frame {
         // No resource is submitted until the full frame has been initialized.
         unsafe {
             let buffer = BufferInfo {
-                size: if draw { graphics::CAPACITY } else { BYTES },
+                size: if draw {
+                    graphics::capacity(self.scale)
+                } else {
+                    BYTES
+                },
                 usage: if draw { 1 | 0x10 | 0x80 } else { 1 },
                 ..Default::default()
             };
@@ -186,7 +206,7 @@ impl Frame {
                 flags: 8,
                 ty: 1,
                 format: FORMAT,
-                extent: EXTENT,
+                extent: self.scale.extent(),
                 levels: 1,
                 layers: 1,
                 samples: 1,
@@ -238,7 +258,7 @@ impl Frame {
         }
     }
     fn record(&self, v: &Interface, a: &Api, pixels: &[u32]) -> Result<()> {
-        if pixels.len() != PIXELS {
+        if pixels.len() != PIXELS || self.scale != Scale::X1 {
             return Err("invalid Vulkan scanout dimensions");
         }
         let mut mapped = null_mut();
@@ -260,7 +280,7 @@ impl Frame {
                     ..Default::default()
                 },
             ))?;
-            self.transfer(a, self.image, 0, EXTENT, false);
+            self.transfer(a, self.image, 0, self.scale.extent(), false);
             check((a.end)(cmd))?;
         }
         Ok(())
@@ -318,7 +338,7 @@ pub(super) struct Renderer {
     cache: Option<cache::Cache>,
     api: Api,
     props: MemoryProperties,
-    frames: BTreeMap<u32, Frame>,
+    frames: BTreeMap<(u32, Scale), Frame>,
 }
 impl Renderer {
     unsafe fn new(v: Interface) -> Result<Self> {
@@ -360,6 +380,7 @@ impl Renderer {
         pixels: &[u32],
         video: Video,
         draw: bool,
+        scale: Scale,
         pass: Option<&vektor_core::replay::RenderPass>,
     ) -> Result<()> {
         let v = &self.vk;
@@ -374,10 +395,17 @@ impl Renderer {
             v.wait.unwrap()(v.handle);
             i
         };
-        let frame = match self.frames.entry(index) {
+        // Keep native transfer images separate from scaled render targets.
+        // A mixed workload can alternate paths without reallocating every frame.
+        let pass = pass.filter(|_| draw);
+        let scale = if pass.is_some() { scale } else { Scale::X1 };
+        let frame = match self.frames.entry((index, scale)) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let mut frame = Frame::default();
+                let mut frame = Frame {
+                    scale,
+                    ..Frame::default()
+                };
                 if let Err(err) = frame.init(v, a, &self.props, draw) {
                     frame.free(v, a);
                     return Err(err);
@@ -385,7 +413,7 @@ impl Renderer {
                 e.insert(frame)
             }
         };
-        if let Some(scene) = pass.filter(|_| draw) {
+        if let Some(scene) = pass {
             if frame
                 .graphics
                 .as_ref()
@@ -433,7 +461,8 @@ impl Renderer {
         unsafe {
             v.commands.unwrap()(v.handle, 1, &frame.cmd);
             v.set_image.unwrap()(v.handle, presented.as_ref(), 0, null(), u32::MAX);
-            video(usize::MAX as *const c_void, WIDTH as u32, HEIGHT as u32, 0);
+            let [w, h, _] = scale.extent();
+            video(usize::MAX as *const c_void, w, h, 0);
         }
         Ok(())
     }

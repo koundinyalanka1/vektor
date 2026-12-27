@@ -76,7 +76,7 @@ The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API 
 | `vektor_ram` | 64, 128 | Live option, requires reload. Resize arena, descriptor and page inventory together. |
 | `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto follows the guest XC_VIDEO widescreen bit, initially 4:3. |
 | `vektor_fast_fpu` | disabled, enabled | Default to software extended arithmetic. Enabling the option selects binary64 for basic x87 arithmetic at the next content load. |
-| `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
+| `vektor_scale` | 1x–4x | On content reload, scale eligible Vulkan draws up to 2560×1920. Preserve guest pitch, the 640×480 base geometry and native-resolution transfer frames. |
 | `vektor_renderer` | software, vulkan, vulkan-draw | Select XRGB8888, [Libretro Vulkan v5 presentation](vulkan.md) or experimental host draw submission on reload. |
 | `vektor_shader_cache` | enabled, disabled | Opt in on reload for SPIR-V modules and device pipelines in Vulkan draw mode. |
 | `vektor_dsp` | disabled, enabled | Experimental DSP56300 interpretation on reload. Default disabled. |

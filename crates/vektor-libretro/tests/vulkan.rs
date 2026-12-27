@@ -10,7 +10,14 @@ use std::{
 };
 use vektor_core::prism;
 
-fn render(home: &Path, content: &Path, library: &Path, mode: &str, triangles: u32) -> Vec<u8> {
+fn render(
+    home: &Path,
+    content: &Path,
+    library: &Path,
+    mode: &str,
+    triangles: u32,
+    scale: u32,
+) -> Vec<u8> {
     let cfg = home.join("test.cfg");
     let png = home.join(format!("{mode}.png"));
     let options = home.join("options.cfg");
@@ -19,7 +26,7 @@ fn render(home: &Path, content: &Path, library: &Path, mode: &str, triangles: u3
     fs::create_dir_all(home.join("saves")).unwrap();
     fs::write(
         &options,
-        format!("vektor_renderer = \"{mode}\"\nvektor_shader_cache = \"enabled\"\n"),
+        format!("vektor_scale = \"{scale}x\"\nvektor_renderer = \"{mode}\"\nvektor_shader_cache = \"enabled\"\n"),
     )
     .unwrap();
     fs::copy(&options, per_core.join("Vektor.opt")).unwrap();
@@ -84,7 +91,10 @@ savefile_directory = "{}"
     check(!log.contains("guest stopped") && !log.contains("Vulkan command failed"));
     check(log.contains("Vulkan v5 context ready") == (mode != "software"));
     if mode == "vulkan-draw" {
-        check(log.contains(&format!("Vulkan draw submitted {triangles} triangles")));
+        let (w, h) = (640 * scale, 480 * scale);
+        check(log.contains(&format!(
+            "Vulkan draw submitted {triangles} triangles at {w}x{h}"
+        )));
     }
     let bytes = fs::read(png).unwrap();
     check(bytes.len() > 10_000 && bytes.starts_with(b"\x89PNG"));
@@ -141,15 +151,15 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         })
         .canonicalize()
         .unwrap();
-    let software = render(&home, &content, &library, "software", 318);
-    let vulkan = render(&home, &content, &library, "vulkan", 318);
+    let software = render(&home, &content, &library, "software", 318, 1);
+    let vulkan = render(&home, &content, &library, "vulkan", 318, 1);
     assert!(
         software == vulkan,
         "screenshots differ, see {}",
         home.display()
     );
     let draw = |expected: &str| {
-        let image = render(&home, &content, &library, "vulkan-draw", 318);
+        let image = render(&home, &content, &library, "vulkan-draw", 318, 1);
         let log = fs::read_to_string(home.join("vulkan-draw.log")).unwrap();
         assert!(
             log.contains(&format!("Vulkan pipeline cache {expected}"))
@@ -190,10 +200,19 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         let orbit = PathBuf::from(orbit).canonicalize().unwrap();
         let sub = home.join("orbit");
         if env::var_os("VEKTOR_PIXEL_COMPARE").is_some() {
-            render(&sub, &orbit, &library, "software", 2498);
+            render(&sub, &orbit, &library, "software", 2498, 1);
         }
-        render(&sub, &orbit, &library, "vulkan-draw", 2498);
+        render(&sub, &orbit, &library, "vulkan-draw", 2498, 1);
         compare_draw(&sub);
+    }
+    for scale in 2..=4 {
+        let sub = home.join(format!("prism-{scale}x"));
+        let large = render(&sub, &content, &library, "vulkan-draw", 318, scale);
+        assert!(
+            large != cold,
+            "{scale}x draw unchanged at {}",
+            sub.display()
+        );
     }
     fs::remove_dir_all(home).unwrap();
 }

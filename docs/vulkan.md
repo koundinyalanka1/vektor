@@ -17,6 +17,12 @@ The [graphics adapter](../crates/vektor-libretro/src/vulkan/graphics.rs) builds 
 
 The CPU reference still renders to unified RAM so the guest sees its own stores, including during a save or a later texture read. This experimental path duplicates work. It establishes graphics execution and comparison before implementing deferred guest readback. Unsupported combinations, including incompatible changes of uniforms or textures, use transfer presentation.
 
+### Internal resolution
+
+`vektor_scale` selects 1×, 2×, 3× or 4× for eligible draws at load time. The frontend receives a 640×480 base size, scaled maximum dimensions and the real attachment size on each video callback. Scale the color and depth attachments, viewport, scissor and render area together. The projection normalization still uses 640×480. Expand any preserved background by repeating the original pixels in both axes before attachment load. Geometry then rasterizes at the new sample positions. Guest addresses, texture coordinates, pitch, scalar output and checkpoints are unchanged.
+
+A sync index can own one slot at native resolution for transfers and one at the chosen draw scale. At 4× each draw slot requires about 60 MiB for the two attachments and upload area before textures, driver alignment and pipeline objects. The 1× default minimizes that cost. Transfers always present at native resolution.
+
 ## Native pipeline cache
 
 The **Cache shaders and Vulkan pipelines on disk** option enables a [VkPipelineCache](../crates/vektor-libretro/src/vulkan/cache.rs) in `vulkan-draw`. Each device context owns one cache shared across its sync slots. The driver derives pipeline keys from shaders, layouts and fixed state. Uniform values and texture pixels change independently. No guest memory or checkpoint contains driver data.
@@ -27,7 +33,7 @@ Use a trusted local directory. The checksum detects accidental damage and cannot
 
 ## Verification
 
-The Linux [integration test](../crates/vektor-libretro/tests/vulkan.rs) starts separate RetroArch processes with the Vulkan video driver. It feeds Prism through software scanout and through the Vulkan core interface. Each run presents 12 frames to exercise index reuse. It requires a Khronos validation layer, checks for errors and compares the full PNG files for software and transfer. Three additional Prism runs require a 318-triangle Vulkan draw, identical screenshots and the expected cache behavior on first use, restart and after truncating the file. Set `VEKTOR_ORBIT` to the built Orbit XISO path to also require a 2,498-triangle textured submission as in Linux CI. Install RetroArch, Mesa Vulkan drivers, Vulkan validation layers, Xvfb and xauth.
+The Linux [integration test](../crates/vektor-libretro/tests/vulkan.rs) starts separate RetroArch processes with the Vulkan video driver. It feeds Prism through software scanout and through the Vulkan core interface. Each run presents 12 frames to exercise index reuse. It requires a Khronos validation layer, checks for errors and compares the full PNG files for software and transfer. Three additional Prism runs require a 318-triangle Vulkan draw, identical screenshots and the expected cache behavior on first use, restart and after truncating the file. Set `VEKTOR_ORBIT` to the built Orbit XISO path to also require a 2,498-triangle textured submission as in Linux CI. Another three launches check submitted dimensions and a change in the rendered image at 2× through 4×. Install RetroArch, Mesa Vulkan drivers, Vulkan validation layers, Xvfb and xauth.
 
 ```sh
 cargo build --locked --release -p vektor-libretro

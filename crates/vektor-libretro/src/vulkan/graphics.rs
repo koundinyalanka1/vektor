@@ -9,14 +9,41 @@ const FACTOR_BYTES: u64 = vektor_core::replay::FACTOR_BYTES as u64;
 const _: () = assert!(FACTORS + FACTOR_BYTES <= OFFSET);
 const TEXTURE: u64 = OFFSET + 65536 * 48;
 const INITIAL: u64 = TEXTURE + 512 * 512 * 4;
-pub(super) const CAPACITY: u64 = INITIAL + BYTES;
+pub(super) fn capacity(scale: Scale) -> u64 {
+    INITIAL + scale.color_bytes()
+}
+
+/// Expand a preserved guest surface before loading the scaled attachment.
+/// Each original pixel occupies a square of host pixels, with no edge bleed.
+fn expand(src: &[u8], dst: &mut [u8], scale: Scale) {
+    if scale == Scale::X1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let n = scale as usize;
+    let pitch = WIDTH * 4 * n;
+    for (input, output) in src
+        .chunks_exact(WIDTH * 4)
+        .zip(dst.chunks_exact_mut(pitch * n))
+    {
+        let (row, rest) = output.split_at_mut(pitch);
+        for (pixel, block) in input.chunks_exact(4).zip(row.chunks_exact_mut(4 * n)) {
+            for p in block.chunks_exact_mut(4) {
+                p.copy_from_slice(pixel);
+            }
+        }
+        for target in rest.chunks_exact_mut(pitch) {
+            target.copy_from_slice(row);
+        }
+    }
+}
 fn ptr<T>(v: &T) -> usize {
     std::ptr::from_ref(v) as usize
 }
-const AREA: [u32; 4] = [0, 0, WIDTH as u32, HEIGHT as u32];
 
 #[derive(Default)]
 pub(super) struct Graphics {
+    area: [u32; 4],
     depth: u64,
     memory: u64,
     view: u64,
@@ -60,6 +87,8 @@ impl Graphics {
         if !scene.valid_modules() {
             return Err("unexpected Vulkan shader data");
         }
+        let [width, height, _] = frame.scale.extent();
+        self.area = [0, 0, width, height];
         let d = v.device;
         let mut h = 0;
         // SAFETY: all structures and their referenced slices remain alive
@@ -69,7 +98,7 @@ impl Graphics {
             let image = ImageInfo {
                 ty: 1,
                 format: DEPTH,
-                extent: EXTENT,
+                extent: frame.scale.extent(),
                 levels: 1,
                 layers: 1,
                 samples: 1,
@@ -192,8 +221,8 @@ impl Graphics {
                 pass: h,
                 attachments: 2,
                 attachment: ptr(&views),
-                width: WIDTH as u32,
-                height: HEIGHT as u32,
+                width,
+                height,
                 layers: 1,
                 ..Default::default()
             };
@@ -330,12 +359,12 @@ impl Graphics {
             topology: 3,
             ..Default::default()
         };
-        let vp = [0f32, 0., WIDTH as f32, HEIGHT as f32, 0., 1.];
+        let vp = [0f32, 0., self.area[2] as f32, self.area[3] as f32, 0., 1.];
         let viewport = ViewportInfo {
             viewports: 1,
             viewport: ptr(&vp),
             scissors: 1,
-            scissor: ptr(&AREA),
+            scissor: ptr(&self.area),
             ..Default::default()
         };
         let raster = RasterInfo {
@@ -423,7 +452,14 @@ impl Graphics {
         // SAFETY: wait_sync_index completed. The vertex range fits this
         // coherent allocation, separate from the std140 normalization vector.
         unsafe {
-            check((a.map)(v.device, frame.upload, 0, CAPACITY, 0, &mut mapped))?;
+            check((a.map)(
+                v.device,
+                frame.upload,
+                0,
+                capacity(frame.scale),
+                0,
+                &mut mapped,
+            ))?;
             let base = mapped.cast::<u8>();
             base.write_bytes(0, OFFSET as usize);
             if let Some(rows) = &pass.constants {
@@ -442,11 +478,11 @@ impl Graphics {
                 );
             }
             if let Some(color) = &pass.initial_color {
-                std::ptr::copy_nonoverlapping(
-                    color.as_ptr(),
+                let dst = std::slice::from_raw_parts_mut(
                     base.add(INITIAL as usize),
-                    color.len(),
+                    frame.scale.color_bytes() as usize,
                 );
+                expand(color, dst, frame.scale);
             }
             let scale = [2. / WIDTH as f32, 2. / HEIGHT as f32, 1. / 16777215., 1.];
             std::ptr::copy_nonoverlapping(scale.as_ptr(), base.add(192 * 16).cast(), 4);
@@ -465,7 +501,7 @@ impl Graphics {
                 },
             ))?;
             if self.preserve {
-                frame.transfer(a, frame.image, INITIAL, EXTENT, true);
+                frame.transfer(a, frame.image, INITIAL, frame.scale.extent(), true);
             }
             if let Some(t) = self.sampling {
                 frame.transfer(a, self.texture, TEXTURE, [t.width, t.height, 1], false);
@@ -475,7 +511,7 @@ impl Graphics {
             let begin = RenderBegin {
                 pass: self.pass,
                 framebuffer: self.framebuffer,
-                area: AREA,
+                area: self.area,
                 values: 2,
                 clear: ptr(&clear),
                 ..Default::default()
@@ -525,6 +561,30 @@ impl Graphics {
             (a.destroy_view)(d, self.view, null());
             (a.destroy_image)(d, self.depth, null());
             (a.free)(d, self.memory, null());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn color_load_expands_rows_and_preserves_channel_order() {
+        let src: Vec<u8> = (0..BYTES)
+            .map(|i| ((i / 4 / WIDTH as u64) * 73 + i) as u8)
+            .collect();
+        for scale in [Scale::X1, Scale::X2, Scale::X3, Scale::X4] {
+            let n = scale as usize;
+            let mut dst = vec![0; scale.color_bytes() as usize];
+            expand(&src, &mut dst, scale);
+            assert_eq!(capacity(scale), INITIAL + dst.len() as u64);
+            for y in 0..HEIGHT * n {
+                for x in [0, n - 1, n, WIDTH * n / 2 - 1, WIDTH * n - 1] {
+                    let from = 4 * (y / n * WIDTH + x / n);
+                    let to = 4 * (y * WIDTH * n + x);
+                    assert_eq!(src[from..from + 4], dst[to..to + 4]);
+                }
+            }
         }
     }
 }

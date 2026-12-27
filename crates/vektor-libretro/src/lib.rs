@@ -35,6 +35,7 @@ struct Frontend {
     wide: bool,
     hardware: bool,
     draw: bool,
+    scale: vulkan::Scale,
     reported_draw: bool,
     pipeline_root: Option<PathBuf>,
     vulkan: Option<vulkan::Renderer>,
@@ -77,11 +78,17 @@ impl Frontend {
         unsafe{CStr::from_ptr(v.value)==value}
     }
     fn geometry(&self) -> Geometry {
+        let [max_width, max_height, _] = if self.draw && self.hardware {
+            self.scale
+        } else {
+            vulkan::Scale::default()
+        }
+        .extent();
         Geometry {
             width: WIDTH as u32,
             height: HEIGHT as u32,
-            max_width: WIDTH as u32,
-            max_height: HEIGHT as u32,
+            max_width,
+            max_height,
             aspect: if self.wide { 16. / 9. } else { 4. / 3. },
         }
     }
@@ -131,6 +138,15 @@ impl Frontend {
             }
         }
         self.draw = self.option_is(c"vektor_renderer", c"vulkan-draw");
+        self.scale = if self.option_is(c"vektor_scale", c"4x") {
+            vulkan::Scale::X4
+        } else if self.option_is(c"vektor_scale", c"3x") {
+            vulkan::Scale::X3
+        } else if self.option_is(c"vektor_scale", c"2x") {
+            vulkan::Scale::X2
+        } else {
+            vulkan::Scale::X1
+        };
         self.reported_draw = false;
         self.hardware = self.draw || self.option_is(c"vektor_renderer", c"vulkan");
         if self.hardware && !vulkan::negotiate(self) {
@@ -284,7 +300,9 @@ impl Frontend {
                 if self.hardware {
                     if let Some(renderer) = &mut self.vulkan {
                         let pass = m.render_pass();
-                        if let Err(err) = renderer.present(m.video(), cb, self.draw, pass) {
+                        if let Err(err) =
+                            renderer.present(m.video(), cb, self.draw, self.scale, pass)
+                        {
                             present_error = Some(err);
                             cb(null(), WIDTH as u32, HEIGHT as u32, 0);
                         } else if !self.reported_draw {
@@ -307,7 +325,11 @@ impl Frontend {
         self.set_motors(motors);
         if let Some(n) = submitted {
             self.reported_draw = true;
-            self.message(1, &format!("Vulkan draw submitted {n} triangles"));
+            let [w, h, _] = self.scale.extent();
+            self.message(
+                1,
+                &format!("Vulkan draw submitted {n} triangles at {w}x{h}"),
+            );
         }
         if let Some(err) = present_error {
             self.message(3, err);
@@ -348,6 +370,10 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             Variable {
                 key: c"vektor_renderer".as_ptr(),
                 value: c"Scanout (restart); software|vulkan|vulkan-draw".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_scale".as_ptr(),
+                value: c"Vulkan draw resolution (restart); 1x|2x|3x|4x".as_ptr(),
             },
             Variable {
                 key: c"vektor_shader_cache".as_ptr(),
