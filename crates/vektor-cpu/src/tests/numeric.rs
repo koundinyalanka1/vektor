@@ -287,10 +287,11 @@ fn mmx_byte_masks_shuffle_insert_and_extract() {
         0x0f, 0xc5, 0xc1, 0x02, // pextrw eax,mm1,2
         0x0f, 0xd7, 0xc9, // pmovmskb ecx,mm1
         0x0f, 0xe7, 0x4b, 8, // movntq [ebx+8],mm1
-        0x0f, 0xf7, 0xc1, // maskmovq mm0,mm1
+        0x67, 0x64, 0x0f, 0xf7, 0xc1, // maskmovq mm0,mm1 via FS:DI
     ]);
     cpu.gpr[2] = 0xabcd;
-    cpu.gpr[7] = 304;
+    cpu.gpr[7] = 0x1234_0100;
+    cpu.fs_base = 48;
     let data = [1, 2, 3, 4, 5, 6, 0x80, 8];
     bus.write_bytes(256, &data).unwrap();
     cpu.run(&mut bus, &mut cache, 7).unwrap();

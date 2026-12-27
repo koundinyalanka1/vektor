@@ -11,6 +11,9 @@ pub(super) enum IntOp {
     CompareExchange,
     CompareExchange8,
     ByteSwap,
+    Adjust(u8),
+    Translate(super::AddressMode),
+    Enter(u8),
     Bit(u8),
     Scan(bool),
     Rotate { right: bool, carry: bool },
@@ -110,6 +113,93 @@ impl X86Cpu {
         Ok(())
     }
 
+    fn adjust_decimal(&mut self, opcode: u8, radix: u32) -> GuestResult<()> {
+        let ax = self.gpr[EAX] & 0xffff;
+        let al = ax & 0xff;
+        let result = if opcode >= 0xd4 {
+            let value = if opcode == 0xd4 {
+                let ah = al
+                    .checked_div(radix)
+                    .ok_or(Fault::Divide { eip: self.eip })?;
+                (ah << 8) | (al % radix)
+            } else {
+                ((ax >> 8) * radix + al) & 255
+            };
+            self.flags
+                .record(Kind::Logic, 0, 0, value & 255, Width::Byte);
+            value
+        } else {
+            let flags = self.flags.materialize();
+            let low = al & 15 > 9 || flags & 0x10 != 0;
+            let subtract = opcode & 8 != 0;
+            let adjust = |v: u32, n: u32| {
+                if subtract {
+                    v.wrapping_sub(n)
+                } else {
+                    v.wrapping_add(n)
+                }
+            };
+            if opcode & 16 != 0 {
+                self.flags
+                    .load_status((flags & !0x11) | if low { 0x11 } else { 0 });
+                (if low { adjust(ax, 0x106) } else { ax }) & 0xff0f
+            } else {
+                let high = al > 0x99 || flags & 1 != 0;
+                let carry = high || (subtract && low && al < 6);
+                let value = adjust(al, u32::from(low) * 6 + u32::from(high) * 0x60) & 255;
+                self.flags.record(Kind::Logic, 0, 0, value, Width::Byte);
+                let status = self.flags.materialize() | u32::from(low) << 4 | u32::from(carry);
+                self.flags.load_status(status);
+                (ax & 0xff00) | value
+            }
+        };
+        self.gpr[EAX] = self.gpr[EAX] & !0xffff | result;
+        Ok(())
+    }
+
+    /// Stage the lexical display before committing the new stack frame. A source
+    /// in the partially built display must observe the earlier push.
+    fn enter(
+        &mut self,
+        bus: &mut impl Bus,
+        width: Width,
+        nesting: u8,
+        locals: u32,
+    ) -> GuestResult<()> {
+        let n = width.bytes();
+        let sp = self.gpr[ESP];
+        let frame = sp.wrapping_sub(n as u32);
+        let count = usize::from(nesting) + 1;
+        let bytes = count * n;
+        let start = sp.wrapping_sub(bytes as u32);
+        let next = start.wrapping_sub(locals);
+        bus.validate_write(start, bytes)?;
+        bus.validate_write(next, n)?;
+        let mut display = [0; 128];
+        let mut parent = self.gpr[5];
+        display[bytes - n..bytes].copy_from_slice(&parent.to_le_bytes()[..n]);
+        for level in 1..usize::from(nesting) {
+            let end = bytes - n * level;
+            parent = parent.wrapping_sub(n as u32) & width.mask();
+            let mut data = [0; 4];
+            bus.read_bytes(parent, &mut data[..n])?;
+            for (offset, value) in data[..n].iter_mut().enumerate() {
+                let index = parent.wrapping_add(offset as u32).wrapping_sub(start) as usize;
+                if (end..bytes).contains(&index) {
+                    *value = display[index];
+                }
+            }
+            display[end - n..end].copy_from_slice(&data[..n]);
+        }
+        if nesting != 0 {
+            display[..n].copy_from_slice(&frame.to_le_bytes()[..n]);
+        }
+        bus.write_bytes(start, &display[..bytes])?;
+        self.gpr[5] = (self.gpr[5] & !width.mask()) | (frame & width.mask());
+        self.gpr[ESP] = next;
+        Ok(())
+    }
+
     pub(super) fn execute_integer(
         &mut self,
         op: IntOp,
@@ -123,6 +213,14 @@ impl X86Cpu {
         let mask = width.mask();
         let dst = i.dst;
         match op {
+            Enter(nesting) => self.enter(bus, width, nesting, b)?,
+            Adjust(opcode) => self.adjust_decimal(opcode, b)?,
+            Translate(mode) => {
+                let offset = self.gpr[3].wrapping_add(self.gpr[EAX] & 255);
+                let mut byte = [0];
+                bus.read_bytes(mode.resolve(offset, self), &mut byte)?;
+                self.gpr[EAX] = (self.gpr[EAX] & !255) | u32::from(byte[0]);
+            }
             Timestamp => {
                 self.gpr[EAX] = self.tsc as u32;
                 self.gpr[EDX] = (self.tsc >> 32) as u32;
@@ -338,12 +436,12 @@ impl X86Cpu {
         &mut self,
         kind: super::StringKind,
         repeat: Option<bool>,
-        fs: bool,
+        mode: super::AddressMode,
         width: Width,
         bus: &mut impl Bus,
     ) -> GuestResult<bool> {
         use super::StringKind::*;
-        if repeat.is_some() && self.gpr[ECX] == 0 {
+        if repeat.is_some() && self.gpr[ECX] & mode.mask() == 0 {
             return Ok(false);
         }
         let from = matches!(kind, Move | Compare | Load);
@@ -351,16 +449,16 @@ impl X86Cpu {
         let n = width.bytes();
         let mut lhs = self.gpr[EAX].to_le_bytes();
         if from {
-            let va = self.gpr[6].wrapping_add(if fs { self.fs_base } else { 0 });
+            let va = mode.resolve(self.gpr[6], self);
             bus.read_bytes(va, &mut lhs[..n])?;
         }
         let mut again = true;
         match kind {
-            Move | Store => bus.write_bytes(self.gpr[7], &lhs[..n])?,
+            Move | Store => bus.write_bytes(self.gpr[7] & mode.mask(), &lhs[..n])?,
             Load => Source::Reg(0).write(u32::from_le_bytes(lhs), self, bus, width)?,
             Compare | Scan => {
                 let mut rhs = [0; 4];
-                bus.read_bytes(self.gpr[7], &mut rhs[..n])?;
+                bus.read_bytes(self.gpr[7] & mode.mask(), &mut rhs[..n])?;
                 let a = u32::from_le_bytes(lhs) & width.mask();
                 let b = u32::from_le_bytes(rhs);
                 let r = a.wrapping_sub(b) & width.mask();
@@ -374,14 +472,14 @@ impl X86Cpu {
             n as u32
         };
         if from {
-            self.gpr[6] = self.gpr[6].wrapping_add(delta);
+            mode.adjust(&mut self.gpr[6], delta);
         }
         if to {
-            self.gpr[7] = self.gpr[7].wrapping_add(delta);
+            mode.adjust(&mut self.gpr[7], delta);
         }
         if repeat.is_some() {
-            self.gpr[ECX] -= 1;
-            Ok(again && self.gpr[ECX] != 0)
+            mode.adjust(&mut self.gpr[ECX], u32::MAX);
+            Ok(again && self.gpr[ECX] & mode.mask() != 0)
         } else {
             Ok(false)
         }

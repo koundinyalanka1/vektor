@@ -271,3 +271,149 @@ fn cpu_identification_and_timestamp_ignore_host_features() {
     cpu.run(&mut mem, &mut cache, 2).unwrap();
     assert_eq!((cpu.gpr[EDX], cpu.gpr[EAX]), (1, 4));
 }
+
+#[test]
+fn all_16_bit_effective_addresses_and_displacements() {
+    for (rm, expected) in [2, 5, 27, 30, 7, 10, 20, 65531u32].into_iter().enumerate() {
+        for mode in 0..3 {
+            let mut code = vec![0x64, 0x67, 0x8d, mode << 6 | rm as u8];
+            let result = match mode {
+                0 if rm == 6 => {
+                    code.extend([0, 1]);
+                    256
+                }
+                0 => expected,
+                1 => {
+                    code.push(0xf9);
+                    expected.wrapping_sub(7)
+                }
+                _ => {
+                    code.extend([0x10, 0]);
+                    expected + 16
+                }
+            };
+            let (mut cpu, mut bus, mut cache) = program(&code);
+            cpu.fs_base = 96;
+            cpu.gpr[3] = 0x1111_fffb;
+            cpu.gpr[5..8].copy_from_slice(&[0x12340014, 0xaaaa0007, 0x5555000a]);
+            cpu.run(&mut bus, &mut cache, 1).unwrap();
+            assert_eq!(cpu.eip, code.len() as u32);
+            assert_eq!(cpu.gpr[EAX], result & 0xffff);
+        }
+    }
+}
+#[test]
+fn address_wrap_precedes_segment_base_and_xlat_uses_unsigned_al() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x67, 0x64, 0x8b, 0, // mov eax,fs:[bx+si]
+        0x67, 0xa3, 0x80, 0, // mov [0x80],eax
+        0x67, 0x64, 0xd7, // xlat fs:[bx+al]
+        0x67, 0x66, 0xa1, 0x81, 0,
+    ]);
+    cpu.fs_base = 256;
+    cpu.gpr[3] = 0xffff_ff90;
+    cpu.gpr[6] = 0x1212_0072;
+    bus.write32(258, 0x77889980).unwrap();
+    bus.0[272] = 42;
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!(bus.read32(128), Ok(0x77889980));
+    assert_eq!(cpu.gpr[EAX], 0x7788992a);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0x77888899);
+}
+#[test]
+fn short_strings_preserve_high_words_across_interruption_and_wrap() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x67, 0xf3, 0xa4, 0x67, 0xe3, 2, 0x40, 0x40, 0x67, 0xe2, 0x02,
+    ]);
+    bus.0.resize(65536, 0);
+    bus.0[65535] = 42;
+    cpu.gpr[6] = 0xaaaaffff;
+    cpu.gpr[7] = 0xbbbb0100;
+    cpu.gpr[ECX] = 0xcccc0002;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[6]), (0, 0xaaaa0000));
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.eip, 8);
+    assert_eq!(bus.0[256..258], [42, 0x67]);
+    assert_eq!((cpu.gpr[7], cpu.gpr[ECX]), (0xbbbb0102, 0xcccc0000));
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[ECX]), (13, 0xccccffff));
+}
+#[test]
+fn word_call_and_return_with_high_instruction_pointer() {
+    let (mut cpu, mut bus, mut cache) = program(&[0x66, 0xc2, 4, 0]);
+    bus.0.resize(65536, 0);
+    bus.0.extend([0x66, 0xe8, 0xfc, 0xff]);
+    cpu.eip = 65536;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[ESP]), (0, 510));
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[ESP]), (4, 516));
+}
+#[test]
+fn enter_copies_outer_frames_and_leave_restores_parent() {
+    let (mut cpu, mut bus, mut cache) = program(&[0xc8, 16, 0, 0x23, 0xc9]);
+    cpu.gpr[5] = 256;
+    bus.write32(252, 200).unwrap();
+    bus.write32(248, 120).unwrap();
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.gpr[5], cpu.gpr[ESP]), (508, 480));
+    assert_eq!(
+        [496, 500, 504, 508].map(|a| bus.read32(a).unwrap()),
+        [508, 120, 200, 256]
+    );
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!((cpu.gpr[5], cpu.gpr[ESP]), (256, 512));
+    cpu.eip = 0;
+    cpu.gpr[5] = 2;
+    assert!(cpu.run(&mut bus, &mut cache, 1).is_err());
+    assert_eq!((cpu.gpr[5], cpu.gpr[ESP]), (2, 512));
+}
+#[test]
+fn decimal_adjust_packed_and_unpacked_results() {
+    let packed = |x: u32| ((x / 10) << 4) | (x % 10);
+    for (code, add) in [([0, 0xc8, 0x27], true), ([0x28, 0xc8, 0x2f], false)] {
+        let (mut cpu, mut bus, mut cache) = program(&code);
+        for a in 0..100 {
+            for b in 0..100 {
+                cpu.eip = 0;
+                cpu.gpr[EAX] = 0x12340000 | packed(a);
+                cpu.gpr[ECX] = packed(b);
+                cpu.run(&mut bus, &mut cache, 2).unwrap();
+                let value = if add { a + b } else { 100 + a - b };
+                assert_eq!(cpu.gpr[EAX], 0x12340000 | packed(value % 100));
+                assert_eq!(cpu.flags.carry(), if add { value >= 100 } else { a < b });
+            }
+        }
+    }
+    let (mut cpu, mut bus, mut cache) = program(&[0xd4, 16, 0xd5, 16, 0xd4, 0]);
+    cpu.gpr[EAX] = 0x888800e7;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0x88880e07);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(
+        cpu.run(&mut bus, &mut cache, 1),
+        Err(Fault::Divide { eip: 4 })
+    );
+    assert_eq!(cpu.gpr[EAX], 0x888800e7);
+    for (byte, expected) in [(0x37, 0x0100), (0x3f, 0xff04)] {
+        let (mut cpu, mut bus, mut cache) = program(&[byte]);
+        cpu.gpr[EAX] = 10;
+        cpu.run(&mut bus, &mut cache, 1).unwrap();
+        assert_eq!(cpu.gpr[EAX], expected);
+        assert_eq!(cpu.flags.materialize() & 0x11, 0x11);
+    }
+}
+
+#[test]
+fn enter_invalidates_an_overlapping_instruction() {
+    let (mut cpu, mut bus, mut cache) = program(&[]);
+    bus.0.resize(8192, 0);
+    bus.0[4096..4101].copy_from_slice(&[0xc8, 0, 0, 0, 0x48]);
+    cpu.eip = 4096;
+    cpu.gpr[ESP] = 4104;
+    cpu.gpr[5] = 0x90909040;
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.gpr[EAX], 1);
+}

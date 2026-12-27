@@ -21,8 +21,25 @@ const MAX_OPS: usize = 32;
 const SLOTS: usize = 2048;
 
 #[derive(Debug, Clone, Copy)]
-struct Address {
+struct AddressMode {
     fs: bool,
+    short: bool,
+}
+impl AddressMode {
+    fn mask(self) -> u32 {
+        if self.short { 0xffff } else { u32::MAX }
+    }
+    fn resolve(self, offset: u32, cpu: &X86Cpu) -> u32 {
+        (offset & self.mask()).wrapping_add(if self.fs { cpu.fs_base } else { 0 })
+    }
+    /// Address-size changes the low half only, even for dword strings.
+    fn adjust(self, reg: &mut u32, delta: u32) {
+        *reg = (*reg & !self.mask()) | (reg.wrapping_add(delta) & self.mask());
+    }
+}
+#[derive(Debug, Clone, Copy)]
+struct Address {
+    mode: AddressMode,
     base: u8,
     index: u8,
     shift: u8,
@@ -34,10 +51,10 @@ impl Address {
         reg(self.base)
             .wrapping_add(reg(self.index) << self.shift)
             .wrapping_add(self.disp)
+            & self.mode.mask()
     }
     fn resolve(self, cpu: &X86Cpu) -> u32 {
-        self.offset(cpu)
-            .wrapping_add(if self.fs { cpu.fs_base } else { 0 })
+        self.mode.resolve(self.offset(cpu), cpu)
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +154,7 @@ enum Op {
     Integer(IntOp),
     Adc,
     Sbb,
-    Loop(u8),
+    Loop(u8, AddressMode),
     And,
     Or,
     Not,
@@ -151,7 +168,7 @@ enum Op {
     String {
         kind: StringKind,
         repeat: Option<bool>,
-        fs: bool,
+        mode: AddressMode,
     },
     Leave,
     Nop,
@@ -188,8 +205,8 @@ impl MicroOp {
             Op::Call
                 | Op::Numeric(NumericOp::Mmx { opcode: 0xf7, .. })
                 | Op::String { .. }
-                | Op::Loop(_)
-                | Op::Integer(IntOp::PushFlags | IntOp::PushAll)
+                | Op::Loop(..)
+                | Op::Integer(IntOp::PushFlags | IntOp::PushAll | IntOp::Enter(_))
                 | Op::Import(_)
                 | Op::Push
                 | Op::Jump
@@ -387,9 +404,13 @@ impl X86Cpu {
         }
         Ok((count, Exit::Budget))
     }
-    fn push(&mut self, value: u32, bus: &mut impl Bus) -> GuestResult<()> {
-        let sp = self.gpr[ESP].wrapping_sub(4);
-        bus.write32(sp, value)?;
+    fn push(&mut self, value: u32, width: Width, bus: &mut impl Bus) -> GuestResult<()> {
+        let sp = self.gpr[ESP].wrapping_sub(width.bytes() as u32);
+        if width == Width::Word {
+            bus.write_bytes(sp, &(value as u16).to_le_bytes())?;
+        } else {
+            bus.write32(sp, value)?;
+        }
         self.gpr[ESP] = sp;
         Ok(())
     }
@@ -417,14 +438,15 @@ impl X86Cpu {
             Op::Nop => (),
             Op::Numeric(op) => self.execute_numeric(op, i.src, bus, fast_fpu)?,
             Op::Integer(op) => self.execute_integer(op, i, b, bus)?,
-            Op::Loop(mode) => {
-                if mode != 3 {
-                    self.gpr[ECX] = self.gpr[ECX].wrapping_sub(1);
+            Op::Loop(kind, mode) => {
+                if kind != 3 {
+                    mode.adjust(&mut self.gpr[ECX], u32::MAX);
                 }
-                let take = match mode {
-                    0 | 1 => self.gpr[ECX] != 0 && self.flags.condition(5 - mode),
-                    2 => self.gpr[ECX] != 0,
-                    _ => self.gpr[ECX] == 0,
+                let count = self.gpr[ECX] & mode.mask();
+                let take = match kind {
+                    0 | 1 => count != 0 && self.flags.condition(5 - kind),
+                    2 => count != 0,
+                    _ => count == 0,
                 };
                 if take {
                     next = b;
@@ -441,21 +463,18 @@ impl X86Cpu {
                 }
             }
             Op::Direction(neg) => self.flags.set_direction(neg),
-            Op::String { kind, repeat, fs } => {
-                if self.string_element(kind, repeat, fs, width, bus)? {
+            Op::String { kind, repeat, mode } => {
+                if self.string_element(kind, repeat, mode, width, bus)? {
                     next = self.eip;
                 }
             }
-            Op::Push if width == Width::Word => {
-                let sp = self.gpr[ESP].wrapping_sub(2);
-                bus.write_bytes(sp, &(b as u16).to_le_bytes())?;
-                self.gpr[ESP] = sp;
-            }
-            Op::Push => self.push(b, bus)?,
+            Op::Push => self.push(b, width, bus)?,
             Op::Leave => {
                 let bp = self.gpr[5];
-                self.gpr[5] = bus.read32(bp)?;
-                self.gpr[ESP] = bp.wrapping_add(4);
+                let mut bytes = [0; 4];
+                bus.read_bytes(bp, &mut bytes[..width.bytes()])?;
+                Source::Reg(5).write(u32::from_le_bytes(bytes), self, bus, width)?;
+                self.gpr[ESP] = bp.wrapping_add(width.bytes() as u32);
             }
             Op::Pop => {
                 let sp = self.gpr[ESP];
@@ -469,7 +488,7 @@ impl X86Cpu {
                 }
             }
             Op::Call | Op::Import(_) => {
-                self.push(next, bus)?;
+                self.push(next, width, bus)?;
                 next = b;
                 if let Op::Import(n) = i.op {
                     if b == 0x80000000 | n as u32 {
@@ -478,8 +497,10 @@ impl X86Cpu {
                 }
             }
             Op::Return => {
-                next = bus.read32(self.gpr[ESP])?;
-                self.gpr[ESP] = self.gpr[ESP].wrapping_add(4 + b);
+                let mut bytes = [0; 4];
+                bus.read_bytes(self.gpr[ESP], &mut bytes[..width.bytes()])?;
+                next = u32::from_le_bytes(bytes);
+                self.gpr[ESP] = self.gpr[ESP].wrapping_add(width.bytes() as u32 + b);
             }
             Op::Jump => next = b,
             Op::Branch(cc) => {

@@ -1,13 +1,13 @@
-use super::StringKind;
 use super::integer::IntOp;
 use super::{Address, MicroOp, Op, Shift, Source, Width, numeric::NumericOp};
+use super::{AddressMode, StringKind};
 use Source::{Imm, Mem, Reg};
 use vektor_common::{Bus, Fault, GuestResult};
 struct Reader<'a, B> {
     bus: &'a B,
     pc: u32,
     start: u32,
-    fs: bool,
+    mode: AddressMode,
 }
 impl<B: Bus> Reader<'_, B> {
     fn byte(&mut self) -> GuestResult<u8> {
@@ -45,6 +45,35 @@ impl<B: Bus> Reader<'_, B> {
         if mode == 3 {
             return Ok((reg, Reg(rm)));
         }
+        if self.mode.short {
+            let (base, index) = match rm {
+                0 => (3, 6),
+                1 => (3, 7),
+                2 => (5, 6),
+                3 => (5, 7),
+                4 => (6, 8),
+                5 => (7, 8),
+                6 if mode == 0 => (8, 8),
+                6 => (5, 8),
+                _ => (3, 8),
+            };
+            let disp = match mode {
+                0 if rm == 6 => self.imm(Width::Word)?,
+                1 => self.signed()?,
+                2 => self.imm(Width::Word)?,
+                _ => 0,
+            };
+            return Ok((
+                reg,
+                Mem(Address {
+                    mode: self.mode,
+                    base,
+                    index,
+                    shift: 0,
+                    disp,
+                }),
+            ));
+        }
         let (mut base, index, shift) = if rm == 4 {
             let s = self.byte()?;
             let idx = (s >> 3) & 7;
@@ -64,7 +93,7 @@ impl<B: Bus> Reader<'_, B> {
         Ok((
             reg,
             Mem(Address {
-                fs: self.fs,
+                mode: self.mode,
                 base,
                 index,
                 shift,
@@ -79,7 +108,10 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         bus,
         pc,
         start: pc,
-        fs: false,
+        mode: AddressMode {
+            fs: false,
+            short: false,
+        },
     };
     let mut width = Dword;
     let mut prefix = None;
@@ -87,7 +119,9 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     let opcode = loop {
         match r.byte()? {
             0x66 => width = Word,
-            0x64 => r.fs = true,
+            0x67 => r.mode.short = true,
+            0x64 => r.mode.fs = true,
+            0x26 | 0x2e | 0x36 | 0x3e => r.mode.fs = false,
             b @ (0xf2 | 0xf3) => prefix = Some(b),
             0xf0 => locked = true,
             b => break b,
@@ -116,6 +150,17 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     let mut src = Imm(0);
     let op = match opcode {
         0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
+        0x27 | 0x2f | 0x37 | 0x3f | 0xd4 | 0xd5 => {
+            if opcode >= 0xd4 {
+                src = Imm(r.byte()? as u32);
+            }
+            Op::Integer(IntOp::Adjust(opcode))
+        }
+        0xd7 => Op::Integer(IntOp::Translate(r.mode)),
+        0xc8 => {
+            src = Imm(r.imm(Word)?);
+            Op::Integer(IntOp::Enter(r.byte()? & 31))
+        }
         0x60 => Op::Integer(IntOp::PushAll),
         0x61 => Op::Integer(IntOp::PopAll),
         0x86 | 0x87 => {
@@ -140,7 +185,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         0xe0..=0xe3 => {
             let rel = r.signed()?;
             src = Imm(r.pc.wrapping_add(rel));
-            Op::Loop(opcode & 3)
+            Op::Loop(opcode & 3, r.mode)
         }
         0xf5 => Op::Integer(IntOp::SetCarry(None)),
         0xf8 | 0xf9 => Op::Integer(IntOp::SetCarry(Some(opcode == 0xf9))),
@@ -158,7 +203,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     _ => StringKind::Scan,
                 },
                 repeat: prefix.map(|p| p == 0xf3),
-                fs: r.fs,
+                mode: r.mode,
             }
         }
         0x40..=0x4f => {
@@ -214,8 +259,12 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 base: 8,
                 index: 8,
                 shift: 0,
-                disp: r.word()?,
-                fs: r.fs,
+                disp: if r.mode.short {
+                    r.imm(Word)?
+                } else {
+                    r.word()?
+                },
+                mode: r.mode,
             });
             if opcode & 2 != 0 {
                 std::mem::swap(&mut dst, &mut src)
@@ -336,13 +385,12 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     if ext == 0 { Op::Inc } else { Op::Dec }
                 }
                 6 if opcode == 0xff => Op::Push,
-                _ if width != Dword => return Err(bad),
-                2 if !locked => {
+                2 if !locked && width == Dword => {
                     if let Mem(Address {
                         base: 8,
                         index: 8,
                         disp,
-                        fs: false,
+                        mode: AddressMode { fs: false, .. },
                         ..
                     }) = rm
                     {
@@ -358,20 +406,21 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     }
                     Op::Call
                 }
+                2 if !locked => Op::Call,
                 4 => Op::Jump,
                 _ => return Err(bad),
             }
         }
-        0xc9 if width == Dword => Op::Leave,
-        0xc2 | 0xc3 if width == Dword => {
+        0xc9 => Op::Leave,
+        0xc2 | 0xc3 => {
             if opcode == 0xc2 {
                 src = Imm(r.imm(Word)?)
             }
             Op::Return
         }
-        0xeb | 0xe9 | 0xe8 | 0x70..=0x7f if width == Dword => {
+        0xeb | 0xe9 | 0xe8 | 0x70..=0x7f => {
             let rel = if matches!(opcode, 0xe9 | 0xe8) {
-                r.word()?
+                r.imm(width)?
             } else {
                 r.signed()?
             };
@@ -455,7 +504,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                         opcode: second,
                         reg,
                         imm,
-                        fs: r.fs,
+                        mode: r.mode,
                     })
                 }
                 0xa3 | 0xab | 0xb3 | 0xbb => {
@@ -512,8 +561,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     dst = Reg(second & 7);
                     Op::Integer(IntOp::ByteSwap)
                 }
-                0x80..=0x8f if width == Dword => {
-                    let rel = r.word()?;
+                0x80..=0x8f => {
+                    let rel = r.imm(width)?;
                     src = Imm(r.pc.wrapping_add(rel));
                     Op::Branch(second & 15)
                 }

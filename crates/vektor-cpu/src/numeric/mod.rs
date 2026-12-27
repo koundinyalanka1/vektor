@@ -21,7 +21,7 @@ pub(super) enum NumericOp {
         opcode: u8,
         reg: u8,
         imm: u8,
-        fs: bool,
+        mode: super::AddressMode,
     },
     Emms,
     Sse {
@@ -116,8 +116,8 @@ impl X86Cpu {
                 opcode,
                 reg,
                 imm,
-                fs,
-            } => self.mmx(opcode, reg as usize, rm, imm, fs, bus),
+                mode,
+            } => self.mmx(opcode, reg as usize, rm, imm, mode, bus),
             NumericOp::Emms => {
                 self.numeric.valid = 0;
                 self.numeric.mmx = false;

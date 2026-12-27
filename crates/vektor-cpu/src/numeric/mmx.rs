@@ -127,7 +127,7 @@ impl X86Cpu {
         reg: usize,
         rm: Source,
         imm: u8,
-        fs: bool,
+        mode: crate::AddressMode,
         bus: &mut impl Bus,
     ) -> GuestResult<()> {
         let a = self.numeric.slots[reg].significand;
@@ -168,7 +168,7 @@ impl X86Cpu {
                     return Err(self.invalid_numeric(0x0f));
                 };
                 let mask = self.numeric.slots[i as usize].significand;
-                let base = self.gpr[7].wrapping_add(if fs { self.fs_base } else { 0 });
+                let base = mode.resolve(self.gpr[7], self);
                 bus.masked_store(base, a.to_le_bytes(), mask.to_le_bytes())?;
             }
             0xe7 => {
