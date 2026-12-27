@@ -45,6 +45,7 @@ pub enum Fault {
     Page { address: u32, code: u32 },
     Divide { eip: u32 },
     Ordinal(u16),
+    GuestException { code: u32, address: u32 },
     Display,
     InvalidPacket(u32),
     Unsupported(&'static str),

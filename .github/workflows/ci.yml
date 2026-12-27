@@ -242,6 +242,14 @@ jobs:
           "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/mesh-runtime/default.xbe \
             -TITLE:NxdkMesh target/mesh-runtime/main.exe
           cargo test --release --locked -p vektor-core --test mesh -- --ignored --nocapture
+          for guest in hello filefind orbit triangle mesh; do
+            report="target/$guest-runtime/imports.csv"
+            target/release/vektor --imports "target/$guest-runtime/default.xbe" > "$report"
+            if grep -E ',(missing_function|missing_data|reserved),' "$report"; then
+              echo "Unresolved imports in $guest"
+              exit 1
+            fi
+          done
   cpu-recordings:
     runs-on: ubuntu-latest
     timeout-minutes: 10

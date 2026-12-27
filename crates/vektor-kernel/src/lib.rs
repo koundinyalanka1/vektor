@@ -231,6 +231,7 @@ exports! {
     261=>RtlAppendStringToString(Stdcall,2),
     262=>RtlAppendUnicodeStringToString(Stdcall,2),
     263=>RtlAppendUnicodeToString(Stdcall,2),
+    265=>RtlCaptureContext(Stdcall,1),
     267=>RtlCharToInteger(Stdcall,3),
     268=>RtlCompareMemory(Stdcall,3),
     269=>RtlCompareMemoryUlong(Stdcall,3),
@@ -265,6 +266,8 @@ exports! {
     299=>RtlMultiByteToUnicodeN(Stdcall,5),
     300=>RtlMultiByteToUnicodeSize(Stdcall,3),
     301=>RtlNtStatusToDosError(Stdcall,1),
+    302=>RtlRaiseException(Stdcall,1),
+    303=>RtlRaiseStatus(Stdcall,1),
     304=>RtlTimeFieldsToTime(Stdcall,2),
     305=>RtlTimeToTimeFields(Stdcall,2),
     306=>RtlTryEnterCriticalSection(Stdcall,1),
@@ -497,6 +500,7 @@ impl KernelState {
                 }
                 result as u32
             }
+            265 | 302 | 303 => return t.rtl_exception(mem, n, a[0], ret, new_sp),
             301 => storage::dos_error(a[0]),
             304 | 305 => calendar::call(n, a[0], a[1], mem)?,
             23 => self.memory.pool_size(a[0]).unwrap_or(0),

@@ -220,6 +220,12 @@ fn memory(src: Source, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32
 const BAD_GATE: Fault = Fault::Unsupported("missing or unsupported IDT gate");
 
 impl X86Cpu {
+    pub fn context_segments(&self) -> (u16, u16) {
+        (self.selector(1), self.selector(2))
+    }
+    pub fn restore_context_flags(&mut self, flags: u32) {
+        self.flags.load_flags(flags, Width::Dword);
+    }
     pub(super) fn selector(&self, segment: u8) -> u16 {
         self.system.selectors[if segment == 6 { 3 } else { segment as usize }]
     }

@@ -4,6 +4,10 @@ use super::{Bus, Extended, Fault, GuestResult, NumericState, read};
 
 impl NumericState {
     pub(super) fn fxsave(&self, bus: &mut impl Bus, va: u32) -> GuestResult<()> {
+        bus.write_bytes(va, &self.fx_image())
+    }
+    /// State portion of the legacy FXSAVE image shared by HLE contexts.
+    pub fn fx_image(&self) -> [u8; 464] {
         // Bytes 464..512 are explicitly reserved for guest software.
         let mut data = [0; 464];
         data[..2].copy_from_slice(&self.control.to_le_bytes());
@@ -22,10 +26,12 @@ impl NumericState {
             data[off..off + 10].copy_from_slice(&self.slots[slot].bytes());
             data[off + 128..off + 144].copy_from_slice(xmm.map(u32::to_le_bytes).as_flattened());
         }
-        bus.write_bytes(va, &data)
+        data
     }
     pub(super) fn fxrstor(&mut self, bus: &impl Bus, va: u32) -> GuestResult<()> {
-        let data = read::<464>(bus, va)?;
+        self.restore_fx_image(&read::<464>(bus, va)?)
+    }
+    pub fn restore_fx_image(&mut self, data: &[u8; 464]) -> GuestResult<()> {
         let mxcsr = u32::from_le_bytes(data[24..28].try_into().unwrap());
         if mxcsr & !0xffbf != 0 {
             return Err(Fault::Protection(0));
