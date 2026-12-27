@@ -8,6 +8,7 @@ struct Reader<'a, B> {
     bus: &'a B,
     pc: u32,
     start: u32,
+    code: super::CodeSegment,
     mode: AddressMode,
 }
 impl<B: Bus> Reader<'_, B> {
@@ -15,10 +16,13 @@ impl<B: Bus> Reader<'_, B> {
         if self.pc.wrapping_sub(self.start) >= 15 {
             return Err(Fault::Instruction {
                 eip: self.start,
-                opcode: self.bus.fetch8(self.start)?,
+                opcode: self.bus.fetch8(self.code.linear(self.start))?,
             });
         }
-        let v = self.bus.fetch8(self.pc)?;
+        if self.pc > self.code.limit || self.pc < self.start {
+            return Err(Fault::Protection(0));
+        }
+        let v = self.bus.fetch8(self.code.linear(self.pc))?;
         self.pc = self.pc.wrapping_add(1);
         Ok(v)
     }
@@ -120,24 +124,30 @@ impl<B: Bus> Reader<'_, B> {
         ))
     }
 }
-pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResult<MicroOp> {
+pub(super) fn decode(
+    bus: &impl Bus,
+    pc: u32,
+    code: super::CodeSegment,
+    slots: &[(u32, u16)],
+) -> GuestResult<MicroOp> {
     use Width::{Byte, Dword, Word};
     let mut r = Reader {
         bus,
         pc,
         start: pc,
+        code,
         mode: AddressMode {
             segment: 6,
-            short: false,
+            short: code.short,
         },
     };
-    let mut width = Dword;
+    let mut width = if code.short { Word } else { Dword };
     let mut prefix = None;
     let mut locked = false;
     let opcode = loop {
         match r.byte()? {
-            0x66 => width = Word,
-            0x67 => r.mode.short = true,
+            0x66 => width = if code.short { Dword } else { Word },
+            0x67 => r.mode.short = !code.short,
             b @ (0x26 | 0x2e | 0x36 | 0x3e) => r.mode.segment = (b >> 3) & 3,
             b @ (0x64 | 0x65) => r.mode.segment = b & 7,
             b @ (0xf2 | 0xf3) => prefix = Some(b),

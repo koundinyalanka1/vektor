@@ -75,8 +75,7 @@ impl X86Cpu {
         let d = self.descriptor(bus, sel)?.ok_or_else(|| fault(sel, 13))?;
         let ok = match s {
             1 => {
-                d.flat()
-                    && d.kind() >= 24
+                d.kind() >= 24
                     && if d.conforming() {
                         d.dpl() <= self.cpl()
                     } else {
@@ -182,7 +181,7 @@ impl X86Cpu {
                 }
                 let cs = (lo >> 16) as u16;
                 let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
-                if d.kind() < 24 || !d.flat() || d.dpl() > self.cpl() {
+                if d.kind() < 24 || d.dpl() > self.cpl() {
                     return Err(fault(cs, 13));
                 }
                 let level = if d.conforming() { self.cpl() } else { d.dpl() };
@@ -193,6 +192,10 @@ impl X86Cpu {
                     return Err(fault(cs, 11));
                 }
                 let w = if gate.kind() == 4 { Word } else { Dword };
+                let target = ((lo & 65535) | (hi & 0xffff0000)) & w.mask();
+                if target > d.limit {
+                    return Err(Fault::Protection(0));
+                }
                 if let Some(ret) = ret {
                     let return_address = [ret, u32::from(self.system.selectors[1])];
                     if level == self.cpl() {
@@ -220,12 +223,15 @@ impl X86Cpu {
                         self.system.shadow = 0;
                     }
                 }
-                self.install(1, (cs & !3) | level, 0);
+                self.install(1, (cs & !3) | level, d.base);
                 self.system.bounds[1] = d.into();
-                return Ok(((lo & 65535) | (hi & 0xffff0000)) & w.mask());
+                return Ok(target);
             }
         }
         let d = self.segment(bus, 1, sel)?;
+        if pc > d.limit {
+            return Err(Fault::Protection(0));
+        }
         if let Some(ret) = ret {
             self.save_frame(bus, width, &[ret, u32::from(self.system.selectors[1])])?;
         }
@@ -266,13 +272,17 @@ impl X86Cpu {
         let w = if kind & 8 == 0 { Word } else { Dword };
         let cs = (lo >> 16) as u16;
         let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
-        if !d.flat() || d.kind() < 24 || d.dpl() > self.cpl() {
+        if d.kind() < 24 || d.dpl() > self.cpl() {
             return Err(fault(cs, 13));
         }
         if !d.present() {
             return Err(fault(cs, 11));
         }
         let level = if d.conforming() { self.cpl() } else { d.dpl() };
+        let target = ((lo & 65535) | (hi & 0xffff0000)) & w.mask();
+        if target > d.limit {
+            return Err(Fault::Protection(0));
+        }
         let switch = level < self.cpl();
         let old_sp = self.gpr[ESP];
         let (sp, ss) = if switch {
@@ -301,7 +311,7 @@ impl X86Cpu {
         if switch {
             self.install(2, ss, 0);
         }
-        self.install(1, (cs & !3) | level, 0);
+        self.install(1, (cs & !3) | level, d.base);
         self.system.bounds[1] = d.into();
         self.flags.load_flags(
             flags & !(0x4100 | if kind & 1 == 0 { 512 } else { 0 }),
@@ -309,7 +319,7 @@ impl X86Cpu {
         );
         self.flags.set_resume(false);
         self.system.shadow = 0;
-        Ok(((lo & 65535) | (hi & 0xffff0000)) & w.mask())
+        Ok(target)
     }
 
     pub(super) fn return_far(
@@ -325,7 +335,6 @@ impl X86Cpu {
         let level = cs & 3;
         let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
         if level < self.cpl()
-            || !d.flat()
             || d.kind() < 24
             || if d.conforming() {
                 d.dpl() > level
@@ -337,6 +346,9 @@ impl X86Cpu {
         }
         if !d.present() {
             return Err(fault(cs, 11));
+        }
+        if pc > d.limit {
+            return Err(Fault::Protection(0));
         }
         let word = if flags {
             word_at(bus, sp.wrapping_add(2 * n), w)?
@@ -372,7 +384,7 @@ impl X86Cpu {
                 }
             }
         }
-        self.install(1, cs, 0);
+        self.install(1, cs, d.base);
         self.system.bounds[1] = d.into();
         self.gpr[ESP] = new_sp;
         Ok(pc)

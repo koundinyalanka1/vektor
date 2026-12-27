@@ -199,7 +199,7 @@ impl X86Cpu {
             }),
         };
         if flags & RF == 0 && self.system.shadow != 3 {
-            watch.check(self.eip, 1, Access::Code);
+            watch.check(self.code_segment().linear(self.eip), 1, Access::Code);
             if watch.hits.get() != 0 {
                 self.debug_gate(watch.inner, watch.hits.get(), true)?;
                 return Ok(None);

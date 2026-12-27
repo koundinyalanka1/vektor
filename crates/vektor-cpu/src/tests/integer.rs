@@ -893,3 +893,83 @@ fn gate_width_controls_far_calls_and_interrupt_frames() {
         assert!(c.flags.interrupts());
     }
 }
+
+fn code_segments() -> (X86Cpu, Flat, BlockCache) {
+    let (mut cpu, mut mem, mut cache) =
+        program(&[0x0f, 1, 0x15, 100, 0, 0, 0, 0xea, 0, 0, 0, 0, 16, 0]);
+    mem.write_bytes(100, &[39, 0, 128, 0, 0, 0]).unwrap();
+    for (i, base, limit, flags) in [
+        (1, 0, 255, 0x40),
+        (2, 256, 31, 0),
+        (3, 256, 31, 0x40),
+        (4, 320, 31, 0x40),
+    ] {
+        mem.write_bytes(
+            128 + i * 8,
+            &[limit, 0, base as u8, (base >> 8) as u8, 0, 0x9b, flags, 0],
+        )
+        .unwrap();
+    }
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert_eq!(cpu.eip, 0);
+    (cpu, mem, cache)
+}
+#[test]
+fn segment_defaults_change_decode_and_relative_addresses_are_offsets() {
+    let (mut c, mut m, mut cache) = code_segments();
+    m.write_bytes(
+        256,
+        &[
+            0xb8, 0x34, 0x12, 0xeb, 2, // MOV AX,1234h / MOV EAX,02eb1234h
+            0xeb, 6, // 32-bit mode jumps to +13
+            0xa1, 90, 0, // 16-bit moffs and operand
+            0xeb, 8, 0x90, 0xea, 0, 0, 0, 0, 32, 0, // +13: far jump base 320
+            0xea, 0, 0, 24, 0, // +20: far jump back to same linear address with D=1
+        ],
+    )
+    .unwrap();
+    m.write_bytes(90, &[0xcd, 0xab]).unwrap();
+    m.write_bytes(320, &[0x40, 0xeb, 0xfd]).unwrap();
+    c.gpr[EAX] = 0xcafe0000;
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX]), (3, 0xcafe1234));
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX]), (0, 0xcafeabcd));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX]), (5, 0x02eb1234));
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX]), (1, 0x02eb1235));
+    c.run(&mut m, &mut cache, 8).unwrap();
+    assert_eq!(c.gpr[EAX], 0x02eb1239);
+}
+#[test]
+fn segment_limit_checks_fetch_and_branch_targets_before_stack_changes() {
+    let (mut c, mut m, mut cache) = code_segments();
+    for (offset, code) in [
+        (30, &[0xb8, 0, 0][..]),    // truncated immediate
+        (0, &[0xe8, 29, 0]),        // near CALL to limit+1
+        (0, &[0x9a, 32, 0, 24, 0]), // far CALL past descriptor limit
+        (0, &[0xeb, 30]),           // short JMP
+        (0, &[0xc3]),               // RET
+    ] {
+        m.write_bytes(256 + offset, code).unwrap();
+        c.gpr[ESP] = 480;
+        m.write32(480, 32).unwrap();
+        c.eip = offset;
+        assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
+        assert_eq!((c.eip, c.gpr[ESP]), (offset, 480));
+    }
+}
+#[test]
+fn short_code_accepts_32bit_overrides_and_far_return_to_original_segment() {
+    let (mut c, mut m, mut cache) = code_segments();
+    m.write_bytes(256, &[0x66, 0x67, 0xa1, 90, 0, 0, 0, 0x66, 0xcb])
+        .unwrap();
+    m.write32(90, 0x12345678).unwrap();
+    m.write32(504, 14).unwrap();
+    m.write32(508, 8).unwrap();
+    m.0[14] = 0x40;
+    c.gpr[ESP] = 504;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.gpr[EAX]), (15, 512, 0x12345679));
+}

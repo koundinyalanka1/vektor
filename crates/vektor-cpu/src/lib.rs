@@ -241,7 +241,25 @@ struct Link {
     epoch: u64,
 }
 
+/// EIP is an offset even for nonzero CS. A cached decode depends on
+/// both the source bytes and the segment defaults that interpreted them.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct CodeSegment {
+    base: u32,
+    limit: u32,
+    short: bool,
+}
+impl CodeSegment {
+    fn linear(self, offset: u32) -> u32 {
+        self.base.wrapping_add(offset)
+    }
+    fn hle(self) -> bool {
+        self.base == 0 && !self.short && self.limit == u32::MAX
+    }
+}
+
 pub struct DecodedBlock {
+    code: CodeSegment,
     epoch: u64,
     successors: [Option<Link>; 2],
     start: u32,
@@ -250,33 +268,41 @@ pub struct DecodedBlock {
     ops: Box<[MicroOp]>,
 }
 impl DecodedBlock {
-    fn valid(&self, bus: &impl Bus, pc: u32) -> bool {
+    fn valid(&self, bus: &impl Bus, pc: u32, code: CodeSegment) -> bool {
+        let linear = code.linear(pc);
         self.start == pc
-            && bus.stamp(pc) == Ok(self.stamps[0])
-            && (pc >> 12 == self.last >> 12 || bus.stamp(self.last) == Ok(self.stamps[1]))
+            && self.code == code
+            && bus.stamp(linear) == Ok(self.stamps[0])
+            && (linear >> 12 == self.last >> 12 || bus.stamp(self.last) == Ok(self.stamps[1]))
     }
-    fn decode(bus: &impl Bus, start: u32, imports: &[(u32, u16)]) -> GuestResult<Self> {
+    fn decode(
+        bus: &impl Bus,
+        start: u32,
+        code: CodeSegment,
+        imports: &[(u32, u16)],
+    ) -> GuestResult<Self> {
         let mut pc = start;
         let mut ops = Vec::new();
         for _ in 0..MAX_OPS {
-            let op = match decode::decode(bus, pc, imports) {
+            let op = match decode::decode(bus, pc, code, if code.hle() { imports } else { &[] }) {
                 Ok(op) => op,
                 Err(e) if ops.is_empty() => return Err(e),
                 Err(_) => break, // Deliver faults only when EIP reaches that instruction.
             };
             pc = op.next;
             ops.push(op);
-            if op.ends_block() || pc >> 12 != start >> 12 {
+            if op.ends_block() || code.linear(pc) >> 12 != code.linear(start) >> 12 || pc < start {
                 break;
             }
         }
-        let last = pc.wrapping_sub(1);
+        let last = code.linear(pc.wrapping_sub(1));
         Ok(Self {
+            code,
             epoch: 0,
             successors: [None; 2],
             start,
             last,
-            stamps: [bus.stamp(start)?, bus.stamp(last)?],
+            stamps: [bus.stamp(code.linear(start))?, bus.stamp(last)?],
             ops: ops.into_boxed_slice(),
         })
     }
@@ -311,7 +337,13 @@ impl BlockCache {
     }
     /// Two ways per set. Links are hints only: validate both the cache epoch
     /// and current guest code permissions/generations on every transition.
-    fn resolve(&mut self, bus: &impl Bus, pc: u32, previous: Option<usize>) -> GuestResult<usize> {
+    fn resolve(
+        &mut self,
+        bus: &impl Bus,
+        pc: u32,
+        code: CodeSegment,
+        previous: Option<usize>,
+    ) -> GuestResult<usize> {
         if let Some(from) = previous {
             for link in self.blocks[from]
                 .as_ref()
@@ -323,7 +355,7 @@ impl BlockCache {
                 if link.pc == pc
                     && self.blocks[link.slot]
                         .as_ref()
-                        .is_some_and(|b| b.epoch == link.epoch && b.valid(bus, pc))
+                        .is_some_and(|b| b.epoch == link.epoch && b.valid(bus, pc, code))
                 {
                     self.chains += 1;
                     self.victim[link.slot / 2] = 1 - (link.slot & 1);
@@ -333,11 +365,17 @@ impl BlockCache {
         }
         let set = (pc as usize ^ (pc as usize >> 11)) & (SLOTS / 2 - 1);
         let base = set * 2;
-        let hit =
-            (base..base + 2).find(|&i| self.blocks[i].as_ref().is_some_and(|b| b.start == pc));
+        let hit = (base..base + 2).find(|&i| {
+            self.blocks[i]
+                .as_ref()
+                .is_some_and(|b| b.start == pc && b.code == code)
+        });
         let slot = hit.unwrap_or(base + self.victim[set]);
-        if !self.blocks[slot].as_ref().is_some_and(|b| b.valid(bus, pc)) {
-            let mut b = DecodedBlock::decode(bus, pc, &self.imports)?;
+        if !self.blocks[slot]
+            .as_ref()
+            .is_some_and(|b| b.valid(bus, pc, code))
+        {
+            let mut b = DecodedBlock::decode(bus, pc, code, &self.imports)?;
             self.decodes += 1;
             b.epoch = self.decodes;
             self.blocks[slot] = Some(b);
@@ -412,13 +450,14 @@ impl X86Cpu {
             if self.halted() {
                 return Ok((count, Exit::Idle));
             }
-            if self.eip == vektor_common::CALLBACK_RETURN {
+            let code = self.code_segment();
+            if self.eip == vektor_common::CALLBACK_RETURN && code.hle() {
                 return Ok((count, Exit::CallbackReturn));
             }
-            if (0x80000001..=0x80000176).contains(&self.eip) {
+            if (0x80000001..=0x80000176).contains(&self.eip) && code.hle() {
                 return Ok((count, Exit::Kernel(self.eip as u16)));
             }
-            let slot = match cache.resolve(bus, self.eip, last) {
+            let slot = match cache.resolve(bus, self.eip, code, last) {
                 Ok(slot) => slot,
                 Err(e) => {
                     self.handle_fault(e, bus)?;
@@ -507,7 +546,7 @@ impl X86Cpu {
                     _ => count == 0,
                 };
                 if take {
-                    next = b;
+                    next = self.near_target(b)?;
                 }
             }
             Op::Mov | Op::Lea | Op::Extend(..) => i.dst.write(b, self, bus, width)?,
@@ -546,6 +585,7 @@ impl X86Cpu {
                 }
             }
             Op::Call | Op::Import(_) => {
+                self.near_target(b)?;
                 self.push(next, width, bus)?;
                 next = b;
                 if let Op::Import(n) = i.op {
@@ -557,13 +597,13 @@ impl X86Cpu {
             Op::Return => {
                 let mut bytes = [0; 4];
                 bus.read_bytes(self.gpr[ESP], &mut bytes[..width.bytes()])?;
-                next = u32::from_le_bytes(bytes);
+                next = self.near_target(u32::from_le_bytes(bytes))?;
                 self.gpr[ESP] = self.gpr[ESP].wrapping_add(width.bytes() as u32 + b);
             }
-            Op::Jump => next = b,
+            Op::Jump => next = self.near_target(b)?,
             Op::Branch(cc) => {
                 if self.flags.condition(cc) {
-                    next = b
+                    next = self.near_target(b)?
                 }
             }
             Op::Multiply(factor) => {

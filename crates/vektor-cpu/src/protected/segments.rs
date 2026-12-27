@@ -80,3 +80,23 @@ impl X86Cpu {
         Ok(offset.wrapping_add(self.segment_base(i)))
     }
 }
+
+impl X86Cpu {
+    #[inline]
+    pub(crate) fn code_segment(&self) -> crate::CodeSegment {
+        let bound = self.system.bounds[1];
+        crate::CodeSegment {
+            base: self.system.bases[1],
+            limit: bound.limit,
+            short: bound.rights & 0x400000 == 0,
+        }
+    }
+    #[inline]
+    pub(crate) fn near_target(&self, offset: u32) -> GuestResult<u32> {
+        if offset > self.system.bounds[1].limit {
+            Err(Fault::Protection(0))
+        } else {
+            Ok(offset)
+        }
+    }
+}
