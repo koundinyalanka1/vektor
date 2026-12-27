@@ -1,6 +1,7 @@
 //! Protected-mode privilege changes, interrupt stack selection and I/O checks.
 use super::*;
 mod task;
+mod v86;
 use task::Transfer;
 
 pub(super) fn pair(bus: &impl Bus, address: u32) -> GuestResult<[u32; 2]> {
@@ -32,7 +33,11 @@ impl Descriptor {
 }
 impl X86Cpu {
     pub(super) fn cpl(&self) -> u16 {
-        self.system.selectors[1] & 3
+        if self.flags.virtual_mode() {
+            3
+        } else {
+            self.system.selectors[1] & 3
+        }
     }
     pub(super) fn effective_selector(&self, sel: u16) -> u16 {
         (sel & !3) | (sel & 3).max(self.cpl())
@@ -107,7 +112,7 @@ impl X86Cpu {
             }))
     }
     pub(super) fn check_io(&mut self, bus: &impl Bus, port: u16, width: Width) -> GuestResult<()> {
-        if self.cpl() <= self.iopl() {
+        if !self.flags.virtual_mode() && self.cpl() <= self.iopl() {
             return Ok(());
         }
         let deny = Fault::Protection(0);
@@ -212,6 +217,16 @@ impl X86Cpu {
         call: bool,
         resume: u32,
     ) -> GuestResult<u32> {
+        if self.flags.virtual_mode() {
+            if pc > 65535 {
+                return Err(Fault::Protection(0));
+            }
+            if call {
+                self.save_frame(bus, width, &[resume, u32::from(self.system.selectors[1])])?;
+            }
+            self.paragraph(1, sel);
+            return Ok(pc);
+        }
         let ret = call.then_some(resume);
         let table = if sel & 4 != 0 {
             Some(self.system.ldt)
@@ -353,6 +368,10 @@ impl X86Cpu {
         if target > d.limit {
             return Err(Fault::Protection(0));
         }
+        let vm = self.flags.virtual_mode();
+        if vm && (level != 0 || w != Dword) {
+            return Err(fault(cs, 13));
+        }
         let switch = level < self.cpl();
         let old_sp = self.gpr[ESP];
         let flags = self.flags.materialize();
@@ -363,8 +382,18 @@ impl X86Cpu {
             flags,
             old_sp,
             u32::from(self.system.selectors[2]),
+            u32::from(self.system.selectors[0]),
+            u32::from(self.system.selectors[3]),
+            u32::from(self.system.selectors[4]),
+            u32::from(self.system.selectors[5]),
         ];
-        let slots = &frame[usize::from(error.is_none())..if switch { 6 } else { 4 }];
+        let slots = &frame[usize::from(error.is_none())..if vm {
+            10
+        } else if switch {
+            6
+        } else {
+            4
+        }];
         if switch {
             let stack = self.task_stack(bus, level)?;
             self.switch_frame(bus, level, stack, w, slots)?;
@@ -373,6 +402,12 @@ impl X86Cpu {
         }
         self.install(1, (cs & !3) | level, d.base);
         self.system.bounds[1] = d.into();
+        if vm {
+            for i in [0, 3, 4, 5] {
+                self.install(i, 0, 0);
+            }
+            self.flags.load_virtual(flags & !0x20000);
+        }
         self.flags.load_flags(
             flags & !(0x4100 | if kind & 1 == 0 { 512 } else { 0 }),
             Dword,
@@ -399,6 +434,30 @@ impl X86Cpu {
         let sp = self.gpr[ESP];
         let n = w.bytes() as u32;
         let (pc, cs) = self.return_pair(bus, sp, w)?;
+        let word = if flags {
+            word_at(
+                bus,
+                self.stack_address(self.stack_adjust(sp, 2 * n), w.bytes(), false)?,
+                w,
+            )?
+        } else {
+            0
+        };
+        let cursor = self.stack_adjust(sp, (2 + u32::from(flags)) * n + u32::from(pop));
+        if self.flags.virtual_mode() {
+            if pc > 65535 {
+                return Err(Fault::Protection(0));
+            }
+            if flags {
+                self.pop_flags_word(word, w, true)?;
+            }
+            self.paragraph(1, cs);
+            self.gpr[ESP] = cursor;
+            return Ok(pc);
+        }
+        if word & 0x20000 != 0 && self.cpl() == 0 {
+            return self.v86_frame(bus, pc, cs, word);
+        }
         let level = cs & 3;
         let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
         if level < self.cpl()
@@ -417,19 +476,6 @@ impl X86Cpu {
         if pc > d.limit {
             return Err(Fault::Protection(0));
         }
-        let word = if flags {
-            word_at(
-                bus,
-                self.stack_address(self.stack_adjust(sp, 2 * n), w.bytes(), false)?,
-                w,
-            )?
-        } else {
-            0
-        };
-        if word & 0x20000 != 0 {
-            return Err(Fault::Unsupported("virtual-8086 IRET"));
-        }
-        let cursor = self.stack_adjust(sp, (2 + u32::from(flags)) * n + u32::from(pop));
         let outer = level > self.cpl();
         let mut clear = [false; 6];
         let (mut new_sp, stack) = if outer {
@@ -443,6 +489,9 @@ impl X86Cpu {
             (cursor, None)
         };
         if flags {
+            if w == Dword && self.cpl() == 0 {
+                self.flags.load_virtual(word);
+            }
             self.restore_flags(word, w);
             self.flags.set_resume(w == Dword && word & 0x10000 != 0);
         }

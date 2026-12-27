@@ -1261,3 +1261,105 @@ fn nested_286_task_uses_word_slots_without_overwriting_adjacent_data() {
     assert_eq!(&m.0[318..324], &[67, 0, 2, 2, 0x79, 0x56]);
     assert_eq!(&m.0[348..408], &[0x5a; 60]);
 }
+
+fn virtual_guest(code: &[u8], flags: u32, vme: bool) -> (X86Cpu, Flat, BlockCache) {
+    let (mut c, mut m, mut cache) = hardware_tasks(&[
+        0x0f, 1, 0x1d, 108, 0, 0, 0, // LIDT
+        0x0f, 0x22, 0xe0, // MOV CR4,EAX
+        0xcf, // IRETD
+    ]);
+    c.gpr[EAX] = 0x600 | u32::from(vme);
+    c.gpr[ESP] = 464;
+    m.write_bytes(108, &[127, 0, 48, 1, 0, 0]).unwrap();
+    m.write32(196, 464).unwrap();
+    m.write32(200, 16).unwrap();
+    m.write_bytes(294, &104u16.to_le_bytes()).unwrap();
+    m.write_bytes(
+        464,
+        [0u32, 4, flags | 0x20002, 64, 16, 17, 18, 19, 20]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+    )
+    .unwrap();
+    for vector in [3, 6, 13] {
+        m.write32(304 + vector * 8, 0x80050).unwrap();
+        m.write32(308 + vector * 8, 0xee00).unwrap();
+    }
+    m.write_bytes(64, code).unwrap();
+    m.write_bytes(80, &[0xcf]).unwrap();
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.fs_base), (0, 64, 304));
+    (c, m, cache)
+}
+
+#[test]
+fn virtual_interrupt_roundtrip_preserves_paragraphs_across_kernel_stack_switch() {
+    let (mut c, mut m, mut cache) = virtual_guest(
+        &[0xcc, 0xb8, 0xcd, 0xab, 0xa3, 2, 0, 0x8e, 0xd9, 0xa3, 6, 0],
+        0x3200,
+        false,
+    );
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.fs_base), (80, 428, 0));
+    for (i, n) in [1, 4, 0x23202, 64, 16, 17, 18, 19, 20]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(m.read32(428 + 4 * i as u32), Ok(n));
+    }
+    c.run(&mut m, &mut cache, 5).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.fs_base), (12, 64, 304));
+    assert_eq!(&m.0[290..292], &[0xcd, 0xab]);
+    assert_eq!(&m.0[6..8], &[0xcd, 0xab]); // DS=0 remains valid
+}
+
+#[test]
+fn virtual_interrupt_extensions_redirect_int_and_virtualize_the_interrupt_flag() {
+    let (mut c, mut m, mut cache) =
+        virtual_guest(&[0xfb, 0xcd, 8, 0x9c, 0x59, 0xfa, 0x9c, 0x5b], 0, true);
+    m.write32(32, 0x60000).unwrap();
+    m.write_bytes(96, &[0xcf]).unwrap();
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (0, 58));
+    assert_eq!(&m.0[314..320], &[3, 0, 4, 0, 2, 0x32]);
+    assert_eq!(c.flags.materialize() & 0x80200, 0);
+    c.run(&mut m, &mut cache, 6).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (8, 64));
+    assert_eq!((c.gpr[1], c.gpr[3]), (0x3202, 0x3002));
+}
+
+#[test]
+fn virtual_privilege_checks_apply_even_with_zero_cs_rpl() {
+    for (code, vme, flags) in [
+        (&[0xfa][..], false, 0),
+        (&[0xfb], true, 1 << 20),
+        (&[0xcd, 8], true, 0),
+        (&[0x66, 0x9c], true, 0),
+        (&[0xe4, 0], false, 0x3000),
+        (&[0xf4], false, 0x3000),
+    ] {
+        let (mut c, mut m, mut cache) = virtual_guest(code, flags, vme);
+        m.write_bytes(265, &[1]).unwrap();
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!(
+            (c.eip, c.gpr[ESP], m.read32(424)),
+            (80, 424, Ok(0)),
+            "{code:x?}"
+        );
+        assert_eq!(m.read32(428), Ok(0));
+    }
+}
+#[test]
+fn task_jump_accepts_virtual_segments_outside_the_gdt() {
+    let (mut c, mut m, mut cache) = hardware_tasks(&[0xea, 0, 0, 0, 0, 32, 0]);
+    for (off, n) in [(32, 0), (36, 0x23202), (76, 4), (80, 0), (84, 0), (88, 10)] {
+        m.write32(304 + off, n).unwrap();
+    }
+    m.write_bytes(64, &[0x9a, 0, 0, 5, 0, 0x40]).unwrap();
+    m.write_bytes(80, &[0xcb]).unwrap();
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!(
+        (c.eip, c.gpr[EAX], c.gpr[ESP], c.fs_base),
+        (6, 0x11223345, 448, 160)
+    );
+}

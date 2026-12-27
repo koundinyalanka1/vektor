@@ -129,8 +129,18 @@ impl LazyFlags {
     pub(crate) fn set_resume(&mut self, on: bool) {
         self.bits = (self.bits & !0x10000) | (u32::from(on) << 16);
     }
+    pub(crate) fn virtual_mode(&self) -> bool {
+        self.bits & (1 << 17) != 0
+    }
+    pub(crate) fn set_virtual_if(&mut self, on: bool) {
+        self.bits = (self.bits & !(1 << 19)) | (u32::from(on) << 19);
+    }
+    pub(crate) fn load_virtual(&mut self, value: u32) {
+        const MASK: u32 = (1 << 17) | (1 << 19) | (1 << 20);
+        self.bits = (self.bits & !MASK) | (value & MASK);
+    }
     pub(crate) fn load_flags(&mut self, value: u32, width: super::Width) {
-        // Flat kernel execution. Keep reserved bits fixed and leave VM/RF unchanged.
+        // Preserve VM, VIF, VIP and RF. Privileged instructions update those separately.
         let mask = 0x0024_7fd5 & width.mask();
         self.bits = (self.materialize() & !mask) | (value & mask) | 2;
     }

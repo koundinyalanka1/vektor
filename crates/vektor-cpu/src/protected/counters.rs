@@ -62,7 +62,7 @@ impl Counters {
 }
 impl X86Cpu {
     pub(super) fn rdpmc(&mut self) -> GuestResult<()> {
-        if self.system.selectors[1] & 3 != 0 && self.system.cr[4] & (1 << 8) == 0 {
+        if self.cpl() != 0 && self.system.cr[4] & (1 << 8) == 0 {
             return Err(Fault::Protection(0));
         }
         let v = *self
@@ -76,7 +76,7 @@ impl X86Cpu {
         Ok(())
     }
     pub(crate) fn read_timestamp(&self) -> GuestResult<u64> {
-        if self.system.selectors[1] & 3 != 0 && self.system.cr[4] & 4 != 0 {
+        if self.cpl() != 0 && self.system.cr[4] & 4 != 0 {
             return Err(Fault::Protection(0));
         }
         Ok(self.timestamp())
@@ -111,11 +111,7 @@ impl X86Cpu {
                 | Op::Return
                 | Op::System(SysOp::Far(_) | SysOp::Return { .. })
         );
-        let mode = if self.system.selectors[1] & 3 == 0 {
-            1 << 17
-        } else {
-            1 << 16
-        };
+        let mode = if self.cpl() == 0 { 1 << 17 } else { 1 << 16 };
         let c = &mut self.system.counters;
         for i in 0..2 {
             let s = c.selectors[i];

@@ -419,7 +419,7 @@ impl X86Cpu {
                 Source::Reg(4).write(value, self, bus, Width::Byte)?;
             }
             PushFlags => {
-                let value = self.flags.materialize() & !0x30000;
+                let value = self.push_flags_word(width)?;
                 self.push(value, width, bus)?;
             }
             PopFlags => {
@@ -428,8 +428,8 @@ impl X86Cpu {
                     self.stack_address(self.gpr[ESP], width.bytes(), false)?,
                     &mut data[..width.bytes()],
                 )?;
+                self.pop_flags_word(u32::from_le_bytes(data), width, false)?;
                 self.gpr[ESP] = self.stack_adjust(self.gpr[ESP], width.bytes() as u32);
-                self.restore_flags(u32::from_le_bytes(data), width);
             }
             PushAll | PopAll => self.stack_registers(bus, width, matches!(op, PushAll))?,
         }

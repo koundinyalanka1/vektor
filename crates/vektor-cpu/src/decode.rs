@@ -217,7 +217,7 @@ pub(super) fn decode(
                 0
             },
         }),
-        0xf1 => Op::System(SysOp::Interrupt(1, false, false)), // ICEBP
+        0xf1 => Op::System(SysOp::Interrupt(1, false, false, false)), // ICEBP
         0xcc..=0xce => Op::System(SysOp::Interrupt(
             match opcode {
                 0xcc => 3,
@@ -226,6 +226,7 @@ pub(super) fn decode(
             },
             opcode == 0xce,
             true,
+            opcode == 0xcd,
         )),
         0xfa | 0xfb => Op::System(SysOp::Enable(opcode == 0xfb)),
         0xf4 => Op::System(SysOp::Halt),

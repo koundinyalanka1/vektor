@@ -80,9 +80,6 @@ impl Incoming {
 
     fn prepare(&self, cpu: &mut X86Cpu, bus: &mut impl Bus, mode: Transfer) -> GuestResult<()> {
         let flags = self.word(36);
-        if flags & (1 << 17) != 0 {
-            return Err(Fault::Unsupported("virtual-8086 task"));
-        }
         cpu.system.task_trap = self.bytes[100] & 1 != 0;
         let cr3 = self.word(28);
         cpu.system.cr[3] = if cpu.system.cr[4] & 32 != 0 {
@@ -114,6 +111,19 @@ impl Incoming {
         };
         cpu.system.ldtr = ldtr;
         let selectors: [u16; 6] = std::array::from_fn(|i| self.word(72 + i * 4) as u16);
+        cpu.gpr = std::array::from_fn(|i| self.word(40 + 4 * i));
+        cpu.eip = self.word(32);
+        let flags = if mode == Transfer::Call {
+            flags | NT
+        } else {
+            flags
+        };
+        if flags & (1 << 17) != 0 {
+            return cpu
+                .enter_v86(cpu.eip, flags, cpu.gpr[ESP], selectors)
+                .map(|_| ());
+        }
+        cpu.flags.load_virtual(flags);
         let cs = selectors[1];
         let level = cs & 3;
         let code = cpu.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 10))?;
@@ -129,7 +139,6 @@ impl Incoming {
         if !code.present() {
             return Err(fault(cs, 11));
         }
-        cpu.eip = self.word(32);
         if cpu.eip > code.limit {
             return Err(Fault::Protection(0));
         }
@@ -152,15 +161,7 @@ impl Incoming {
             cpu.system.bounds[i] = d.into();
         }
         cpu.system.shadow = 0;
-        cpu.gpr = std::array::from_fn(|i| self.word(40 + 4 * i));
-        cpu.flags.load_flags(
-            if mode == Transfer::Call {
-                flags | NT
-            } else {
-                flags
-            },
-            Dword,
-        );
+        cpu.flags.load_flags(flags, Dword);
         cpu.flags.set_resume(flags & RF != 0);
         Ok(())
     }

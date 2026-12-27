@@ -41,7 +41,7 @@ pub(super) enum SysOp {
     Arpl,
     Bound,
     Enable(bool),
-    Interrupt(u8, bool, bool),
+    Interrupt(u8, bool, bool, bool),
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -264,6 +264,10 @@ impl X86Cpu {
         }
     }
     fn load_segment(&mut self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<()> {
+        if self.flags.virtual_mode() {
+            self.paragraph(s, sel);
+            return Ok(());
+        }
         let d = self.segment(bus, s, sel)?;
         self.install(s, sel, d.base);
         self.system.bounds[s as usize] = d.into();
@@ -408,7 +412,7 @@ impl X86Cpu {
                 // Coppermine predates the instruction-fetch error bit.
                 let present = u32::from(bus.page_present(va));
                 let write = u32::from(matches!(e, Fault::Write(_)));
-                let user = u32::from(self.system.selectors[1] & 3 == 3);
+                let user = u32::from(self.cpl() == 3);
                 error = Some(present | write << 1 | user << 2);
                 14
             }
@@ -445,7 +449,15 @@ impl X86Cpu {
         bus: &mut impl Bus,
         next: &mut u32,
     ) -> GuestResult<()> {
-        if self.system.selectors[1] & 3 != 0
+        if self.flags.virtual_mode()
+            && matches!(op, SysOp::Arpl | SysOp::Inspect(_) | SysOp::Group(0..=5))
+        {
+            return Err(Fault::Instruction {
+                eip: self.eip,
+                opcode: if matches!(op, SysOp::Arpl) { 0x63 } else { 15 },
+            });
+        }
+        if self.cpl() != 0
             && matches!(
                 op,
                 SysOp::Halt
@@ -566,6 +578,7 @@ impl X86Cpu {
                 *next = if enter { pc } else { self.gpr[2] };
                 if enter {
                     let flags = self.flags.materialize();
+                    self.flags.load_virtual(flags & !0x20000);
                     self.flags.load_flags(flags & !0x200, Dword);
                 }
             }
@@ -647,13 +660,15 @@ impl X86Cpu {
                 };
                 *next = self.far_transfer(bus, sel, pc, w, call, *next)?;
             }
-            SysOp::Return { flags: true, .. } if self.flags.materialize() & 0x4000 != 0 => {
+            SysOp::Return { flags: true, .. }
+                if !self.flags.virtual_mode() && self.flags.materialize() & 0x4000 != 0 =>
+            {
                 *next = self.return_task(bus, *next)?;
             }
             SysOp::Return { flags, pop } => *next = self.return_far(bus, w, flags, pop)?,
             SysOp::Enable(set) => {
                 if self.cpl() > self.iopl() {
-                    return Err(Fault::Protection(0));
+                    return self.virtual_enable(set);
                 }
                 if set && !self.flags.interrupts() {
                     self.system.shadow = 2
@@ -662,7 +677,13 @@ impl X86Cpu {
                 self.flags
                     .load_flags((f & !512) | (u32::from(set) << 9), Dword);
             }
-            SysOp::Interrupt(vector, conditional, software) => {
+            SysOp::Interrupt(vector, conditional, software, immediate) => {
+                if immediate {
+                    if let Some(pc) = self.v86_int(bus, vector, *next)? {
+                        *next = pc;
+                        return Ok(());
+                    }
+                }
                 if !conditional || self.flags.condition(0) {
                     *next = self.gate(bus, vector, *next, None, software)?;
                 }
