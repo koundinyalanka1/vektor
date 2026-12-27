@@ -117,6 +117,18 @@ fn yuv(y: u8, u: u8, v: u8) -> Pixel {
     ]
 }
 
+vektor_common::state_fields!(TextureState {
+    offset,
+    format,
+    address,
+    control,
+    pitch,
+    filter,
+    rect,
+    palette,
+    program
+});
+
 impl TextureState {
     pub fn snapshot(
         &self,

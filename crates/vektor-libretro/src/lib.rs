@@ -421,15 +421,61 @@ extern "C" fn retro_load_game_special(_: u32, _: *const Game, _: usize) -> bool 
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_serialize_size() -> usize {
-    0
+    guard(|f| f.session.as_ref().map_or(0, |s| s.machine.state_capacity()))
 }
 #[unsafe(no_mangle)]
-extern "C" fn retro_serialize(_: *mut c_void, _: usize) -> bool {
-    false
+extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
+    guard(|f| {
+        let Some(s) = &f.session else {
+            return false;
+        };
+        if data.is_null() || size != s.machine.state_capacity() {
+            return false;
+        }
+        match s.machine.save_state() {
+            Ok(bytes) => {
+                // SAFETY: The ABI supplies a writable allocation of size bytes.
+                // Initialize all padding so state comparisons are deterministic.
+                unsafe {
+                    let dst = data.cast::<u8>();
+                    dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    dst.add(bytes.len()).write_bytes(0, size - bytes.len());
+                }
+                true
+            }
+            Err(e) => {
+                f.message(3, &format!("save state failed: {e}"));
+                false
+            }
+        }
+    })
 }
 #[unsafe(no_mangle)]
-extern "C" fn retro_unserialize(_: *const c_void, _: usize) -> bool {
-    false
+extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
+    guard(|f| {
+        let Some(session) = &mut f.session else {
+            return false;
+        };
+        if data.is_null() || size == 0 || size > session.machine.state_capacity() {
+            return false;
+        }
+        // SAFETY: The frontend keeps the supplied byte buffer readable and
+        // separate from live system RAM for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
+        let previous = session.machine.frames();
+        if let Err(e) = session.machine.load_state(bytes) {
+            f.message(3, &format!("load state failed: {e}"));
+            return false;
+        }
+        session.pending.clear();
+        let restored = session.machine.frames();
+        f.stop_motors();
+        f.message(
+            0,
+            &format!("restored frame {restored} over frame {previous}"),
+        );
+        true
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_cheat_reset() {}
@@ -540,6 +586,21 @@ mod tests {
         assert_eq!(retro_get_memory_size(SYSTEM_RAM), 64 << 20);
         retro_run();
         assert!(BUTTON.load(SeqCst));
+        let len = retro_serialize_size();
+        assert!(len > (64 << 20));
+        assert!(!retro_serialize(null_mut(), len));
+        assert!(!retro_unserialize(null(), len));
+        let mut bytes = vec![0xa5u8; len];
+        assert!(!retro_serialize(bytes.as_mut_ptr().cast(), len - 1));
+        assert!(retro_serialize(bytes.as_mut_ptr().cast(), len));
+        assert_eq!(bytes.last(), Some(&0));
+        retro_reset();
+        assert!(retro_unserialize(bytes.as_ptr().cast(), len));
+        assert_eq!(retro_get_memory_data(SYSTEM_RAM), ptr);
+        assert_eq!(guard(|f| f.session.as_ref().unwrap().machine.frames()), 1);
+        bytes[40] ^= 1;
+        assert!(!retro_unserialize(bytes.as_ptr().cast(), len));
+        assert_eq!(guard(|f| f.session.as_ref().unwrap().machine.frames()), 1);
         let vibrate = || guard(|f| f.set_motors([[456, 123], [0; 2], [0; 2], [0; 2]]));
         let levels = || MOTORS.each_ref().map(|m| m.load(SeqCst));
         vibrate();

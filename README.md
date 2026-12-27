@@ -6,7 +6,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. MCPX voice programming, CPU interrupt delivery, programmable shaders, hardware acceleration and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. Save states work in the CLI and Libretro. MCPX voice programming, CPU interrupt delivery, complete programmable shaders and hardware acceleration remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 
@@ -74,6 +74,17 @@ cargo run --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 379
 ```sh
 target/release/vektor target/dusk/dusk.xiso --frames 180 --save-dir target/saves --expect-video 99ff346aa6b1c32f
 ```
+
+### Save and resume
+
+Use RetroArch’s **Save State** and **Load State** with the current `vektor_libretro.info` installed. In the CLI, use a new `.vks` filename and the same guest executable and RAM setting for both runs. The second command advances 44 additional frames.
+
+```sh
+./vektor prism.xiso --frames 1 --save-state prism.vks
+./vektor prism.xiso --load-state prism.vks --frames 44 --expect-video 15ac8cd8cb85e13c
+```
+
+The CLI uses the core’s raw state format. RetroArch wraps the data in its own container. A state may contain guest memory, input and cached save files. Keep it private and load only trusted files. Restore leaves existing files on disk in place. Later guest writes can update them. The current Libretro buffer costs 112 MiB with retail RAM or 176 MiB with debug RAM, before frontend compression. Disable rewind on memory-constrained devices. [Format and limitations](docs/states.md)
 
 ## Use RetroArch
 

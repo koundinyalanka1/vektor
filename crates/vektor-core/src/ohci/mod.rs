@@ -78,6 +78,42 @@ pub(super) struct Ohci {
     frame: u16,
     next_frame: u64,
 }
+vektor_common::state_fields!(
+    Port {
+        status,
+        resetting,
+        pad
+    },
+    |p| p.resetting <= 10
+);
+vektor_common::state_fields!(
+    Ohci {
+        ports,
+        control,
+        command,
+        status,
+        enabled,
+        hcca,
+        control_head,
+        control_current,
+        bulk_head,
+        bulk_current,
+        done,
+        delay,
+        interval,
+        period_start,
+        threshold,
+        frame,
+        next_frame
+    },
+    |o| o.delay <= 7
+);
+impl Ohci {
+    pub(super) fn aligned_with(&self, now: u64) -> bool {
+        self.next_frame == now / FRAME * FRAME + FRAME
+    }
+}
+
 impl Default for Ohci {
     fn default() -> Self {
         Self {

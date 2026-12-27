@@ -10,3 +10,6 @@
 *.bin
 *.qcow2
 *.ppm
+*.vks
+*.state
+*.state.auto

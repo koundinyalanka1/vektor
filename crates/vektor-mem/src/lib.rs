@@ -48,6 +48,51 @@ impl XboxMemory {
         }
         mem
     }
+    /// Sparse physical pages plus user alias permissions. The kernel alias
+    /// is invariant. Mapping and page epochs restart with the empty CPU cache.
+    pub fn save_pages(&self, out: &mut Vec<u8>) {
+        for (i, page) in self.ram.chunks_exact(PAGE).enumerate() {
+            let mut code = u8::from(self.read_table[i] != UNMAPPED)
+                | (u8::from(self.write_table[i] != UNMAPPED) << 1)
+                | (u8::from(self.exec_table[i] != UNMAPPED) << 2);
+            if page.iter().any(|&x| x != 0) {
+                code |= 128;
+            }
+            out.push(code);
+            if code & 128 != 0 {
+                out.extend_from_slice(page);
+            }
+        }
+    }
+    pub fn restore_pages(
+        size: RamSize,
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use vektor_common::snapshot::StateError;
+        let mut mem = Self::new(size);
+        for i in 0..mem.generations.len() {
+            let code = input.read::<u8>()?;
+            if !matches!(code & 127, 0 | 1 | 3 | 5 | 7) || i == 0 && code & 127 != 0 {
+                return Err(StateError::Corrupt);
+            }
+            if code & 1 != 0 {
+                mem.map_user_page(
+                    (i * PAGE) as u32,
+                    Some(Permissions {
+                        write: code & 2 != 0,
+                        execute: code & 4 != 0,
+                    }),
+                    false,
+                )
+                .map_err(|_| StateError::Corrupt)?;
+            }
+            if code & 128 != 0 {
+                mem.ram[i * PAGE..(i + 1) * PAGE].copy_from_slice(input.take(PAGE)?);
+            }
+        }
+        Ok(mem)
+    }
+
     pub fn ram(&self) -> &[u8] {
         &self.ram
     }

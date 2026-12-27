@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use vektor_core::{XboxCore, prism, probe};
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
        [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
 
@@ -56,6 +57,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut frames = 1u64;
     let mut output = None;
     let mut save = None;
+    let mut load_state = None;
+    let mut save_state = None;
     let mut ram = RamSize::Retail;
     let mut pads = [Pad::default(); 4];
     let mut builtin = None;
@@ -84,6 +87,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("RAM must be 64 or 128".into()),
                 }
             }
+            "--save-state" => save_state = Some(PathBuf::from(value()?)),
+            "--load-state" => load_state = Some(PathBuf::from(value()?)),
             "--save-dir" => save = Some(PathBuf::from(value()?)),
             "--output" => output = Some(PathBuf::from(value()?)),
             "--buttons" => {
@@ -131,6 +136,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
+    if let Some(path) = load_state {
+        let mut data = Vec::new();
+        File::open(path)?
+            .take(core.state_capacity() as u64 + 1)
+            .read_to_end(&mut data)?;
+        core.load_state(&data)?;
+    }
     if trace {
         core.enable_kernel_trace()
     }
@@ -199,6 +211,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (words, triangles) = core.gpu_work();
     if words != 0 {
         println!("dma_words={words} triangles={triangles}");
+    }
+    if let Some(dest) = save_state {
+        let state = core.save_state()?;
+        File::create_new(dest)?.write_all(&state)?;
+        println!("state_bytes={}", state.len());
     }
     if let Some(dest) = output {
         let mut file = io::BufWriter::new(File::create_new(dest)?);

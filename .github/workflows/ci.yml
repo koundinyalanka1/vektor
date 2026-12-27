@@ -36,6 +36,10 @@ jobs:
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-prism target/prism.xiso
       - name: Render, time and verify a complete Prism loop
         run: cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 181 --profile --expect-video 8c2ddd779d23f6fd
+      - name: Save the first Prism frame and resume in a new process
+        run: |
+          cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 1 --save-state target/test.vks
+          cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --load-state target/test.vks --frames 44 --expect-video 15ac8cd8cb85e13c
       - name: Collect desktop core, runner and test disc
         shell: bash
         run: |

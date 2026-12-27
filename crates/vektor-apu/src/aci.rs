@@ -31,6 +31,30 @@ pub struct Aci {
     hold: [i16; 2],
 }
 
+vektor_common::state_fields!(
+    Block {
+        pointer,
+        remaining,
+        interrupt,
+        repeat_last
+    },
+    |b| b.remaining % 2 == 0
+);
+vektor_common::state_fields!(
+    Aci {
+        table,
+        current,
+        last,
+        status,
+        control,
+        global,
+        block,
+        exhausted,
+        hold
+    },
+    |s| s.current < 32 && s.last < 32
+);
+
 impl Default for Aci {
     fn default() -> Self {
         Self {

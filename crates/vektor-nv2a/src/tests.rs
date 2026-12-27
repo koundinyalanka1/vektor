@@ -398,3 +398,23 @@ fn culling_preserves_winding_and_ignores_points() {
         }
     }
 }
+
+#[test]
+fn checkpoint_inside_inline_vertex_preserves_method_and_draw_state() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = array_setup(&mut mem);
+    let data = vertex_data();
+    stream.extend([method(0x17fc, 1), 8, method(0x1818, 16) | (1 << 30)]);
+    stream.extend(&data[..6]);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    let mut state = vec![];
+    gpu.encode(&mut state);
+    let mut restored: Nv2aState = Decoder::new(&state).read().unwrap();
+    assert_eq!(restored.fifo.pending, 10);
+    let mut rest = data[6..].to_vec();
+    rest.extend([method(0x17fc, 1), 0]);
+    send(&mut restored, &mut mem, &rest).unwrap();
+    assert_eq!(restored.triangles(), 2);
+    assert_eq!(mem.ram()[0x2000..0x2004], [32, 0, 223, 255]);
+}

@@ -32,6 +32,7 @@ impl Extent {
         Ok(data)
     }
 }
+#[derive(Clone, Copy)]
 struct Volume {
     root: Extent,
     base: u64,
@@ -181,6 +182,13 @@ impl Asset {
     }
 }
 impl Media {
+    /// Restore streams only within a mount selected by the host.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(match &self.0 {
+            Source::Folder(path) => Source::Folder(path.clone()),
+            Source::Disc(file, volume) => Source::Disc(file.try_clone()?, *volume),
+        }))
+    }
     pub fn load(path: &Path) -> io::Result<(Vec<u8>, Self)> {
         let path = path.canonicalize()?;
         let path = if path.is_dir() {

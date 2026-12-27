@@ -176,6 +176,66 @@ impl Mixer {
     }
 }
 
+impl vektor_common::snapshot::Snapshot for Mixer {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.voices.len() as u32).encode(out);
+        for v in &self.voices {
+            (v.channels as u8).encode(out);
+            v.rate.encode(out);
+            v.gains.encode(out);
+            v.phase.encode(out);
+            v.repeat
+                .as_ref()
+                .map(|r| [r.start as u32, r.end as u32])
+                .encode(out);
+            (v.samples.len() as u32).encode(out);
+            for sample in &v.samples {
+                sample.encode(out);
+            }
+        }
+    }
+    fn decode(
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use vektor_common::snapshot::StateError;
+        let mut voices = Vec::new();
+        for _ in 0..input.count(256)? {
+            let channels = usize::from(input.read::<u8>()?);
+            let rate = input.read()?;
+            let gains = input.read()?;
+            let phase = input.read()?;
+            let repeat = input.read::<Option<[u32; 2]>>()?;
+            let count = input.count(16 * 1024 * 1024)?;
+            if !(1..=2).contains(&channels) || count % channels != 0 {
+                return Err(StateError::Corrupt);
+            }
+            let samples = input
+                .take(count * 2)?
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            let mut voice =
+                Voice::new(samples, channels, rate, gains).map_err(|_| StateError::Corrupt)?;
+            if let Some([a, b]) = repeat {
+                voice = voice
+                    .with_loop(a as usize..b as usize)
+                    .map_err(|_| StateError::Corrupt)?;
+            }
+            voice.phase = phase;
+            if !voice.active()
+                || voice
+                    .repeat
+                    .as_ref()
+                    .is_some_and(|r| phase >= r.end as u64 * AUDIO_HZ as u64)
+            {
+                return Err(StateError::Corrupt);
+            }
+            voices.push(voice);
+        }
+        Ok(Self { voices })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

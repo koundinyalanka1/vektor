@@ -253,6 +253,12 @@ pub struct BlockCache {
     victim: Box<[usize]>,
 }
 impl BlockCache {
+    /// Keep the current executable's validated imports. Saved states never
+    /// supply decoded instructions, import targets or cached successor links.
+    pub fn cold(&self) -> Self {
+        Self::new(self.imports.clone())
+    }
+
     pub fn new(mut imports: Vec<(u32, u16)>) -> Self {
         imports.sort_unstable();
         Self {
@@ -326,6 +332,15 @@ pub struct X86Cpu {
     pub flags: LazyFlags,
     pub numeric: NumericState,
 }
+vektor_common::state_fields!(X86Cpu {
+    eip,
+    tsc,
+    fs_base,
+    gpr,
+    flags,
+    numeric
+});
+
 impl X86Cpu {
     pub fn new(eip: u32, esp: u32) -> Self {
         let mut cpu = Self {

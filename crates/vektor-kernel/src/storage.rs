@@ -339,6 +339,116 @@ fn offset(mem: &XboxMemory, p: u32) -> Nt<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+impl Storage {
+    pub(super) fn save(&self, out: &mut Vec<u8>) {
+        use vektor_common::snapshot::{Snapshot, put_blob};
+        (self.cache.len() as u32).encode(out);
+        for (key, bytes) in &self.cache {
+            put_blob(out, key.as_bytes());
+            put_blob(out, bytes);
+        }
+        (self.files.len() as u32).encode(out);
+        for (handle, file) in &self.files {
+            handle.encode(out);
+            put_blob(out, file.key.as_bytes());
+            file.cursor.encode(out);
+            file.rights.encode(out);
+            file.share.encode(out);
+        }
+    }
+    pub(super) fn handles(&self) -> impl Iterator<Item = u32> + '_ {
+        self.files.keys().copied()
+    }
+    pub(super) fn restore(
+        &self,
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use vektor_common::snapshot::{
+            Decoder,
+            StateError::{Corrupt, Media},
+            StateResult,
+        };
+        fn key(input: &mut Decoder<'_>) -> StateResult<String> {
+            let name = std::str::from_utf8(input.blob(1024)?).map_err(|_| Corrupt)?;
+            let (drive, tail) = name.split_once('/').ok_or(Corrupt)?;
+            if !matches!(drive, "d" | "u" | "t" | "x" | "y" | "z")
+                || tail.split('/').count() > 32
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+                || !tail.split('/').all(valid_component)
+            {
+                return Err(Corrupt);
+            }
+            Ok(name.to_owned())
+        }
+        // Keep the trusted mount and title from the running machine. Never
+        // create host files, rename saves or publish cache contents on load.
+        let mut candidate = Self {
+            media: self
+                .media
+                .as_ref()
+                .map(|m| m.try_clone())
+                .transpose()
+                .map_err(|_| Media)?,
+            root: self.root.clone(),
+            title: self.title.clone(),
+            ..Self::default()
+        };
+        let mut remaining = MAX_CACHE;
+        for _ in 0..input.count(1024)? {
+            let name = key(input)?;
+            let bytes = input.blob(remaining.min(MAX_IO))?;
+            remaining -= bytes.len();
+            if name.starts_with("d/") || candidate.cache.insert(name, bytes.to_vec()).is_some() {
+                return Err(Corrupt);
+            }
+        }
+        for _ in 0..input.count(4096)? {
+            let handle = input.read()?;
+            let name = key(input)?;
+            let cursor = input.read()?;
+            let rights = input.read::<u32>()?;
+            let share = input.read::<u32>()?;
+            if rights > 3
+                || candidate.files.contains_key(&handle)
+                || candidate.files.values().any(|f| {
+                    f.key == name && ((f.rights & !share) != 0 || (rights & !f.share) != 0)
+                })
+            {
+                return Err(Corrupt);
+            }
+            let data = if let Some(tail) = name.strip_prefix("d/") {
+                if rights & 2 != 0 {
+                    return Err(Corrupt);
+                }
+                Data::Disc(
+                    candidate
+                        .media
+                        .as_mut()
+                        .ok_or(Media)?
+                        .open(&tail.split('/').collect::<Vec<_>>())
+                        .map_err(|_| Media)?,
+                )
+            } else {
+                if !candidate.cache.contains_key(&name) || cursor > MAX_IO as u64 {
+                    return Err(Corrupt);
+                }
+                Data::Save
+            };
+            candidate.files.insert(
+                handle,
+                OpenFile {
+                    data,
+                    key: name,
+                    cursor,
+                    rights,
+                    share,
+                },
+            );
+        }
+        Ok(candidate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +486,35 @@ mod tests {
             assert_eq!(Storage::key(&m, BASE).unwrap(), "d/art/test");
         }
     }
+    #[test]
+    fn restore_keeps_cursors_and_rejects_untrusted_paths() {
+        use vektor_common::snapshot::{Decoder, StateError};
+        let mut s = Storage::default();
+        s.cache.insert("u/file".into(), vec![1, 2, 3, 4]);
+        s.files.insert(
+            4,
+            OpenFile {
+                key: "u/file".into(),
+                data: Data::Save,
+                cursor: 2,
+                rights: 3,
+                share: 0,
+            },
+        );
+        let mut bytes = vec![];
+        s.save(&mut bytes);
+        let t = s.restore(&mut Decoder::new(&bytes)).unwrap();
+        assert_eq!(t.files[&4].cursor, 2);
+        assert_eq!(&t.cache["u/file"], &[1, 2, 3, 4]);
+        for name in [b"u/../x", b"u/COM1", b"u/x:/y", b"u/x//y", b"d/file"] {
+            bytes[8..14].copy_from_slice(name);
+            assert!(matches!(
+                s.restore(&mut Decoder::new(&bytes)),
+                Err(StateError::Corrupt)
+            ));
+        }
+    }
+
     #[test]
     fn rejected_buffers_preserve_cursor_and_data() {
         let mut m = XboxMemory::new(RamSize::Retail);

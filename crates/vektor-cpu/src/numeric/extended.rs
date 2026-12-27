@@ -6,6 +6,11 @@ pub(super) struct Extended {
     pub sign_exp: u16,
 }
 
+vektor_common::state_fields!(Extended {
+    significand,
+    sign_exp
+});
+
 const INTEGER: u64 = 1 << 63;
 const BIAS: i32 = 16383;
 impl Extended {

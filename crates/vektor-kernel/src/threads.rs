@@ -299,10 +299,192 @@ impl KernelState {
     }
 }
 
+vektor_common::state_fields!(Thread {
+    id,
+    priority,
+    irql,
+    cpu,
+    wake,
+    wait,
+    suspended
+});
+
+impl KernelState {
+    pub fn save(&self, out: &mut Vec<u8>) {
+        use vektor_common::snapshot::{Snapshot, put_blob};
+        self.cycles.encode(out);
+        self.memory.save(out);
+        self.objects.next.encode(out);
+        self.objects.tls_bytes.encode(out);
+        put_blob(out, &self.objects.template);
+        (self.objects.entries.len() as u32).encode(out);
+        for (handle, obj) in &self.objects.entries {
+            handle.encode(out);
+            match obj {
+                Object::Event { manual, set } => {
+                    out.push(0);
+                    manual.encode(out);
+                    set.encode(out);
+                }
+                Object::Thread { id, done } => {
+                    out.push(1);
+                    id.encode(out);
+                    done.encode(out);
+                }
+            }
+        }
+        (self.objects.allocations.len() as u32).encode(out);
+        for (id, (stack, fs)) in &self.objects.allocations {
+            id.encode(out);
+            stack.encode(out);
+            fs.encode(out);
+        }
+        (self.scheduler.queue.len() as u32).encode(out);
+        for t in &self.scheduler.queue {
+            t.encode(out);
+        }
+        self.storage.save(out);
+    }
+    pub fn restore(
+        &self,
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use std::collections::BTreeSet;
+        use vektor_common::snapshot::StateError::Corrupt;
+        let cycles = input.read()?;
+        let memory = self.memory.restore(input)?;
+        let next = input.read::<u32>()?;
+        let tls_bytes = input.read()?;
+        let template = input.blob(1024 * 1024)?.to_vec();
+        if next % 4 != 0 || tls_bytes != self.objects.tls_bytes || template != self.objects.template
+        {
+            return Err(Corrupt);
+        }
+        let mut objects = Objects {
+            next,
+            template,
+            tls_bytes,
+            ..Objects::default()
+        };
+        let valid = |h: u32| h != 0 && h % 4 == 0 && h <= next;
+        for _ in 0..input.count(4096)? {
+            let handle = input.read()?;
+            let object = match input.read::<u8>()? {
+                0 => Object::Event {
+                    manual: input.read()?,
+                    set: input.read()?,
+                },
+                1 => {
+                    let id = input.read()?;
+                    if id != handle {
+                        return Err(Corrupt);
+                    }
+                    Object::Thread {
+                        id,
+                        done: input.read()?,
+                    }
+                }
+                _ => return Err(Corrupt),
+            };
+            if !valid(handle) || objects.entries.insert(handle, object).is_some() {
+                return Err(Corrupt);
+            }
+        }
+        let mut private = BTreeSet::new();
+        for _ in 0..input.count(8192)? {
+            let handle = input.read()?;
+            let stack = input.read()?;
+            let fs = input.read()?;
+            if !valid(handle)
+                || !memory.private_at(stack)
+                || !memory.private_at(fs)
+                || !private.insert(stack)
+                || !private.insert(fs)
+                || objects.allocations.insert(handle, (stack, fs)).is_some()
+            {
+                return Err(Corrupt);
+            }
+        }
+        let mut scheduler = ThreadScheduler::default();
+        let mut live = BTreeSet::new();
+        for _ in 0..input.count(8193)? {
+            let t: Thread = input.read()?;
+            let fs = t.cpu.fs_base;
+            if !live.insert(t.id) || t.wait.is_some_and(|h| !objects.entries.contains_key(&h)) {
+                return Err(Corrupt);
+            }
+            if t.id == 1 {
+                if fs != 0 && (!memory.private_at(fs) || private.contains(&fs)) {
+                    return Err(Corrupt);
+                }
+            } else if !objects.allocations.get(&t.id).is_some_and(|a| a.1 == fs) {
+                return Err(Corrupt);
+            }
+            scheduler.enqueue(t);
+        }
+        for (h, obj) in &objects.entries {
+            if let Object::Thread { id, done } = obj {
+                if live.contains(id) == *done {
+                    return Err(Corrupt);
+                }
+            } else if objects.allocations.contains_key(h) {
+                return Err(Corrupt);
+            }
+        }
+        if objects.allocations.keys().any(|id| !live.contains(id)) {
+            return Err(Corrupt);
+        }
+        let storage = self.storage.restore(input)?;
+        if storage.count() + objects.entries.len() > 4096
+            || storage.handles().any(|h| {
+                !valid(h)
+                    || objects.entries.contains_key(&h)
+                    || objects.allocations.contains_key(&h)
+            })
+        {
+            return Err(Corrupt);
+        }
+        Ok(Self {
+            scheduler,
+            cycles,
+            storage,
+            objects,
+            memory,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vektor_common::RamSize;
+    #[test]
+    fn restore_blocked_thread_and_suspended_worker_in_original_order() {
+        use vektor_common::snapshot::Decoder;
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        let mut k = KernelState::boot(X86Cpu::default(), 0x10000, 0x40000);
+        k.prepare_main(&mut mem, None, 0x41000, 0x50000).unwrap();
+        k.spawn(
+            &mut mem,
+            &[KERNEL + 512, 0, 0x4000, 0, 0, 0x2345, 0, 1, 0, 0],
+        )
+        .unwrap();
+        let worker = mem.read_word(KERNEL + 512).unwrap();
+        let mut main = k.scheduler.next(0).unwrap();
+        main.wait = Some(worker);
+        main.wake = u64::MAX;
+        k.scheduler.enqueue(main);
+        let mut bytes = vec![];
+        k.save(&mut bytes);
+        let mut restored = k.restore(&mut Decoder::new(&bytes)).unwrap();
+        assert!(restored.scheduler.next(0).is_none());
+        let w = restored.scheduler.queue.pop_front().unwrap();
+        assert!(w.suspended);
+        assert_eq!(w.cpu.eip, 0x2345);
+        restored.terminate(worker);
+        assert_eq!(restored.scheduler.next(0).unwrap().id, 1);
+    }
+
     #[test]
     fn automatic_and_manual_events_and_timeout() {
         let mut ram = XboxMemory::new(RamSize::Retail);

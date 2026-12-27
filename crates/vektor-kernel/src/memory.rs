@@ -20,6 +20,7 @@ struct Region {
     kind: Kind,
 }
 pub(super) struct MemoryManager {
+    initial: (u32, u32),
     free: BTreeMap<u32, u32>,
     used: BTreeMap<u32, Region>,
 }
@@ -46,6 +47,7 @@ impl MemoryManager {
             }
         }
         Self {
+            initial: (start, limit),
             free,
             used: BTreeMap::new(),
         }
@@ -237,6 +239,77 @@ impl MemoryManager {
         mem.write_word(pbase, base).map_err(|_| ACCESS)?;
         mem.write_word(plen, size).map_err(|_| ACCESS)?;
         Ok(0)
+    }
+}
+
+impl MemoryManager {
+    pub(super) fn save(&self, out: &mut Vec<u8>) {
+        use vektor_common::snapshot::Snapshot;
+        (self.used.len() as u32).encode(out);
+        for (&base, r) in &self.used {
+            base.encode(out);
+            r.size.encode(out);
+            match &r.kind {
+                Kind::Internal => out.push(0),
+                Kind::Physical(protect) => {
+                    out.push(1);
+                    protect.encode(out);
+                }
+                Kind::Virtual(pages) => {
+                    out.push(2);
+                    for p in pages {
+                        p.encode(out);
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn private_at(&self, addr: u32) -> bool {
+        addr.checked_sub(KERNEL)
+            .is_some_and(|pa| matches!(self.used.get(&pa).map(|r| &r.kind), Some(Kind::Internal)))
+    }
+    pub(super) fn restore(
+        &self,
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use vektor_common::snapshot::StateError::Corrupt;
+        // Rebuild holes from immutable boot limits. Replaying aligned claims
+        // rejects regions that overlap one another, the XBE or main stack.
+        let mut result = Self::new(self.initial.0, self.initial.1);
+        let mut previous = 0;
+        for _ in 0..input.count(self.initial.1 as usize / PAGE)? {
+            let base = input.read::<u32>()?;
+            let size = input.read::<u32>()?;
+            let end = base.checked_add(size).ok_or(Corrupt)?;
+            if base < previous || end > self.initial.1 || size == 0 || (size | base) % STEP != 0 {
+                return Err(Corrupt);
+            }
+            previous = end;
+            let kind = match input.read::<u8>()? {
+                0 => Kind::Internal,
+                1 => {
+                    let p = input.read()?;
+                    if !matches!(p, 4 | 0x204 | 0x404) {
+                        return Err(Corrupt);
+                    }
+                    Kind::Physical(p)
+                }
+                2 => {
+                    let mut pages = Vec::new();
+                    for _ in 0..size / STEP {
+                        let p = input.read()?;
+                        permissions(p).map_err(|_| Corrupt)?;
+                        pages.push(p);
+                    }
+                    Kind::Virtual(pages)
+                }
+                _ => return Err(Corrupt),
+            };
+            if result.claim(size, base, end - 1, STEP, kind) != Some(base) {
+                return Err(Corrupt);
+            }
+        }
+        Ok(result)
     }
 }
 

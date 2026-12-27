@@ -42,6 +42,72 @@ pub(super) struct Gamepad {
     pub motors: [u16; 2],
 }
 
+vektor_common::state_fields!(
+    Gamepad {
+        address,
+        configured,
+        control,
+        last,
+        motors
+    },
+    |g| g.address <= 127
+);
+impl vektor_common::snapshot::Snapshot for Control {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Idle => out.push(0),
+            Self::Read {
+                bytes,
+                length,
+                offset,
+            } => {
+                out.push(1);
+                bytes.encode(out);
+                length.encode(out);
+                offset.encode(out);
+            }
+            Self::Output => out.push(2),
+            Self::Address(v) => out.extend([3, *v]),
+            Self::Configure(v) => out.extend([4, u8::from(*v)]),
+            Self::StatusIn => out.push(5),
+            Self::StatusOut => out.push(6),
+        }
+    }
+    fn decode(
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        use vektor_common::snapshot::StateError;
+        Ok(match input.read::<u8>()? {
+            0 => Self::Idle,
+            1 => {
+                let bytes = input.read()?;
+                let length = input.read()?;
+                let offset = input.read()?;
+                if offset > length || length > 32 {
+                    return Err(StateError::Corrupt);
+                }
+                Self::Read {
+                    bytes,
+                    length,
+                    offset,
+                }
+            }
+            2 => Self::Output,
+            3 => {
+                let address = input.read()?;
+                if address > 127 {
+                    return Err(StateError::Corrupt);
+                }
+                Self::Address(address)
+            }
+            4 => Self::Configure(input.read()?),
+            5 => Self::StatusIn,
+            6 => Self::StatusOut,
+            _ => return Err(StateError::Corrupt),
+        })
+    }
+}
+
 impl Gamepad {
     fn setup(&mut self, data: &[u8], input: &[u8; 20]) -> Reply {
         self.control = Control::Idle;

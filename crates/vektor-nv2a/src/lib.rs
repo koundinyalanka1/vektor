@@ -95,6 +95,31 @@ pub struct Nv2aState {
     intr: u32,
     enable: u32,
 }
+vektor_common::state_fields!(
+    PfifoCommandProcessor {
+        pending,
+        channel,
+        offset,
+        increment
+    },
+    |s| s.pending <= 2047
+        && s.channel < 8
+        && s.offset % 4 == 0
+        && s.offset <= 0x2000
+        && (s.pending == 0
+            || s.offset < 0x2000 && (!s.increment || s.offset + s.pending * 4 <= 0x2000))
+);
+vektor_common::state_fields!(Nv2aState {
+    fifo,
+    dma,
+    graph,
+    cycles,
+    start,
+    pitch,
+    intr,
+    enable
+});
+
 impl Nv2aState {
     pub fn triangles(&self) -> u64 {
         self.graph.triangles

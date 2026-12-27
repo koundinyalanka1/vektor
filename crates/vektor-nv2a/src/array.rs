@@ -97,6 +97,28 @@ impl Attributes {
     }
 }
 
+vektor_common::state_fields!(
+    Arrays {
+        regions,
+        offsets,
+        formats,
+        inline
+    },
+    |a| {
+        if a.inline.is_empty() {
+            true
+        } else {
+            let bytes = a.formats.iter().try_fold(0, |len, &word| {
+                let f = Format::decode(word).ok()?;
+                (f.size % 4 == 0).then_some(len + f.size)
+            });
+            a.check_position().is_ok()
+                && a.inline.len() % 4 == 0
+                && bytes.is_some_and(|n| n > a.inline.len())
+        }
+    }
+);
+
 impl Arrays {
     pub fn partial(&self) -> bool {
         !self.inline.is_empty()

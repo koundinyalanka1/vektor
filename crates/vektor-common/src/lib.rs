@@ -1,5 +1,6 @@
 //! Value types at the boundaries between the guest, devices and frontend.
 #![forbid(unsafe_code)]
+pub mod snapshot;
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 480;
@@ -106,7 +107,23 @@ impl Pad {
 /// Preserve the fractional cycles instead of losing a tick every few frames.
 #[derive(Default)]
 pub struct Clock(u64);
+impl snapshot::Snapshot for Clock {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+    fn decode(input: &mut snapshot::Decoder<'_>) -> snapshot::StateResult<Self> {
+        let remainder = input.read()?;
+        if remainder >= FPS {
+            return Err(snapshot::StateError::Corrupt);
+        }
+        Ok(Self(remainder))
+    }
+}
 impl Clock {
+    pub fn matches_frame(&self, n: u64, frequency: u64) -> bool {
+        self.0 == (n % FPS) * (frequency % FPS) % FPS
+    }
+
     pub fn frame(&mut self, frequency: u64) -> u64 {
         self.0 += frequency;
         let elapsed = self.0 / FPS;

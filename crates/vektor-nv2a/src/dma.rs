@@ -53,6 +53,38 @@ pub(super) struct Dma {
     frame_words: usize,
     pixels_left: usize,
 }
+vektor_common::state_fields!(Region { base, limit });
+vektor_common::state_fields!(
+    Dma {
+        ramin,
+        ramht,
+        mode,
+        intr,
+        enables,
+        push,
+        push1,
+        pull,
+        dma_push,
+        fetch,
+        instance,
+        put,
+        get,
+        reference,
+        return_pc,
+        error,
+        branch_count,
+        classes,
+        words,
+        frame_words,
+        pixels_left
+    },
+    |d| d.ramin.len() == 0x40000
+        && d.instance <= 0xffff
+        && d.frame_words <= FRAME_WORDS
+        && d.branch_count <= MAX_CONTROL_WORDS
+        && d.pixels_left <= FRAME_PIXELS
+);
+
 impl Default for Dma {
     fn default() -> Self {
         Self {

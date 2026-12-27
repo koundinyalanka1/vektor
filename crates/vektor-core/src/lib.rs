@@ -1,5 +1,6 @@
 //! Single-owner machine shared by RetroArch and the headless runner.
 #![forbid(unsafe_code)]
+mod checkpoint;
 mod monitor;
 mod ohci;
 pub mod prism;
@@ -82,6 +83,7 @@ pub struct KernelCall {
     pub eax: Option<u32>,
 }
 pub struct XboxCore {
+    executable: Option<u64>,
     trace: Option<VecDeque<KernelCall>>,
     memory: XboxMemory,
     devices: Devices,
@@ -172,6 +174,7 @@ impl XboxCore {
             kernel.mount(media, save.map(Path::to_path_buf), title);
         }
         Ok(Self {
+            executable: data.map(checkpoint::fingerprint),
             trace: None,
             state,
             memory,

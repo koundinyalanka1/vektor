@@ -29,6 +29,22 @@ pub struct LazyFlags {
     bits: u32,
     pending: Option<Pending>,
 }
+// Pending arithmetic is a host optimization. Store architectural EFLAGS.
+impl vektor_common::snapshot::Snapshot for LazyFlags {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut flags = *self;
+        flags.materialize().encode(out);
+    }
+    fn decode(
+        input: &mut vektor_common::snapshot::Decoder<'_>,
+    ) -> vektor_common::snapshot::StateResult<Self> {
+        Ok(Self {
+            bits: input.read()?,
+            pending: None,
+        })
+    }
+}
+
 impl Default for LazyFlags {
     fn default() -> Self {
         Self {

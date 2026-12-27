@@ -59,6 +59,66 @@ pub(super) struct Kelvin {
     vertices: Vec<Vertex>,
     pub triangles: u64,
 }
+vektor_common::state_fields!(
+    Plane {
+        region,
+        offset,
+        pitch
+    },
+    |p| p.pitch <= 65535
+);
+vektor_common::state_fields!(
+    Vertex {
+        x,
+        y,
+        z,
+        stq,
+        color
+    },
+    |v| (-131072..=131072).contains(&v.x)
+        && (-131072..=131072).contains(&v.y)
+        && (0..=0xffffff).contains(&v.z)
+        && v.stq.iter().all(|n| n.is_finite())
+        && v.stq[2] > 0.
+);
+vektor_common::state_fields!(
+    Kelvin {
+        color,
+        depth,
+        format,
+        clip,
+        clear,
+        clear_color,
+        clear_depth,
+        color_mask,
+        depth_test,
+        depth_write,
+        depth_func,
+        blend,
+        src,
+        dst,
+        equation,
+        regions,
+        texture,
+        factors,
+        final_words,
+        arrays,
+        point_size,
+        cull,
+        face,
+        winding,
+        texcoord,
+        primitive,
+        position,
+        diffuse,
+        vertices,
+        triangles
+    },
+    |s| matches!(s.primitive, 0 | 1 | 5..=10)
+        && s.point_size.is_none_or(|n| n <= 511)
+        && (s.primitive != 0 || s.vertices.is_empty() && !s.arrays.partial())
+);
+
 impl Kelvin {
     pub fn method(
         &mut self,

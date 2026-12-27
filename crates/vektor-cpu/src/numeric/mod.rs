@@ -41,6 +41,20 @@ pub struct NumericState {
     pub xmm: [[u32; 4]; 8],
     pub mxcsr: u32,
 }
+vektor_common::state_fields!(
+    NumericState {
+        slots,
+        valid,
+        top,
+        mmx,
+        control,
+        status,
+        xmm,
+        mxcsr
+    },
+    |s| s.top < 8 && s.mxcsr & !0xffbf == 0
+);
+
 impl Default for NumericState {
     fn default() -> Self {
         Self {

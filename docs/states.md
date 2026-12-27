@@ -1,0 +1,41 @@
+# Vektor save states
+
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states from the same format version, executable and RAM configuration. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
+
+## Wire format
+
+All integers are little-endian. The [Rust codec](../crates/vektor-common/src/snapshot.rs) writes explicit fields in declaration-list order. Boolean and option tags occupy one byte. Floating-point values preserve their bit patterns. Collection sizes use `u32`. Host indices use checked `u64` values. Each new layout requires a version change. No native struct layouts, pointers or machine code cross this boundary.
+
+| Offset | Bytes | Meaning |
+|---|---:|---|
+| 0 | 8 | ASCII `VEKTOR` and two zeroes |
+| 8 | 4 | Version 1 |
+| 12 | 4 | Guest RAM size in bytes |
+| 16 | 8 | FNV-1a of the XBE, zero for the monitor |
+| 24 | 8 | Length including the 40-byte header, excluding optional padding |
+| 32 | 8 | FNV-1a of the payload |
+
+These checks identify wrong content and accidental corruption. They do not authenticate a file. Only load trusted states.
+
+1. The core writes the execution mode, frame, last EIP, fractional clocks, audio position, 800 stereo sample pairs and 640×480 scanout. The reader cross-checks absolute CPU/GPU time and USB scheduling against the frame.
+2. Each 4 KiB physical page starts with a byte. Bits 0–2 encode user read, write and execute permissions. Bit 7 means a page payload follows. All other pages restore as zeroes. The kernel alias is rebuilt. Previously published Libretro RAM addresses remain stable.
+3. Device state includes PCRTC, PFIFO registers and incomplete commands, PRAMIN, Kelvin state, vertex data, mixer phases and samples, the AC’97 descriptor, XID reports and OHCI transfer state. Decoded textures last one synchronous draw and need no serialization.
+4. The kernel records allocations, TLS templates, events, threads in scheduler order, CPU register files, cached writable files and open streams. Arithmetic flags are materialized. The x87 register file retains raw extended values. Rebuild allocator holes by replaying claims within the original boot range. Validate waiting handles, stack/TLS allocations and file names. Disc streams reopen through the current content mount. Save roots come from the live frontend.
+5. Only a fully decoded candidate replaces the running machine. The CPU block cache restarts with the current XBE’s import list. Traces, queued host audio and hardware rumble are cleared. No host file is written by restore. Cached writable files resume at their saved contents. Subsequent guest writes can replace newer files in the save directory. Keep backups of valuable saves.
+
+## Resource and frontend limits
+
+The CLI writes exactly the used bytes to a new file. Libretro requests a fixed allocation of guest RAM plus 48 MiB, of which up to 32 MiB covers cached writable files. The remaining space covers device and kernel state, including the current display and PRAMIN. The core zeroes unused padding. Save fails if the state exceeds capacity. Restoring constructs a second machine temporarily. Frontend undo, rewind and run-ahead features can add further copies.
+
+RetroArch should have the matching `vektor_libretro.info` in its configured info directory and the library in its configured core directory. The frontend may wrap and compress states. Its automatic load can complete several frames into a new session. Debug logging reports the restored and replaced frame numbers.
+
+## Regression checks
+
+```sh
+cargo test --locked -p vektor-core --lib checkpoint
+cargo test --locked -p vektor-libretro
+cargo test --locked -p vektor-nv2a checkpoint_inside_inline_vertex
+cargo test --locked -p vektor-kernel restore
+```
+
+Desktop CI saves Prism at frame 1 and restores it in a second CLI process before comparing frame 45. Unit tests compare uninterrupted and resumed state bytes, both sides of a split DMA packet, fractional audio replay, RAM address stability and failures after decoding most of a corrupt state. Cross-device state interchange still needs testing on physical ARM64 hardware.
