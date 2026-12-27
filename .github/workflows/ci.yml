@@ -34,6 +34,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends spirv-tools spirv-cross imagemagick retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
           cargo +stable test -p vektor-nv2a --locked --test shaders -- --ignored
+      - name: Compile translated shaders with both Apple SDKs
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          VEKTOR_COMPILE_METAL: "1"
+        run: |
+          if ! command -v spirv-cross >/dev/null; then brew install spirv-cross; fi
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          cargo +stable test --locked -p vektor-nv2a --test shaders translate_for_macos_and_ios -- --ignored --nocapture
       - run: cargo +stable build --release --workspace --locked
       - name: Compare RetroArch software and Vulkan scanout under validation
         if: runner.os == 'Linux'

@@ -110,7 +110,10 @@ fn translate_for_macos_and_ios() {
         io::Write,
         process::{Command, Stdio},
     };
-    for (n, words) in shaders().into_iter().enumerate() {
+    let modules = shaders();
+    let compile = std::env::var_os("VEKTOR_COMPILE_METAL").is_some();
+    let total = modules.len();
+    for (n, words) in modules.into_iter().enumerate() {
         let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         for sdk in ["macosx", "iphoneos"] {
             let mut cross = Command::new("spirv-cross");
@@ -132,7 +135,7 @@ fn translate_for_macos_and_ios() {
                 "{sdk} module {n} has no entry point"
             );
             // On an Apple developer host, opt in to actual SDK compilation.
-            if std::env::var_os("VEKTOR_COMPILE_METAL").is_some() {
+            if compile {
                 let mut metal = Command::new("xcrun")
                     .args([
                         "--sdk",
@@ -158,4 +161,6 @@ fn translate_for_macos_and_ios() {
             }
         }
     }
+    let checked = if compile { "compiled" } else { "translated" };
+    eprintln!("{checked} {total} Metal shaders per SDK for macOS and iOS");
 }
