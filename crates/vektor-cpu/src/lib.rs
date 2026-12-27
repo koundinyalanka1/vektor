@@ -348,6 +348,7 @@ pub enum Exit {
     CallbackReturn,
     Budget,
     Device,
+    Idle,
     Kernel(u16),
 }
 #[derive(Default, Debug, Clone)]
@@ -388,6 +389,14 @@ impl X86Cpu {
         let mut count = 0;
         let mut last = None;
         while count < budget {
+            if self.deliver_irq(bus)? {
+                count += 1;
+                self.tsc = self.tsc.wrapping_add(OP_CYCLES);
+                continue;
+            }
+            if self.halted() {
+                return Ok((count, Exit::Idle));
+            }
             if self.eip == vektor_common::CALLBACK_RETURN {
                 return Ok((count, Exit::CallbackReturn));
             }
@@ -419,7 +428,7 @@ impl X86Cpu {
                 if let Some(n) = trap {
                     return Ok((count, Exit::Kernel(n)));
                 }
-                if count == budget {
+                if self.retire_shadow() || count == budget {
                     break;
                 }
             }
@@ -659,14 +668,17 @@ mod tests {
     }
     #[test]
     fn loop_cache_and_precise_decode_fault() {
-        let mut bus = Flat(vec![0xb9, 3, 0, 0, 0, 0x40, 0x49, 0x75, 0xfc, 0xf4], 0);
+        let mut bus = Flat(
+            vec![0xb9, 3, 0, 0, 0, 0x40, 0x49, 0x75, 0xfc, 0x0f, 0x0b],
+            0,
+        );
         let mut cpu = X86Cpu::default();
         let mut cache = BlockCache::new(vec![]);
         assert_eq!(
             cpu.run(&mut bus, &mut cache, 12),
             Err(Fault::Instruction {
                 eip: 9,
-                opcode: 0xf4
+                opcode: 0x0f
             })
         );
         assert_eq!(

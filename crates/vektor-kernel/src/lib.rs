@@ -36,6 +36,7 @@ const COUNTER_HZ: u64 = 3_375_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Effect {
     Continue,
+    Pci([u32; 6]),
     Display {
         format: u32,
         pitch: u32,
@@ -69,6 +70,7 @@ macro_rules! exports {
 }
 exports! {
     3=>AvSetDisplayMode(Stdcall,6),
+    46=>HalReadWritePCISpace(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
     101=>KeEnterCriticalRegion(Stdcall,0),
@@ -306,6 +308,10 @@ impl KernelState {
                     pitch: a[4],
                     physical: a[5],
                 };
+                0
+            }
+            46 => {
+                effect = Effect::Pci([a[0], a[1], a[2], a[3], a[4], a[5]]);
                 0
             }
             49 => {

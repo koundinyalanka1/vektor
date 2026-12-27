@@ -276,6 +276,16 @@ fn device(va: u32) -> Option<Device> {
     }
 }
 pub trait Mmio {
+    fn io_read(&mut self, port: u16, _bytes: usize) -> GuestResult<u32> {
+        Err(Fault::Port(port))
+    }
+    fn io_write(&mut self, port: u16, _bytes: usize, _value: u32) -> GuestResult<()> {
+        Err(Fault::Port(port))
+    }
+    fn pending_irq(&self) -> Option<u8> {
+        None
+    }
+    fn acknowledge_irq(&mut self) {}
     fn device_work(&self) -> bool {
         false
     }
@@ -295,6 +305,18 @@ pub struct CpuBus<'a, D> {
     pub devices: &'a mut D,
 }
 impl<D: Mmio> Bus for CpuBus<'_, D> {
+    fn io_read(&mut self, port: u16, bytes: usize) -> GuestResult<u32> {
+        self.devices.io_read(port, bytes)
+    }
+    fn io_write(&mut self, port: u16, bytes: usize, value: u32) -> GuestResult<()> {
+        self.devices.io_write(port, bytes, value)
+    }
+    fn pending_irq(&self) -> Option<u8> {
+        self.devices.pending_irq()
+    }
+    fn acknowledge_irq(&mut self) {
+        self.devices.acknowledge_irq()
+    }
     fn device_work(&self) -> bool {
         self.devices.device_work()
     }

@@ -1,0 +1,101 @@
+//! Run the code through the XBE loader, I/O bus and guest interrupt gates.
+#![forbid(unsafe_code)]
+use vektor_common::{Pad, RamSize};
+use vektor_core::{State, XboxCore, probe};
+const STOP: [u8; 8] = [0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0];
+
+fn vblank(mask: u8, delay_enable: bool) -> XboxCore {
+    let mut file = probe::xbe();
+    let mut code = vec![
+        0xfa, // cli
+        0x0f, 1, 0x1d, 0, 0x13, 1, 0, // lidt [11300]
+        0xb0, mask, 0xe6, 0x21, // master IRQ mask
+        0xb8, 1, 0, 0, 0, 0xa3, 0x40, 1, 0x60, 0xfd, // PCRTC_INTR_EN_0
+    ];
+    if delay_enable {
+        // Keep IF clear while waiting for the interrupt status to latch.
+        code.extend([0xa1, 0, 1, 0x60, 0xfd, 0x85, 0xc0, 0x74, 0xf7]);
+    }
+    code.extend([0xfb, 0xf4]); // STI shadow must extend through HLT
+    code.extend(STOP);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let handler = [
+        0xb0, 0x0b, 0xe6, 0x20, 0xe4, 0x20, // read in-service register
+        0xa2, 0, 0x51, 0, 0x80, 0xa1, 0, 1, 0x60, 0xfd, 0xa3, 4, 0x51, 0, 0x80, 0xa3, 0, 1, 0x60,
+        0xfd, // PCRTC W1C
+        0xb0, 0x20, 0xe6, 0x20, // nonspecific EOI
+        0xcf,
+    ];
+    file[0x1200..0x1200 + handler.len()].copy_from_slice(&handler);
+    file[0x1300..0x1306].copy_from_slice(&[0xff, 1, 0, 0x14, 1, 0]);
+    let gate = 0x1400 + 0x23 * 8;
+    file[gate..gate + 8].copy_from_slice(&[0, 0x12, 8, 0, 0, 0x8e, 1, 0]);
+    XboxCore::boot(Some(&file), RamSize::Retail).unwrap()
+}
+#[test]
+fn hlt_resumes_through_pcrtc_interrupt_after_save_restore() {
+    let mut c = vblank(0xf7, false);
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Running);
+    assert_eq!(c.ram()[0x5100], 0);
+    let initial = c.save_state().unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    assert_eq!(&c.ram()[0x5100..0x5108], &[8, 0, 0, 0, 1, 0, 0, 0]);
+    let result = c.save_state().unwrap();
+    c.load_state(&initial).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.save_state().unwrap(), result);
+}
+#[test]
+fn masked_irq_cannot_wake_guest() {
+    let mut c = vblank(0xff, false);
+    for _ in 0..3 {
+        c.run_frame([Pad::default(); 4]).unwrap();
+    }
+    assert_eq!(c.state(), State::Running);
+    assert_eq!(c.ram()[0x5100], 0);
+}
+#[test]
+fn sti_does_not_deliver_latched_irq_before_following_hlt() {
+    let mut c = vblank(0xf7, true);
+    for _ in 0..2 {
+        c.run_frame([Pad::default(); 4]).unwrap();
+    }
+    assert_eq!(c.ram()[0x5100], 8);
+    assert_eq!(c.state(), State::Halted);
+}
+#[test]
+fn pci_access_from_hal_and_io_instructions_shares_configuration() {
+    let mut file = probe::xbe();
+    file[0x1800..0x1804].copy_from_slice(&0x8000002eu32.to_le_bytes());
+    let mut code = Vec::new();
+    for (reg, buffer, len, write) in [(0u32, 0x5000u32, 20u32, 0u32), (4, 0x5010, 2, 1)] {
+        for value in [write, len, 0x80000000 | buffer, reg, 2, 0] {
+            code.push(0x68);
+            code.extend(value.to_le_bytes());
+        }
+        code.extend([0xff, 0x15, 0, 0x18, 1, 0]);
+    }
+    code.extend([
+        0xba, 0xf8, 0x0c, 0, 0, // dx=cf8
+        0xb8, 4, 0x10, 0, 0x80, 0xef, // USB0 command and status
+        0x83, 0xc2, 4, // dx=cfc
+        0x66, 0xed, 0x66, 0xa3, 0x14, 0x50, 0, 0x80, 0x83, 0xea, 4, 0xbe, 0, 0x13, 1, 0,
+        0x6f, // outsd, GPU ID config address
+        0x83, 0xc2, 4, 0xbf, 0x18, 0x50, 0, 0x80, 0xb9, 2, 0, 0, 0, 0xf3, 0x6d, // rep insd
+    ]);
+    code.extend(STOP);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    file[0x1300..0x1304].copy_from_slice(&0x80010000u32.to_le_bytes());
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    let word = |a: usize| u32::from_le_bytes(c.ram()[a..a + 4].try_into().unwrap());
+    assert_eq!(word(0x5000), 0x01c210de);
+    assert_eq!(word(0x5004) & 65535, 6);
+    assert_eq!(word(0x5010), 0xfed00000);
+    assert_eq!(word(0x5014) & 65535, 0);
+    assert_eq!(word(0x5018), 0x02a010de);
+    assert_eq!(word(0x501c), 0x02a010de);
+}

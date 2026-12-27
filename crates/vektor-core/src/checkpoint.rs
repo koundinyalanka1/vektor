@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -20,7 +20,8 @@ vektor_common::state_fields!(Devices {
     aci,
     xid,
     apu,
-    usb
+    usb,
+    ports
 });
 
 impl XboxCore {

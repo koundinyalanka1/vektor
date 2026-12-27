@@ -3,6 +3,7 @@
 mod checkpoint;
 mod monitor;
 mod ohci;
+mod ports;
 pub mod prism;
 pub mod probe;
 use std::{
@@ -39,8 +40,28 @@ struct Devices {
     apu: vektor_apu::voice::Apu,
     xid: [[u8; 20]; 4],
     usb: ohci::Ohci,
+    ports: ports::Ports,
+}
+impl Devices {
+    fn irq_lines(&self) -> u16 {
+        (u16::from(self.usb.irq()) << 1)
+            | (u16::from(self.gpu.irq()) << 3)
+            | (u16::from(self.aci.irq()) << 6)
+    }
 }
 impl Mmio for Devices {
+    fn io_read(&mut self, port: u16, n: usize) -> GuestResult<u32> {
+        self.ports.read(port, n, self.irq_lines())
+    }
+    fn io_write(&mut self, port: u16, n: usize, value: u32) -> GuestResult<()> {
+        self.ports.write(port, n, value)
+    }
+    fn pending_irq(&self) -> Option<u8> {
+        self.ports.vector(self.irq_lines())
+    }
+    fn acknowledge_irq(&mut self) {
+        self.ports.acknowledge(self.irq_lines())
+    }
     fn device_work(&self) -> bool {
         self.gpu.pending()
     }
@@ -280,7 +301,7 @@ impl XboxCore {
             [[0; 2]; 4]
         }
     }
-    /// USB0 drives IRQ1. Guest interrupt dispatch is still pending.
+    /// USB0 drives IRQ1 on the guest interrupt controller.
     pub fn usb_irq(&self) -> bool {
         self.devices.usb.irq()
     }
@@ -421,7 +442,9 @@ impl XboxCore {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             };
-            self.kernel.start_dpc(&mut t, &mut self.memory)?;
+            if t.cpu.interruptible() && !t.cpu.halted() {
+                self.kernel.start_dpc(&mut t, &mut self.memory)?;
+            }
             let mut bus = CpuBus {
                 memory: &mut self.memory,
                 devices: &mut self.devices,
@@ -438,6 +461,10 @@ impl XboxCore {
             }
             self.kernel
                 .advance(&mut self.memory, used as u64 * OP_CYCLES)?;
+            if let Exit::Idle = exit {
+                self.kernel
+                    .advance(&mut self.memory, next - self.kernel.cycles)?;
+            }
             if let Exit::CallbackReturn = exit {
                 self.kernel.finish_dpc(&mut t, &mut self.memory)?;
             }
@@ -474,6 +501,7 @@ impl XboxCore {
                 match result? {
                     Effect::Continue | Effect::Yield => (),
                     Effect::SleepUntil(deadline) => t.wake = deadline,
+                    Effect::Pci(args) => self.devices.ports.hal(&mut self.memory, args)?,
                     Effect::Display {
                         format,
                         pitch,

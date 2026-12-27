@@ -138,6 +138,9 @@ impl LazyFlags {
     pub(crate) fn carry_overflow(&mut self, cf: bool, of: bool) {
         self.bits = (self.materialize() & !(CF | OF)) | u32::from(cf) | (u32::from(of) << 11);
     }
+    pub(crate) fn interrupts(&self) -> bool {
+        self.bits & 0x200 != 0
+    }
     pub(crate) fn direction(&self) -> bool {
         self.bits & 0x400 != 0
     }

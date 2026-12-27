@@ -53,14 +53,14 @@ fn xiso_to_guest_to_pcrtc() {
 #[test]
 fn fault_is_sticky() {
     let mut file = probe::xbe();
-    file[0x1000] = 0xf4;
+    file[0x1000..0x1002].copy_from_slice(&[0x0f, 0x0b]);
     let mut core = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
     for _ in 0..2 {
         assert_eq!(
             core.run_frame([Pad::default(); 4]),
             Err(Fault::Instruction {
                 eip: 0x11000,
-                opcode: 0xf4
+                opcode: 0x0f
             })
         );
     }

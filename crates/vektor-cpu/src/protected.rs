@@ -6,11 +6,20 @@ use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SysOp {
+    Halt,
+    Port {
+        input: bool,
+        string: Option<super::AddressMode>,
+        repeat: bool,
+    },
     Move(u8, bool),
     Stack(u8, bool),
     Load(u8),
     Far(bool),
-    Return { flags: bool, pop: u16 },
+    Return {
+        flags: bool,
+        pop: u16,
+    },
     Group(u8),
     Inspect(bool),
     Arpl,
@@ -43,6 +52,9 @@ pub(super) struct SystemState {
     cr: [u32; 5],
     dr: [u32; 8],
     sysenter: [u32; 3],
+    halted: bool,
+    shadow: u8,
+    tsc_offset: u64,
 }
 impl Default for SystemState {
     fn default() -> Self {
@@ -57,6 +69,9 @@ impl Default for SystemState {
             cr: [0x80010033, 0, 0, 0, 0x600],
             dr: [0, 0, 0, 0, 0, 0, 0xffff0ff0, 0x400],
             sysenter: [0; 3],
+            halted: false,
+            shadow: 0,
+            tsc_offset: 0,
         }
     }
 }
@@ -72,6 +87,9 @@ impl Snapshot for SystemState {
         self.cr.encode(out);
         self.dr.encode(out);
         self.sysenter.encode(out);
+        self.halted.encode(out);
+        self.shadow.encode(out);
+        self.tsc_offset.encode(out);
     }
     fn decode(input: &mut Decoder<'_>) -> StateResult<Self> {
         if input.version() < 9 {
@@ -88,6 +106,17 @@ impl Snapshot for SystemState {
             cr: input.read()?,
             dr: input.read()?,
             sysenter: input.read()?,
+            halted: input.version() >= 10 && input.read()?,
+            shadow: if input.version() >= 10 {
+                input.read()?
+            } else {
+                0
+            },
+            tsc_offset: if input.version() >= 10 {
+                input.read()?
+            } else {
+                0
+            },
         })
     }
 }
@@ -203,6 +232,9 @@ impl X86Cpu {
     fn install(&mut self, s: u8, sel: u16, base: u32) {
         self.system.selectors[s as usize] = sel;
         self.system.bases[s as usize] = base;
+        if s == 2 {
+            self.system.shadow = 2;
+        }
         if s == 4 {
             self.fs_base = base;
         }
@@ -249,8 +281,34 @@ impl X86Cpu {
             flags & !(0x4100 | if kind == 0x8e { 512 } else { 0 }),
             Dword,
         );
+        self.system.shadow = 0;
         self.install(1, cs, base);
         Ok((lo & 65535) | (hi & 0xffff0000))
+    }
+    pub fn interruptible(&self) -> bool {
+        self.system.shadow == 0 && self.flags.interrupts()
+    }
+    pub fn halted(&self) -> bool {
+        self.system.halted
+    }
+    pub(super) fn retire_shadow(&mut self) -> bool {
+        if self.system.shadow == 0 {
+            return false;
+        }
+        self.system.shadow -= 1;
+        self.system.shadow == 0
+    }
+    pub(super) fn deliver_irq(&mut self, bus: &mut impl Bus) -> GuestResult<bool> {
+        if self.system.idt.is_none() || !self.interruptible() {
+            return Ok(false);
+        }
+        let Some(vector) = bus.pending_irq() else {
+            return Ok(false);
+        };
+        self.eip = self.interrupt(bus, vector, self.eip)?;
+        bus.acknowledge_irq();
+        self.system.halted = false;
+        Ok(true)
     }
     pub(super) fn handle_fault(&mut self, e: Fault, bus: &mut impl Bus) -> GuestResult<()> {
         if self.system.idt.is_none() {
@@ -288,6 +346,51 @@ impl X86Cpu {
             w
         };
         match op {
+            SysOp::Halt => self.system.halted = true,
+            SysOp::Port {
+                input,
+                string,
+                repeat,
+            } => {
+                let port = src.read(self, bus, Word)? as u16;
+                if let Some(mode) = string {
+                    if repeat && self.gpr[1] & mode.mask() == 0 {
+                        return Ok(());
+                    }
+                    let index = if input { 7 } else { 6 };
+                    if input {
+                        let to = self
+                            .segment_base(0)
+                            .wrapping_add(self.gpr[index] & mode.mask());
+                        bus.validate_write(to, w.bytes())?;
+                        let value = bus.io_read(port, w.bytes())?;
+                        bus.write_bytes(to, &value.to_le_bytes()[..w.bytes()])?;
+                    } else {
+                        let from = mode.resolve(self.gpr[index], self);
+                        let value = word_at(bus, from, w)?;
+                        bus.io_write(port, w.bytes(), value)?;
+                    }
+                    mode.adjust(
+                        &mut self.gpr[index],
+                        if self.flags.direction() {
+                            n.wrapping_neg()
+                        } else {
+                            n
+                        },
+                    );
+                    if repeat {
+                        mode.adjust(&mut self.gpr[1], u32::MAX);
+                        if self.gpr[1] & mode.mask() != 0 {
+                            *next = self.eip
+                        }
+                    }
+                } else if input {
+                    let value = bus.io_read(port, w.bytes())?;
+                    Source::Reg(0).write(value, self, bus, w)?;
+                } else {
+                    bus.io_write(port, w.bytes(), self.gpr[0] & w.mask())?;
+                }
+            }
             SysOp::Move(s, true) => {
                 let sel = src.read(self, bus, Word)?;
                 self.load_segment(bus, s, sel as u16)?
@@ -338,6 +441,9 @@ impl X86Cpu {
                 *next = pc;
             }
             SysOp::Enable(set) => {
+                if set && !self.flags.interrupts() {
+                    self.system.shadow = 2
+                }
                 let f = self.flags.materialize();
                 self.flags
                     .load_flags((f & !512) | (u32::from(set) << 9), Dword);

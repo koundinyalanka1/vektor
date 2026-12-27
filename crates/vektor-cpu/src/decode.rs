@@ -150,7 +150,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     if prefix == Some(0xf2) && !matches!(opcode, 0xa6 | 0xa7 | 0xae | 0xaf) {
         return Err(bad);
     }
-    if repeat && !matches!(opcode,0x0f|0x90|0xa4..=0xa7|0xaa..=0xaf) {
+    if repeat && !matches!(opcode,0x0f|0x6c..=0x6f|0x90|0xa4..=0xa7|0xaa..=0xaf) {
         return Err(bad);
     }
     let alu = |ext: u8| match ext & 7 {
@@ -216,6 +216,22 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
             opcode == 0xce,
         )),
         0xfa | 0xfb => Op::System(SysOp::Enable(opcode == 0xfb)),
+        0xf4 => Op::System(SysOp::Halt),
+        0xe4..=0xe7 | 0xec..=0xef | 0x6c..=0x6f => {
+            if opcode & 1 == 0 {
+                width = Byte;
+            }
+            src = if opcode & 8 == 0 {
+                Imm(u32::from(r.byte()?))
+            } else {
+                Reg(2)
+            };
+            Op::System(SysOp::Port {
+                input: opcode & 2 == 0,
+                string: (opcode < 128).then_some(r.mode),
+                repeat,
+            })
+        }
         0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
         0x27 | 0x2f | 0x37 | 0x3f | 0xd4 | 0xd5 => {
             if opcode >= 0xd4 {

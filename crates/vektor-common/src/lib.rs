@@ -34,6 +34,7 @@ pub enum Fault {
     Write(u32),
     Execute(u32),
     Mmio(u32),
+    Port(u16),
     Instruction { eip: u32, opcode: u8 },
     Divide { eip: u32 },
     Ordinal(u16),
@@ -58,6 +59,16 @@ pub struct CodeStamp {
 }
 
 pub trait Bus {
+    fn io_read(&mut self, port: u16, _bytes: usize) -> GuestResult<u32> {
+        Err(Fault::Port(port))
+    }
+    fn io_write(&mut self, port: u16, _bytes: usize, _value: u32) -> GuestResult<()> {
+        Err(Fault::Port(port))
+    }
+    fn pending_irq(&self) -> Option<u8> {
+        None
+    }
+    fn acknowledge_irq(&mut self) {}
     /// A device submission must retire before the next block can see RAM.
     fn device_work(&self) -> bool {
         false

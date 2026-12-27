@@ -192,6 +192,9 @@ impl Nv2aState {
         }
         Ok(())
     }
+    pub fn irq(&self) -> bool {
+        self.enable & self.intr != 0
+    }
     pub fn vblank(&mut self, elapsed: u64) -> bool {
         self.dma.vblank();
         self.graph.shaders.vblank();

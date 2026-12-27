@@ -1,6 +1,6 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 9 adds segment caches, descriptor tables, control and debug state for each saved CPU. Older states receive the flat boot descriptors and retain their original FS base. Version 8 captures the DSP switch and both processors' memories, registers, loops, subroutine stacks and reset state. Earlier versions require the DSP option disabled. Version 7 adds MCPX voice control registers, fractional phases, linked-list heads and the mix buffer. Older checkpoints restore with the voice processor inactive. Version 6 adds critical section waiters, queued DPC pointers and the interrupted CPU of an active DPC. Earlier versions start with those queues empty. Version 5 records the last x87 opcode and instruction and data pointers for every saved CPU. Versions 1–4 restore those fields as zero. Version 4 adds vertex instructions, constants, input registers and upload cursors. Decoded operations are rebuilt on demand. Versions 1–3 restore with the programmable stage disabled. Version 3 adds semaphore, mutant and timer records and multi-object waits. It reads version 2 states. Version 2 adds the x87 fast-mode bit. To resume a version 1 state use `--fast-fpu` or enable the corresponding Libretro option before loading the guest. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 10 records the PCI address, device commands, interrupt controller, HLT and interrupt shadow. Older states resume with IRQs masked at the controller. Version 9 adds segment caches, descriptor tables, control and debug state for each saved CPU. Older states receive the flat boot descriptors and retain their original FS base. Version 8 captures the DSP switch and both processors' memories, registers, loops, subroutine stacks and reset state. Earlier versions require the DSP option disabled. Version 7 adds MCPX voice control registers, fractional phases, linked-list heads and the mix buffer. Older checkpoints restore with the voice processor inactive. Version 6 adds critical section waiters, queued DPC pointers and the interrupted CPU of an active DPC. Earlier versions start with those queues empty. Version 5 records the last x87 opcode and instruction and data pointers for every saved CPU. Versions 1–4 restore those fields as zero. Version 4 adds vertex instructions, constants, input registers and upload cursors. Decoded operations are rebuilt on demand. Versions 1–3 restore with the programmable stage disabled. Version 3 adds semaphore, mutant and timer records and multi-object waits. It reads version 2 states. Version 2 adds the x87 fast-mode bit. To resume a version 1 state use `--fast-fpu` or enable the corresponding Libretro option before loading the guest. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
 
 ## Wire format
 
@@ -9,7 +9,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 9 |
+| 8 | 4 | Version 10 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |
@@ -33,7 +33,7 @@ RetroArch should have the matching `vektor_libretro.info` in its configured info
 
 ```sh
 cargo test --locked -p vektor-core --lib checkpoint
-cargo test --locked -p vektor-core --test dpc
+cargo test --locked -p vektor-core --test dpc --test interrupts
 cargo test --locked -p vektor-libretro
 cargo test --locked -p vektor-nv2a checkpoint_inside_inline_vertex
 cargo test --locked -p vektor-kernel restore
