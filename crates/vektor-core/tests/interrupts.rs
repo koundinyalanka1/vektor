@@ -99,3 +99,36 @@ fn pci_access_from_hal_and_io_instructions_shares_configuration() {
     assert_eq!(word(0x5018), 0x02a010de);
     assert_eq!(word(0x501c), 0x02a010de);
 }
+
+#[test]
+fn kernel_port_buffers_and_data_imports() {
+    let mut file = probe::xbe();
+    for (n, ordinal) in [334u32, 331, 49, 324, 326].into_iter().enumerate() {
+        let i = 0x1800 + 4 * n;
+        file[i..i + 4].copy_from_slice(&(ordinal | 0x80000000).to_le_bytes());
+    }
+    let mut code = Vec::new();
+    for (slot, count, buffer, port) in [(0, 1, 0x11300u32, 0xcf8u32), (4, 2, 0x80005100, 0xcfc)] {
+        code.extend([0x6a, count, 0x68]);
+        code.extend(buffer.to_le_bytes());
+        code.push(0x68);
+        code.extend(port.to_le_bytes());
+        code.extend([0xff, 0x15, slot, 0x18, 1, 0]);
+    }
+    code.extend([0x6a, 0, 0xff, 0x15, 8, 0x18, 1, 0]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    file[0x1300..0x1304].copy_from_slice(&0x80003018u32.to_le_bytes()); // AC'97 BAR 2
+    let mut core = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.state(), State::Halted);
+    let word = |a: usize| u32::from_le_bytes(core.ram()[a..a + 4].try_into().unwrap());
+    assert_eq!((word(0x5100), word(0x5104)), (0xfec00000, 0xfec00000));
+    let ptr = |a: usize| (word(a) & 0x7fffffff) as usize;
+    assert_eq!(word(ptr(0x1180c) + 4) & 65535, 5838);
+    let name = ptr(0x11810);
+    let offset = ptr(name + 4);
+    assert_eq!(
+        &core.ram()[offset..offset + (word(name) & 65535) as usize],
+        br"\Device\CdRom0\default.xbe"
+    );
+}

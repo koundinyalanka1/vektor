@@ -501,6 +501,27 @@ impl XboxCore {
                 match result? {
                     Effect::Continue | Effect::Yield => (),
                     Effect::SleepUntil(deadline) => t.wake = deadline,
+                    Effect::PortBuffer {
+                        port,
+                        address,
+                        count,
+                        width,
+                        input,
+                    } => {
+                        let mut word = [0u8; 4];
+                        let bytes = width as usize;
+                        for i in 0..count {
+                            let p = address + i * u32::from(width);
+                            if input {
+                                let v = self.devices.io_read(port, bytes)?;
+                                self.memory.copy_to_guest(p, &v.to_le_bytes()[..bytes])?;
+                            } else {
+                                self.memory.copy_from_guest(p, &mut word[..bytes])?;
+                                self.devices
+                                    .io_write(port, bytes, u32::from_le_bytes(word))?;
+                            }
+                        }
+                    }
                     Effect::Pci(args) => self.devices.ports.hal(&mut self.memory, args)?,
                     Effect::Display {
                         format,

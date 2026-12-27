@@ -1,5 +1,7 @@
 //! Native, ordinal-indexed Xbox kernel services. Device effects return to the core.
 #![forbid(unsafe_code)]
+mod atomic;
+mod calendar;
 mod deferred;
 mod memory;
 mod rtl;
@@ -38,6 +40,13 @@ const COUNTER_HZ: u64 = 3_375_000;
 pub enum Effect {
     Continue,
     Pci([u32; 6]),
+    PortBuffer {
+        port: u16,
+        address: u32,
+        count: u32,
+        width: u8,
+        input: bool,
+    },
     Display {
         format: u32,
         pitch: u32,
@@ -74,9 +83,23 @@ exports! {
     14=>ExAllocatePool(Stdcall,1),
     15=>ExAllocatePoolWithTag(Stdcall,2),
     17=>ExFreePool(Stdcall,1),
+    19=>ExInterlockedAddLargeInteger(Stdcall,4),
+    20=>ExInterlockedAddLargeStatistic(Fastcall,2),
+    21=>ExInterlockedCompareExchange64(Fastcall,3),
     23=>ExQueryPoolBlockSize(Stdcall,1),
+    32=>ExfInterlockedInsertHeadList(Fastcall,2),
+    33=>ExfInterlockedInsertTailList(Fastcall,2),
+    34=>ExfInterlockedRemoveHeadList(Fastcall,1),
     46=>HalReadWritePCISpace(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
+    51=>InterlockedCompareExchange(Fastcall,3),
+    52=>InterlockedDecrement(Fastcall,1),
+    53=>InterlockedIncrement(Fastcall,1),
+    54=>InterlockedExchange(Fastcall,2),
+    55=>InterlockedExchangeAdd(Fastcall,2),
+    56=>InterlockedFlushSList(Fastcall,1),
+    57=>InterlockedPopEntrySList(Fastcall,1),
+    58=>InterlockedPushEntrySList(Fastcall,2),
     99=>KeDelayExecutionThread(Stdcall,3),
     101=>KeEnterCriticalRegion(Stdcall,0),
     103=>KeGetCurrentIrql(Stdcall,0),
@@ -168,6 +191,8 @@ exports! {
     298=>RtlMoveMemory(Stdcall,3),
     299=>RtlMultiByteToUnicodeN(Stdcall,5),
     300=>RtlMultiByteToUnicodeSize(Stdcall,3),
+    304=>RtlTimeFieldsToTime(Stdcall,2),
+    305=>RtlTimeToTimeFields(Stdcall,2),
     306=>RtlTryEnterCriticalSection(Stdcall,1),
     307=>RtlUlongByteSwap(Fastcall,1),
     308=>RtlUnicodeStringToAnsiString(Stdcall,3),
@@ -181,6 +206,12 @@ exports! {
     317=>RtlUpperString(Stdcall,2),
     318=>RtlUshortByteSwap(Fastcall,1),
     320=>RtlZeroMemory(Stdcall,2),
+    329=>READ_PORT_BUFFER_UCHAR(Stdcall,3),
+    330=>READ_PORT_BUFFER_USHORT(Stdcall,3),
+    331=>READ_PORT_BUFFER_ULONG(Stdcall,3),
+    332=>WRITE_PORT_BUFFER_UCHAR(Stdcall,3),
+    333=>WRITE_PORT_BUFFER_USHORT(Stdcall,3),
+    334=>WRITE_PORT_BUFFER_ULONG(Stdcall,3),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
@@ -195,6 +226,26 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             322 => {
                 mem.write_phys(HARDWARE_PA, &[0; 8])?;
                 KERNEL + HARDWARE_PA
+            }
+            324 => {
+                // Synthetic retail version tuple, without any kernel binary.
+                mem.write_phys(
+                    0x850,
+                    [1u16, 0, 5838, 1].map(u16::to_le_bytes).as_flattened(),
+                )?;
+                KERNEL + 0x850
+            }
+            326 => {
+                let path = b"\\Device\\CdRom0\\default.xbe\0";
+                let size = path.len() as u32;
+                mem.write_phys(
+                    0x860,
+                    [(size << 16) | (size - 1), KERNEL + 0x870]
+                        .map(u32::to_le_bytes)
+                        .as_flattened(),
+                )?;
+                mem.write_phys(0x870, path)?;
+                KERNEL + 0x860
             }
             // Do not make data imports point at function sentinels.
             16
@@ -216,7 +267,8 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             | 249
             | 259
             | 321
-            | 323..=326
+            | 323
+            | 325
             | 353..=357 => return Err(Fault::Ordinal(n)),
             1..=0x176 => KERNEL | n as u32,
             _ => return Err(Fault::Ordinal(n)),
@@ -369,6 +421,14 @@ impl KernelState {
                 }
                 0
             }
+            19..=21 | 32..=34 | 51..=58 => {
+                let result = atomic::call(n, &a, mem)?;
+                if matches!(n, 19 | 21) {
+                    cpu.gpr[EDX] = (result >> 32) as u32;
+                }
+                result as u32
+            }
+            304 | 305 => calendar::call(n, a[0], a[1], mem)?,
             23 => self.memory.pool_size(a[0]).unwrap_or(0),
             46 => {
                 effect = Effect::Pci([a[0], a[1], a[2], a[3], a[4], a[5]]);
@@ -505,6 +565,22 @@ impl KernelState {
                 };
                 cpu.gpr[EDX] = (v >> 32) as u32;
                 v as u32
+            }
+            329..=334 => {
+                let width = 1u8 << ((n - 329) % 3);
+                let len = a[2]
+                    .checked_mul(u32::from(width))
+                    .filter(|&bytes| bytes <= 8 * 1024 * 1024)
+                    .ok_or(Fault::Unsupported("port buffer length"))?;
+                mem.validate(a[1], len as usize, n <= 331)?;
+                effect = Effect::PortBuffer {
+                    port: a[0] as u16,
+                    address: a[1],
+                    count: a[2],
+                    width,
+                    input: n <= 331,
+                };
+                0
             }
             238 => {
                 effect = Effect::Yield;

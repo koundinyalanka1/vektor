@@ -216,7 +216,7 @@ Use scalar integer and floating-point reference paths first. Validate rounding a
 
 The [kernel crate](../crates/vektor-kernel/src/lib.rs) implements `KernelState { scheduler, cycles, memory, storage, objects }` and `ThreadScheduler { queue: VecDeque<Thread> }`. Each runnable record carries ID, priority, IRQL, CPU, suspension state, optional wait handle and an absolute wake cycle. Boot starts one thread. The scheduler scans for the highest ready priority and preserves FIFO order among ties. A relative delay converts negative 100 ns units to cycles with upward rounding. Idle time advances to the next wake or frame edge.
 
-The `exports!` macro builds a constant ordinal-indexed array of optional signatures sized `0x177`, including reserved slot zero. The range accommodates build differences around the roughly 366 known exports. The table is sparse. Unknown functions fail with their ordinal. Known unsupported data imports fail at link time.
+The `exports!` macro builds a constant ordinal-indexed array of optional signatures sized `0x177`, including reserved slot zero. The range accommodates build differences around the roughly 366 known exports. The table is sparse. Unknown functions fail with their ordinal. Known unsupported data imports fail at link time. The [ABI check](../crates/vektor-kernel/tests/abi.rs) compares every implemented callable entry with the public NXDK import definition in CI. It checks the decorated name, argument bytes and ordinal. Behavioral coverage needs separate tests.
 
 ```rust
 exports! {
@@ -230,6 +230,7 @@ exports! {
 |---|---|
 | 3 | Return a display effect with format, pitch and physical address. Fixed 640×480 mode. |
 | 14, 15, 17, 23 | Allocate tagged and untagged kernel pool blocks, free by exact address and return block capacity. |
+| 19–21, 32–34, 51–58 | Interlocked integer and list operations. The single guest CPU performs a whole call before another scheduled thread can observe its writes. |
 | 46 | HalReadWritePCISpace dispatches a bounded configuration transaction to the same PCI device seen at ports 0xCF8 and 0xCFC. |
 | 49 | Stop on HalReturnToFirmware, retain the last frame. |
 | 99, 103, 104, 129, 160, 161, 238 | Delay, current IRQL and thread, raise to DPC level, raise/lower IRQL, yield. A thread at IRQL 2 or above retains the CPU across slices. |
@@ -246,6 +247,9 @@ exports! {
 | 224, 254, 255, 258 | Resume, start, start with custom context, and terminate. Optional guest system routines receive the start function and context. |
 | 260–263, 270–276, 279, 280, 286, 287, 289, 290, 296, 299, 300, 308, 310, 311, 313–317 | Counted string initialization, allocation, append, copy, comparison, case mapping, multibyte conversion and release. |
 | 267–269, 281–285, 292, 293, 297, 298, 307, 309, 318, 320 | Memory primitives, integer conversion, 64-bit arithmetic, generic access masks and fastcall byte swaps. |
+| 304, 305 | Convert NT ticks and 16-byte Gregorian TIME_FIELDS structures. Accept nonnegative signed NT timestamps and truncate submillisecond fields. |
+| 322, 324, 326 | Data exports for hardware flags, a synthetic 1.0.5838.1 kernel version tuple and an ANSI_STRING for `\\Device\\CdRom0\\default.xbe`. |
+| 329–334 | Read and write byte, word and dword port buffers through the device bus. Preflight up to 8 MiB of memory. |
 
 **[Runtime library](../crates/vektor-kernel/src/rtl.rs).** Descriptor lengths and capacities count bytes. UTF-16 storage uses little-endian code units. The single-byte path maps 0–255 directly and replaces unrepresentable output with `?`. Exact Xbox code-page and casing tables are pending. Snapshot sources before overlapping moves. Preflight all destination pages. The [pool allocator](../crates/vektor-kernel/src/memory.rs) shares the physical inventory with contiguous and virtual allocations. Subpage blocks use power-of-two size classes from 32 bytes. Larger requests reserve complete pages. Track allocation tags outside guest memory and rebuild the partial-page index on restore.
 
@@ -402,7 +406,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
 | M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Ring-zero descriptor tables and trap gates, width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, USB0 control and periodic transfers, XID input, dual rumble, guest AC’97 output and MCPX PCM/ADPCM buffer voices available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Orbit and Prism run on the scalar renderer, including programmable vertex projection and register combiners in Orbit. Orbit passes with both Rust and NXDK packaging. Validated Vulkan presentation, Prism draws and Orbit's guest vertex program and sampled texture on Linux Mesa. Stock SDK startup, complete shaders and Apple portability remain open. |
-| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. SPIR-V modules and device-specific Vulkan pipeline data persist across sessions. The kernel has 111 callable ordinals including dispatcher waits, critical sections, queued DPCs and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. A dedicated Linux ARM64 runner records per-frame counters. The optional DSP path processes an original GP program. Broader kernel coverage, DSP DMA, title traces and sustained device performance are pending. |
+| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. SPIR-V modules and device-specific Vulkan pipeline data persist across sessions. The kernel has 133 callable ordinals including dispatcher waits, critical sections, queued DPCs and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. A dedicated Linux ARM64 runner records per-frame counters. The optional DSP path processes an original GP program. Broader kernel coverage, DSP DMA, title traces and sustained device performance are pending. |
 
 ## 12. Verification and debugging
 

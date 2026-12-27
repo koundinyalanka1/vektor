@@ -163,6 +163,7 @@ jobs:
             lib/xboxkrnl
       - name: Compare an independent NXDK link and package
         run: |
+          NXDK_DIR="$PWD/target/nxdk" cargo test --locked -p vektor-kernel --test abi -- --ignored --nocapture
           make -C target/nxdk/tools/cxbe
           target/package-dusk target/nxdk
           target/package-dusk --orbit target/nxdk
