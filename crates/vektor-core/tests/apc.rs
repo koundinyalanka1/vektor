@@ -150,3 +150,62 @@ fn pending_write_survives_save_then_read_wakes_alertable_delay() {
     core.run_frame([Pad::default(); 4]).unwrap();
     assert_eq!(core.save_state().unwrap(), complete);
 }
+
+#[test]
+fn timer_dpc_can_wake_the_only_waiter_across_two_checkpoints() {
+    let mut file = probe::xbe();
+    for (i, id) in [108u32, 113, 107, 149, 159, 145, 49, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 0x1800 + i * 4;
+        let word = if id == 0 { 0 } else { 0x80000000 | id };
+        file[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let event = 0x80005300;
+    let timer = event + 32;
+    let dpc = event + 80;
+    let mut code = Vec::new();
+    call(&mut code, 0, &[event, 1, 0]);
+    call(&mut code, 1, &[timer, 0]);
+    call(&mut code, 2, &[dpc, 0x11300, event]);
+    call(&mut code, 3, &[timer, (-300000i32) as u32, u32::MAX, dpc]);
+    call(&mut code, 4, &[event, 0, 0, 0, 0]);
+    code.extend([0xa3, 120, 0x53, 0, 0x80]);
+    call(&mut code, 6, &[0]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut cb = vec![
+        0x8b, 0x44, 0x24, 8, 0xa3, 112, 0x53, 0, 0x80, // save context
+        0xb9,
+    ];
+    cb.extend(900_000u32.to_le_bytes());
+    cb.extend([0x49, 0x75, 0xfd]);
+    call(&mut cb, 5, &[event, 0, 0]);
+    cb.extend([0xa3, 116, 0x53, 0, 0x80, 0xc2, 16, 0]);
+    file[0x1300..0x1300 + cb.len()].copy_from_slice(&cb);
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    let step = |c: &mut XboxCore| c.run_frame([Pad::default(); 4]).unwrap();
+    let read = |c: &XboxCore, i: usize| {
+        u32::from_le_bytes(c.ram()[0x5300 + i..0x5304 + i].try_into().unwrap())
+    };
+    step(&mut c);
+    assert_eq!(read(&c, 32), 0x010a0008);
+    let waiting = c.save_state().unwrap();
+    step(&mut c);
+    assert_eq!(c.state(), State::Running);
+    assert_eq!(read(&c, 112), event);
+    let active = c.save_state().unwrap();
+    step(&mut c);
+    assert_eq!(c.state(), State::Halted);
+    assert_eq!(
+        [read(&c, 4), read(&c, 36), read(&c, 116), read(&c, 120)],
+        [0, 1, 0, 0]
+    );
+    let done = c.save_state().unwrap();
+    c.load_state(&waiting).unwrap();
+    step(&mut c);
+    assert!(c.save_state().unwrap() == active);
+    c.load_state(&active).unwrap();
+    step(&mut c);
+    assert!(c.save_state().unwrap() == done);
+}

@@ -23,6 +23,7 @@ pub(super) struct Deferred {
     blocked: BTreeMap<u32, u32>,
     pending: Vec<u32>,
     active: Option<Call>,
+    idle: Option<Thread>,
 }
 
 impl Deferred {
@@ -37,6 +38,7 @@ impl Deferred {
             ptr.encode(out);
         }
         self.active.encode(out);
+        self.idle.encode(out);
     }
     pub(super) fn restore(
         input: &mut Decoder<'_>,
@@ -72,11 +74,31 @@ impl Deferred {
             state.pending.push(ptr);
         }
         state.active = input.read()?;
+        if input.version() >= 20 {
+            state.idle = input.read()?;
+        }
+        if let Some(t) = &state.idle {
+            if state.active.is_none()
+                || t.wait.is_some()
+                || t.suspended
+                || t.wake != 0
+                || !(2..=31).contains(&t.irql)
+                || !scheduler
+                    .queue
+                    .iter()
+                    .any(|q| q.id == t.id && q.cpu.fs_base == t.cpu.fs_base)
+                || scheduler.queue.iter().any(|q| q.irql >= 2)
+            {
+                return Err(Corrupt);
+            }
+        }
         if let Some(call) = &state.active {
-            if !scheduler
-                .queue
-                .iter()
-                .any(|t| t.id == call.id && t.irql >= 2 && t.cpu.fs_base == call.cpu.fs_base)
+            let matches =
+                |t: &Thread| t.id == call.id && t.irql >= 2 && t.cpu.fs_base == call.cpu.fs_base;
+            if !state
+                .idle
+                .as_ref()
+                .map_or_else(|| scheduler.queue.iter().any(matches), matches)
             {
                 return Err(Corrupt);
             }
@@ -104,6 +126,36 @@ impl Deferred {
 }
 
 impl KernelState {
+    /// Run queued DPCs even when the only thread is parked on an object
+    /// signalled by the callback. Borrow its unused stack but leave the
+    /// real waiter in the scheduler to receive wakeups and APCs.
+    pub fn next_slice(&mut self) -> Option<(Thread, bool)> {
+        if let Some(t) = self.deferred.idle.take() {
+            return Some((t, true));
+        }
+        if let Some(t) = self.scheduler.next(self.cycles) {
+            return Some((t, false));
+        }
+        self.deferred.pending.first()?;
+        let mut t = self
+            .scheduler
+            .queue
+            .iter()
+            .find(|t| t.irql < 2 && t.cpu.interruptible() && !t.cpu.halted())?
+            .clone();
+        t.wake = 0;
+        t.suspended = false;
+        t.wait = None;
+        t.apc = Default::default();
+        Some((t, true))
+    }
+    pub fn end_slice(&mut self, t: Thread, borrowed: bool) {
+        if !borrowed {
+            self.scheduler.enqueue(t);
+        } else if self.executing_dpc() {
+            self.deferred.idle = Some(t);
+        }
+    }
     pub(super) fn executing_dpc(&self) -> bool {
         self.deferred.active.is_some()
     }

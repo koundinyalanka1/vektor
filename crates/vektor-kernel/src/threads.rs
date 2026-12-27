@@ -1,6 +1,7 @@
 //! One guest CPU, FIFO ordering among equal-priority waiters, no host threads.
 #[cfg(test)]
 mod dispatch_tests;
+mod guest;
 mod timers;
 mod waits;
 use super::*;
@@ -41,6 +42,8 @@ pub(super) enum Object {
 pub(super) struct Objects {
     pub entries: BTreeMap<u32, Object>,
     timers: std::collections::BTreeSet<(u64, u32)>,
+    guest_timers: std::collections::BTreeSet<(u64, u32)>,
+    guest_owners: BTreeMap<u32, u32>,
     next: u32,
     allocations: BTreeMap<u32, (u32, u32)>,
     template: Vec<u8>,
@@ -286,16 +289,17 @@ impl KernelState {
     pub(super) fn delay(&self, mem: &XboxMemory, ptr: u32) -> Result<u64, u32> {
         let mut bytes = [0; 8];
         mem.copy_from_guest(ptr, &mut bytes).map_err(|_| ACCESS)?;
-        let value = i64::from_le_bytes(bytes);
+        Ok(self.deadline_for(i64::from_le_bytes(bytes)))
+    }
+    fn deadline_for(&self, value: i64) -> u64 {
         let (base, interval) = if value > 0 {
             (0, (value as u64).saturating_sub(BOOT_TIME))
         } else {
             (self.cycles, value.unsigned_abs())
         };
         let cycles = (u128::from(interval) * u128::from(CPU_HZ)).div_ceil(10_000_000);
-        Ok(base
-            .saturating_add(cycles.min(u128::from(u64::MAX)) as u64)
-            .max(self.cycles))
+        base.saturating_add(cycles.min(u128::from(u64::MAX)) as u64)
+            .max(self.cycles)
     }
 }
 
@@ -370,6 +374,16 @@ impl KernelState {
         (self.scheduler.queue.len() as u32).encode(out);
         for t in &self.scheduler.queue {
             t.encode(out);
+        }
+        (self.objects.guest_timers.len() as u32).encode(out);
+        for &(due, p) in &self.objects.guest_timers {
+            due.encode(out);
+            p.encode(out);
+        }
+        (self.objects.guest_owners.len() as u32).encode(out);
+        for (&p, &id) in &self.objects.guest_owners {
+            p.encode(out);
+            id.encode(out);
         }
         self.deferred.save(out);
         self.storage.save(out);
@@ -529,6 +543,25 @@ impl KernelState {
         }
         if objects.allocations.keys().any(|id| !live.contains(id)) {
             return Err(Corrupt);
+        }
+        if input.version() >= 20 {
+            let mut seen = BTreeSet::new();
+            for _ in 0..input.count(guest::LIMIT)? {
+                let due = input.read()?;
+                let p = input.read()?;
+                if due <= cycles || !guest::valid_key(p) || !seen.insert(p) {
+                    return Err(Corrupt);
+                }
+                objects.guest_timers.insert((due, p));
+            }
+            for _ in 0..input.count(guest::LIMIT)? {
+                let p = input.read()?;
+                let id = input.read()?;
+                if !guest::valid_key(p) || !seen.insert(p) || !live.contains(&id) {
+                    return Err(Corrupt);
+                }
+                objects.guest_owners.insert(p, id);
+            }
         }
         let deferred = deferred::Deferred::restore(input, &scheduler)?;
         let storage = self.storage.restore(input)?;

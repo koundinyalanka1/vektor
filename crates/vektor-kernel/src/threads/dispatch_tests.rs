@@ -346,3 +346,122 @@ fn timed_out_wait_keeps_its_result_and_defers_the_apc() {
         Ok(apc::USER_APC)
     );
 }
+
+#[test]
+fn guest_events_and_semaphores_are_atomic_across_aliases() {
+    let (mut k, mut mem, mut t) = setup();
+    mem.map_image(0x4000, 4096, vektor_mem::RW).unwrap();
+    let event = 0x4000;
+    let sem = OUT + 32;
+    let array = OUT + 64;
+    k.guest_dispatch(108, &mut t, &mut mem, &[event, 1, 1])
+        .unwrap();
+    k.guest_dispatch(112, &mut t, &mut mem, &[sem, 0, 2])
+        .unwrap();
+    assert_eq!(mem.read_word(OUT + 8), Ok(event + 8));
+    mem.write_word(array, OUT).unwrap();
+    mem.write_word(array + 4, event).unwrap();
+    let args = [2, array, 0, 0, 0, 0, ZERO, 0];
+    assert_eq!(k.guest_dispatch(158, &mut t, &mut mem, &args), Err(INVALID));
+    mem.write_word(array + 4, BAD).unwrap();
+    assert_eq!(k.guest_dispatch(158, &mut t, &mut mem, &args), Err(ACCESS));
+    mem.write_word(array + 4, sem).unwrap();
+    assert_eq!(k.guest_dispatch(158, &mut t, &mut mem, &args), Ok(TIMEOUT));
+    assert_eq!(mem.read_word(event + 4), Ok(1));
+    assert_eq!(
+        k.guest_dispatch(132, &mut t, &mut mem, &[sem, 0, 3, 0]),
+        Err(0xc0000047)
+    );
+    assert_eq!(
+        k.guest_dispatch(132, &mut t, &mut mem, &[sem, 0, 2, 0]),
+        Ok(0)
+    );
+    assert_eq!(k.guest_dispatch(158, &mut t, &mut mem, &args), Ok(0));
+    assert_eq!(mem.read_word(event + 4), Ok(0));
+    let mut any = args;
+    any[2] = 1;
+    assert_eq!(k.guest_dispatch(158, &mut t, &mut mem, &any), Ok(1));
+    assert_eq!(mem.read_word(sem + 4), Ok(0));
+    assert_eq!(
+        k.guest_dispatch(145, &mut t, &mut mem, &[event, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(k.guest_dispatch(138, &mut t, &mut mem, &[OUT]), Ok(1));
+    for manual in [false, true] {
+        k.guest_dispatch(108, &mut t, &mut mem, &[event, u32::from(!manual), 0])
+            .unwrap();
+        for id in [4, 8] {
+            let mut w = t.clone();
+            w.id = id;
+            assert_eq!(
+                k.guest_dispatch(159, &mut w, &mut mem, &[event, 0, 0, 0, 0]),
+                Ok(TIMEOUT)
+            );
+            k.scheduler.enqueue(w);
+        }
+        assert_eq!(k.guest_dispatch(123, &mut t, &mut mem, &[OUT, 0, 0]), Ok(0));
+        assert_eq!(mem.read_word(event + 4), Ok(0));
+        assert_eq!(k.scheduler.next(0).unwrap().id, 4);
+        assert_eq!(k.scheduler.next(0).is_some(), manual);
+        k.scheduler.queue.clear();
+    }
+}
+#[test]
+fn guest_mutant_hands_off_to_waiter_on_owner_exit() {
+    let (mut k, mut mem, mut t) = setup();
+    let mut w = t.clone();
+    w.id = 4;
+    w.cpu.fs_base = OUT + 4096;
+    k.guest_dispatch(110, &mut t, &mut mem, &[OUT, 1]).unwrap();
+    let wait = [OUT, 0, 0, 0, 0];
+    let release = [OUT, 0, 0, 0];
+    assert_eq!(k.guest_dispatch(159, &mut t, &mut mem, &wait), Ok(0));
+    assert_eq!(mem.read_word(OUT + 4), Ok(u32::MAX));
+    assert_eq!(
+        k.guest_dispatch(131, &mut w, &mut mem, &release),
+        Err(0xc0000046)
+    );
+    assert_eq!(
+        k.guest_dispatch(131, &mut t, &mut mem, &release),
+        Ok(u32::MAX)
+    );
+    k.scheduler.enqueue(t);
+    let mut k = checkpoint(&k);
+    let t = k.scheduler.next(0).unwrap();
+    assert_eq!(k.guest_dispatch(159, &mut w, &mut mem, &wait), Ok(TIMEOUT));
+    k.scheduler.enqueue(w);
+    k.abandon_guest_mutants(&t, &mut mem).unwrap();
+    let mut w = k.scheduler.next(0).unwrap();
+    assert_eq!(w.cpu.gpr[EAX], 0x80);
+    assert_eq!(mem.read_word(OUT + 24), Ok(w.cpu.fs_base + 0x100));
+    assert_eq!(k.guest_dispatch(131, &mut w, &mut mem, &release), Ok(0));
+    assert_eq!(mem.read_word(OUT + 4), Ok(1));
+}
+#[test]
+fn guest_timer_preserves_phase_across_restore_and_cancels_by_address() {
+    let (mut k, mut mem, mut t) = setup();
+    let ms = CPU_HZ / 1000;
+    k.guest_dispatch(113, &mut t, &mut mem, &[OUT, 1]).unwrap();
+    let arm = [OUT, (-10000i32) as u32, u32::MAX, 2, 0];
+    assert_eq!(k.guest_dispatch(150, &mut t, &mut mem, &arm), Ok(0));
+    assert_eq!(k.guest_dispatch(150, &mut t, &mut mem, &arm), Ok(1));
+    assert_eq!(mem.read_word(OUT + 16), Ok(10000));
+    assert_eq!(
+        k.guest_dispatch(159, &mut t, &mut mem, &[OUT, 0, 0, 0, 0]),
+        Ok(TIMEOUT)
+    );
+    k.scheduler.enqueue(t);
+    let mut k = checkpoint(&k);
+    assert_eq!(k.timer_deadline(), Some(ms));
+    k.advance(&mut mem, ms * 8).unwrap();
+    assert_eq!(k.timer_deadline(), Some(9 * ms));
+    let mut w = k.scheduler.next(k.cycles).unwrap();
+    assert_eq!(w.cpu.gpr[EAX], 0);
+    assert_eq!(mem.read_word(OUT + 4), Ok(0));
+    k.advance(&mut mem, ms).unwrap();
+    assert_eq!(mem.read_word(OUT + 4), Ok(1));
+    assert_eq!(k.guest_dispatch(97, &mut w, &mut mem, &[OUT]), Ok(1));
+    assert_eq!(k.guest_dispatch(97, &mut w, &mut mem, &[OUT]), Ok(0));
+    assert_eq!(k.timer_deadline(), None);
+    assert_eq!(mem.read_word(OUT + 4), Ok(1));
+}

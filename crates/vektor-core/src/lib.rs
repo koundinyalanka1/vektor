@@ -448,7 +448,7 @@ impl XboxCore {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             }
-            let Some(mut t) = self.kernel.scheduler.next(now) else {
+            let Some((mut t, borrowed)) = self.kernel.next_slice() else {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             };
@@ -552,7 +552,7 @@ impl XboxCore {
                     }
                 }
             }
-            self.kernel.scheduler.enqueue(t);
+            self.kernel.end_slice(t, borrowed);
         }
         Ok(())
     }

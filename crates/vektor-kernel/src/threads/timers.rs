@@ -4,7 +4,13 @@ use super::*;
 
 impl KernelState {
     pub fn timer_deadline(&self) -> Option<u64> {
-        self.objects.timers.first().map(|(due, _)| *due)
+        self.objects
+            .timers
+            .first()
+            .into_iter()
+            .chain(self.objects.guest_timers.first())
+            .min()
+            .map(|(due, _)| *due)
     }
 
     pub(in crate::threads) fn timer_call(

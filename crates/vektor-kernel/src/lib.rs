@@ -110,20 +110,34 @@ exports! {
     56=>InterlockedFlushSList(Fastcall,1),
     57=>InterlockedPopEntrySList(Fastcall,1),
     58=>InterlockedPushEntrySList(Fastcall,2),
+    97=>KeCancelTimer(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
     101=>KeEnterCriticalRegion(Stdcall,0),
     103=>KeGetCurrentIrql(Stdcall,0),
     104=>KeGetCurrentThread(Stdcall,0),
     107=>KeInitializeDpc(Stdcall,3),
+    108=>KeInitializeEvent(Stdcall,3),
+    110=>KeInitializeMutant(Stdcall,2),
+    112=>KeInitializeSemaphore(Stdcall,3),
+    113=>KeInitializeTimerEx(Stdcall,2),
     119=>KeInsertQueueDpc(Stdcall,3),
     121=>KeIsExecutingDpc(Stdcall,0),
     122=>KeLeaveCriticalRegion(Stdcall,0),
+    123=>KePulseEvent(Stdcall,3),
     125=>KeQueryInterruptTime(Stdcall,0),
     126=>KeQueryPerformanceCounter(Stdcall,0),
     127=>KeQueryPerformanceFrequency(Stdcall,0),
     128=>KeQuerySystemTime(Stdcall,1),
     129=>KeRaiseIrqlToDpcLevel(Stdcall,0),
+    131=>KeReleaseMutant(Stdcall,4),
+    132=>KeReleaseSemaphore(Stdcall,4),
     137=>KeRemoveQueueDpc(Stdcall,1),
+    138=>KeResetEvent(Stdcall,1),
+    145=>KeSetEvent(Stdcall,3),
+    149=>KeSetTimer(Stdcall,4),
+    150=>KeSetTimerEx(Stdcall,5),
+    158=>KeWaitForMultipleObjects(Stdcall,8),
+    159=>KeWaitForSingleObject(Stdcall,5),
     160=>KfRaiseIrql(Fastcall,1),
     161=>KfLowerIrql(Fastcall,1),
     165=>MmAllocateContiguousMemory(Stdcall,1),
@@ -376,6 +390,7 @@ impl KernelState {
     pub fn advance(&mut self, mem: &mut XboxMemory, cycles: u64) -> GuestResult<()> {
         self.cycles += cycles;
         self.expire_timers();
+        self.expire_guest_timers(mem)?;
         let interrupt = ticks(self.cycles);
         publish_time(mem, INTERRUPT_PA, interrupt)?;
         publish_time(mem, SYSTEM_PA, BOOT_TIME + interrupt)?;
@@ -392,6 +407,7 @@ impl KernelState {
             if self.executing_dpc() {
                 return Err(Fault::Unsupported("thread exit in DPC"));
             }
+            self.abandon_guest_mutants(t, mem)?;
             self.terminate(t.id);
             return Ok(Effect::Terminate);
         }
@@ -479,6 +495,9 @@ impl KernelState {
                 }
             }
             101 | 122 | 277 | 278 | 291 | 294 | 295 | 306 => self.critical(n, t, mem, a[0])?,
+            97 | 108 | 110 | 112 | 113 | 123 | 131 | 132 | 138 | 145 | 149 | 150 | 158 | 159 => {
+                self.guest_dispatch(n, t, mem, &a).unwrap_or_else(|e| e)
+            }
             107 | 119 | 121 | 137 => self.dpc(n, mem, &a)?,
             103 => t.irql as u32,
             104 => cpu.fs_base.wrapping_add(0x100),

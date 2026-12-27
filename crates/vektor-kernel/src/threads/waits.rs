@@ -4,29 +4,35 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const ABANDONED: u32 = 0x80;
-const SEMAPHORE_LIMIT: u32 = 0xc0000047;
-const MUTANT_NOT_OWNED: u32 = 0xc0000046;
+pub(super) const SEMAPHORE_LIMIT: u32 = 0xc0000047;
+pub(super) const MUTANT_NOT_OWNED: u32 = 0xc0000046;
 const MUTANT_LIMIT: u32 = 0xc0000191;
-const MAX_HANDLES: usize = 64;
+pub(super) const MAX_HANDLES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Wait {
-    handles: Vec<u32>,
-    all: bool,
+    pub(super) handles: Vec<u32>,
+    pub(super) all: bool,
+    pub(super) guest: bool,
 }
 impl Wait {
     pub(super) fn single(h: u32) -> Self {
         Self {
+            guest: false,
             handles: vec![h],
             all: false,
         }
     }
     pub(super) fn contains(&self, h: u32) -> bool {
-        self.handles.contains(&h)
+        !self.guest && self.handles.contains(&h)
     }
     pub(super) fn validate(&self, objects: &Objects) -> Result<(), u32> {
         for (i, h) in self.handles.iter().enumerate() {
-            if !objects.entries.contains_key(h) {
+            if self.guest {
+                if !guest::valid_key(*h) {
+                    return Err(INVALID);
+                }
+            } else if !objects.entries.contains_key(h) {
                 return Err(INVALID_HANDLE);
             }
             if self.all && self.handles[..i].contains(h) {
@@ -36,7 +42,7 @@ impl Wait {
         Ok(())
     }
 
-    fn acquire(&self, objects: &mut Objects, id: u32) -> Result<Option<u32>, u32> {
+    pub(super) fn acquire(&self, objects: &mut Objects, id: u32) -> Result<Option<u32>, u32> {
         // Probe all operands before modifying any. A failed wait-all must
         // leave semaphores, auto-reset events and abandoned mutants intact.
         if self.all {
@@ -66,7 +72,11 @@ impl Snapshot for Wait {
     fn encode(&self, out: &mut Vec<u8>) {
         // Preserve the original single-handle encoding. Zero cannot be a
         // valid object handle and introduces a bounded wait list in v3.
-        if self.handles.len() == 1 {
+        if self.guest {
+            u32::MAX.encode(out);
+            self.all.encode(out);
+            self.handles.encode(out);
+        } else if self.handles.len() == 1 {
             self.handles[0].encode(out);
         } else {
             0u32.encode(out);
@@ -76,16 +86,21 @@ impl Snapshot for Wait {
     }
     fn decode(input: &mut Decoder<'_>) -> StateResult<Self> {
         let first = input.read()?;
-        if first != 0 {
+        let guest = input.version() >= 20 && first == u32::MAX;
+        if !guest && first != 0 {
             return Ok(Self::single(first));
         }
         let all = input.read()?;
         let n = input.count(MAX_HANDLES)?;
-        if n < 2 {
+        if n < (if guest { 1 } else { 2 }) {
             return Err(StateError::Corrupt);
         }
         let handles = (0..n).map(|_| input.read()).collect::<StateResult<_>>()?;
-        Ok(Self { handles, all })
+        Ok(Self {
+            handles,
+            all,
+            guest,
+        })
     }
 }
 impl Object {
@@ -300,6 +315,7 @@ impl KernelState {
                 (
                     Wait {
                         handles,
+                        guest: false,
                         all: a[2] == 0,
                     },
                     a[4],
@@ -331,13 +347,16 @@ impl KernelState {
         if let Some(result) = wait.acquire(&mut self.objects, t.id)? {
             return Ok(result);
         }
-        if alert as u8 != 0 && user_mode && t.irql == 0 && t.apc.arm(wake, self.cycles) {
-            return Ok(apc::USER_APC);
+        Ok(self.block_on(t, wait, wake, alert as u8 != 0 && user_mode))
+    }
+    pub(super) fn block_on(&self, t: &mut Thread, wait: Wait, wake: u64, alertable: bool) -> u32 {
+        if alertable && t.irql == 0 && t.apc.arm(wake, self.cycles) {
+            return apc::USER_APC;
         }
         if wake > self.cycles {
             t.wait = Some(wait);
             t.wake = wake;
         }
-        Ok(TIMEOUT)
+        TIMEOUT
     }
 }
