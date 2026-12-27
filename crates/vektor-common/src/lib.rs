@@ -63,6 +63,10 @@ pub struct CodeStamp {
 }
 
 pub trait Bus {
+    /// Whether a failed access hit a mapped page. No device reads or other side effects.
+    fn page_present(&self, _va: u32) -> bool {
+        false
+    }
     fn io_read(&mut self, port: u16, _bytes: usize) -> GuestResult<u32> {
         Err(Fault::Port(port))
     }

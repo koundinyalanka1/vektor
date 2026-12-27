@@ -415,7 +415,12 @@ impl X86Cpu {
             let block = cache.blocks[slot].as_ref().unwrap();
             last = Some(slot);
             for &op in &block.ops {
-                let result = self.execute(op, bus, cache.fast_fpu);
+                let debug = self.debug_active();
+                let result = if debug {
+                    self.debug_step(op, bus, cache.fast_fpu)
+                } else {
+                    self.execute(op, bus, cache.fast_fpu)
+                };
                 count += 1;
                 self.tsc = self.tsc.wrapping_add(OP_CYCLES);
                 let trap = match result {
@@ -428,7 +433,7 @@ impl X86Cpu {
                 if let Some(n) = trap {
                     return Ok((count, Exit::Kernel(n)));
                 }
-                if self.retire_shadow() || count == budget {
+                if self.retire_shadow() || count == budget || debug {
                     break;
                 }
             }

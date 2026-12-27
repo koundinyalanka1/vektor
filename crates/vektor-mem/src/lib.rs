@@ -305,6 +305,9 @@ pub struct CpuBus<'a, D> {
     pub devices: &'a mut D,
 }
 impl<D: Mmio> Bus for CpuBus<'_, D> {
+    fn page_present(&self, va: u32) -> bool {
+        device(va).is_some() || lookup(&self.memory.read_table, va).is_some()
+    }
     fn io_read(&mut self, port: u16, bytes: usize) -> GuestResult<u32> {
         self.devices.io_read(port, bytes)
     }

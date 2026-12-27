@@ -2,6 +2,7 @@
 //! code/stack segments and a per-thread FS until guest tables take over.
 use super::{Bus, ESP, Fault, GuestResult, MicroOp, Source, Width, X86Cpu};
 use Width::{Dword, Word};
+mod debug;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
 #[derive(Debug, Clone, Copy)]
@@ -242,7 +243,7 @@ impl X86Cpu {
         self.system.selectors[s as usize] = sel;
         self.system.bases[s as usize] = base;
         if s == 2 {
-            self.system.shadow = 2;
+            self.system.shadow = 4; // SS additionally inhibits debug exceptions
         }
         if s == 4 {
             self.fs_base = base;
@@ -304,6 +305,7 @@ impl X86Cpu {
             flags & !(0x4100 | if kind == 0x8e { 512 } else { 0 }),
             Dword,
         );
+        self.flags.set_resume(false);
         self.system.shadow = 0;
         self.install(1, cs, base);
         Ok((lo & 65535) | (hi & 0xffff0000))
@@ -358,7 +360,11 @@ impl X86Cpu {
         if self.system.shadow == 0 {
             return false;
         }
-        self.system.shadow -= 1;
+        self.system.shadow = match self.system.shadow {
+            4 => 3,
+            2 => 1,
+            _ => 0,
+        };
         self.system.shadow == 0
     }
     pub(super) fn deliver_irq(&mut self, bus: &mut impl Bus) -> GuestResult<bool> {
@@ -377,6 +383,7 @@ impl X86Cpu {
         if self.system.idt.is_none() {
             return Err(e);
         }
+        let mut error = None;
         let vector = match e {
             Fault::Instruction { .. } => 6,
             Fault::Divide { .. } => 0,
@@ -390,13 +397,36 @@ impl X86Cpu {
                 }
             }
             Fault::Protection(code) => {
-                self.eip = self.gate(bus, 13, self.eip, Some(code))?;
-                return Ok(());
+                error = Some(code);
+                13
+            }
+            Fault::Read(va) | Fault::Write(va) | Fault::Execute(va) => {
+                self.system.cr[2] = va;
+                // Coppermine predates the instruction-fetch error bit.
+                let present = u32::from(bus.page_present(va));
+                let write = u32::from(matches!(e, Fault::Write(_)));
+                let user = u32::from(self.system.selectors[1] & 3 == 3);
+                error = Some(present | write << 1 | user << 2);
+                14
             }
             _ => return Err(e),
         };
-        self.eip = self.interrupt(bus, vector, self.eip)?;
-        Ok(())
+        let saved = self.flags;
+        self.flags.set_resume(true);
+        match self.gate(bus, vector, self.eip, error) {
+            Ok(handler) => {
+                self.eip = handler;
+                Ok(())
+            }
+            Err(fault) => {
+                self.flags = saved;
+                Err(if fault == BAD_GATE && vector == 14 {
+                    e
+                } else {
+                    fault
+                })
+            }
+        }
     }
     fn pointer(&self, bus: &impl Bus, p: u32, w: Width) -> GuestResult<(u32, u16)> {
         Ok((
@@ -623,6 +653,7 @@ impl X86Cpu {
                         return Err(Fault::Unsupported("virtual-8086 IRET"));
                     }
                     self.flags.load_flags(word, w);
+                    self.flags.set_resume(w == Dword && word & 0x10000 != 0);
                 }
                 self.install(1, sel, base);
                 self.gpr[ESP] = sp.wrapping_add((2 + u32::from(flags)) * n + u32::from(pop));

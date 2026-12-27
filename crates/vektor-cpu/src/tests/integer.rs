@@ -599,3 +599,91 @@ fn tsc_msr_offset_and_fast_system_call_pair() {
         (128, 500, 0)
     );
 }
+
+fn debug_program(instructions: &[u8]) -> (X86Cpu, Flat, BlockCache) {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x1d, 100, 0, 0, 0, // LIDT
+        0x0f, 0x23, 0xc0, // MOV DR0,EAX
+        0x0f, 0x23, 0xf9, // MOV DR7,ECX
+    ]);
+    m.write_bytes(13, instructions).unwrap();
+    m.write_bytes(100, &[15, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(136, 0x80040).unwrap();
+    m.write32(140, 0x8e00).unwrap();
+    m.write_bytes(64, &[0x0f, 0x21, 0xf2, 0xcf]).unwrap(); // MOV EDX,DR6; IRETD
+    c.run(&mut m, &mut cache, 1).unwrap();
+    (c, m, cache)
+}
+#[test]
+fn instruction_breakpoint_rf_survives_iret_and_one_instruction() {
+    let (mut c, mut m, mut cache) = debug_program(&[0x43, 0xeb, 0xfd]);
+    c.gpr[EAX] = 13;
+    c.gpr[ECX] = 1;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!(
+        (c.eip, c.gpr[3], m.read32(500), m.read32(508)),
+        (64, 0, Ok(13), Ok(0x10202))
+    );
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.gpr[EDX] & 15, c.flags.materialize()), (1, 0x10202));
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[3]), (64, 1));
+}
+#[test]
+fn data_breakpoints_use_access_width_and_trap_after_completion() {
+    for (ctrl, expected) in [(1, 23), (3, 18), (13, 23)] {
+        let (mut c, mut m, mut cache) = debug_program(&[0xa1, 200, 0, 0, 0, 0xa3, 200, 0, 0, 0]);
+        c.gpr[EAX] = 203;
+        c.gpr[ECX] = (ctrl << 16) | 1;
+        m.write32(200, 0xcafebabe).unwrap();
+        c.run(&mut m, &mut cache, if expected == 23 { 4 } else { 3 })
+            .unwrap();
+        assert_eq!(
+            (c.eip, c.gpr[EAX], m.read32(500), m.read32(508)),
+            (64, 0xcafebabe, Ok(expected), Ok(0x202))
+        );
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!((c.eip, c.gpr[EDX] & 15), (expected, 1));
+    }
+}
+#[test]
+fn general_detect_traps_before_mov_dr_then_clears_for_handler() {
+    let (mut c, mut m, mut cache) = debug_program(&[0x0f, 0x21, 0xfb]);
+    c.gpr[ECX] = 0x2000;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[3], m.read32(500)), (64, 0, Ok(13)));
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[EDX] & 0x2000, c.gpr[3]), (16, 0x2000, 0x400));
+}
+#[test]
+fn popfd_single_step_defers_until_after_mov_ss_shadow() {
+    let (mut c, mut m, mut cache) =
+        debug_program(&[0x68, 2, 3, 0, 0, 0x9d, 0x8e, 0xd0, 0x43, 0x90]);
+    c.gpr[EAX] = 16;
+    c.run(&mut m, &mut cache, 6).unwrap();
+    assert_eq!(
+        (c.eip, c.gpr[3], m.read32(500), m.read32(508)),
+        (64, 1, Ok(22), Ok(0x302))
+    );
+    assert_eq!(c.flags.materialize(), 2);
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!(
+        (c.eip, c.gpr[EDX] & 0x4000, m.read32(500)),
+        (64, 0x4000, Ok(23))
+    );
+}
+#[test]
+fn fetch_page_fault_retries_the_instruction_after_mapping() {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0, 0xff, 0xe0]);
+    m.write_bytes(100, &[119, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(240, 0x80040).unwrap();
+    m.write32(244, 0x8e00).unwrap();
+    m.write_bytes(64, &[0x59, 0x0f, 0x20, 0xd2, 0xcf]).unwrap();
+    c.gpr[EAX] = 512;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, m.read32(496), m.read32(500)), (64, Ok(0), Ok(512)));
+    m.0.push(0x43);
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!((c.eip, c.gpr[EDX], c.gpr[3]), (513, 512, 1));
+    assert_eq!(c.flags.debug_bits(), 0);
+}

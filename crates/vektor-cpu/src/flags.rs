@@ -120,8 +120,14 @@ impl LazyFlags {
         const LOW: u32 = SF | ZF | AF | PF | CF;
         self.bits = (self.materialize() & !LOW) | (value & LOW);
     }
+    pub(crate) fn debug_bits(&self) -> u32 {
+        self.bits & 0x10100
+    }
+    pub(crate) fn set_resume(&mut self, on: bool) {
+        self.bits = (self.bits & !0x10000) | (u32::from(on) << 16);
+    }
     pub(crate) fn load_flags(&mut self, value: u32, width: super::Width) {
-        // Flat kernel execution. Keep reserved bits fixed and leave VM/RF clear.
+        // Flat kernel execution. Keep reserved bits fixed and leave VM/RF unchanged.
         let mask = 0x0024_7fd5 & width.mask();
         self.bits = (self.materialize() & !mask) | (value & mask) | 2;
     }

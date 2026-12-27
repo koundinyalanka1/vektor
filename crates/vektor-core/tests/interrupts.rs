@@ -132,3 +132,71 @@ fn kernel_port_buffers_and_data_imports() {
         br"\Device\CdRom0\default.xbe"
     );
 }
+
+#[test]
+fn page_fault_gate_reports_cr2_and_distinguishes_read_write_and_protection() {
+    let mut file = probe::xbe();
+    let mut code = vec![
+        0xbf, 0, 0x52, 0, 0x80, // EDI points at the fault log
+        0x0f, 1, 0x1d, 0, 0x13, 1, 0, 0xa1, 0, 0, 0, 0, // read absent
+        0xa3, 0, 0, 0, 0, // write absent
+        0xa3, 0, 0, 1, 0, // write read-only XBE header
+    ];
+    code.extend(STOP);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let handler = [
+        0x58, 0xab, // pop error code and log it
+        0x0f, 0x20, 0xd0, 0xab, // CR2
+        0x8b, 4, 0x24, 0xab, // saved PC
+        0x8b, 0x44, 0x24, 8, 0xab, // flags
+        0x83, 4, 0x24, 5, 0xcf, // skip this access, IRET
+    ];
+    file[0x1200..0x1200 + handler.len()].copy_from_slice(&handler);
+    file[0x1300..0x1306].copy_from_slice(&[0xff, 1, 0, 0x14, 1, 0]);
+    let gate = 0x1400 + 14 * 8;
+    file[gate..gate + 8].copy_from_slice(&[0, 0x12, 8, 0, 0, 0x8e, 1, 0]);
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    let words: Vec<_> = c.ram()[0x5200..0x5230]
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            0, 0, 0x1100c, 0x10202, 2, 0, 0x11011, 0x10202, 3, 0x10000, 0x11016, 0x10202
+        ]
+    );
+}
+
+#[test]
+fn debug_extension_port_breakpoint_reports_completed_in_instruction() {
+    for (de, want) in [(0, 0), (8, 1)] {
+        let mut file = probe::xbe();
+        let mut code = vec![
+            0x0f, 1, 0x1d, 0, 0x13, 1, 0, 0x0f, 0x20, 0xe0, 0x83, 0xc8, de, 0x0f, 0x22,
+            0xe0, // CR4.DE
+            0xb8, 0x21, 0, 0, 0, 0x0f, 0x23, 0xc0, // DR0, PIC mask
+            0xb8, 1, 0, 2, 0, 0x0f, 0x23, 0xf8, // DR7, I/O byte watch
+            0xe4, 0x21, // IN AL,21h
+        ];
+        code.extend(STOP);
+        file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        let handler = [
+            0xa2, 0, 0x53, 0, 0x80, // returned mask
+            0x0f, 0x21, 0xf0, 0xa2, 1, 0x53, 0, 0x80, // DR6
+            0x8b, 4, 0x24, 0xa3, 4, 0x53, 0, 0x80, 0xcf, // saved PC
+        ];
+        file[0x1200..0x1200 + handler.len()].copy_from_slice(&handler);
+        file[0x1300..0x1306].copy_from_slice(&[0xff, 1, 0, 0x14, 1, 0]);
+        file[0x1408..0x1410].copy_from_slice(&[0, 0x12, 8, 0, 0, 0x8e, 1, 0]);
+        let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+        c.run_frame([Pad::default(); 4]).unwrap();
+        assert_eq!(c.state(), State::Halted);
+        assert_eq!(c.ram()[0x5300], 255 * want);
+        assert_eq!(c.ram()[0x5301] & 15, want);
+        let return_pc = u32::from_le_bytes(c.ram()[0x5304..0x5308].try_into().unwrap());
+        assert_eq!(return_pc, 0x11022 * u32::from(want));
+    }
+}
