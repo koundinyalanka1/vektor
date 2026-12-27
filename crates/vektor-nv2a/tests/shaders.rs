@@ -101,3 +101,60 @@ fn validate_for_vulkan_1_0() {
         assert!(tool.wait().unwrap().success(), "invalid module {n}");
     }
 }
+
+#[test]
+#[ignore = "requires the SPIRV-Cross validation tool on PATH"]
+fn translate_for_macos_and_ios() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    for (n, words) in shaders().into_iter().enumerate() {
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        for sdk in ["macosx", "iphoneos"] {
+            let mut cross = Command::new("spirv-cross");
+            cross.args(["-", "--msl", "--msl-version", "20100"]);
+            if sdk == "iphoneos" {
+                cross.arg("--msl-ios");
+            }
+            let mut child = cross
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{sdk} translation of module {n}");
+            let source = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                source.contains("vertex ") || source.contains("fragment "),
+                "{sdk} module {n} has no entry point"
+            );
+            // On an Apple developer host, opt in to actual SDK compilation.
+            if std::env::var_os("VEKTOR_COMPILE_METAL").is_some() {
+                let mut metal = Command::new("xcrun")
+                    .args([
+                        "--sdk",
+                        sdk,
+                        "metal",
+                        "-x",
+                        "metal",
+                        "-c",
+                        "-",
+                        "-o",
+                        "/dev/null",
+                    ])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                metal
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(source.as_bytes())
+                    .unwrap();
+                assert!(metal.wait().unwrap().success(), "{sdk} rejected module {n}");
+            }
+        }
+    }
+}

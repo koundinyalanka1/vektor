@@ -307,7 +307,7 @@ The [SPIR-V writer](../crates/vektor-nv2a/src/spirv.rs) emits Vulkan 1.0 modules
 | Set 0 binding 2 | Combined image sampler when TEX0 is referenced. Use normalized coordinates. |
 | Color output | Location 0 RGBA with the final RGB equation and G alpha |
 
-[Validation](../crates/vektor-nv2a/tests/shaders.rs) checks deterministic output, stage and capability. With Khronos SPIRV-Tools on PATH run `cargo test -p vektor-nv2a --test shaders -- --include-ignored` to validate Orbit, 112 MAC/ILU combinations, four final combiners and three general-stage shaders. Binary validation alone cannot establish driver output. The default renderer still executes the scalar reference.
+[Validation](../crates/vektor-nv2a/tests/shaders.rs) checks deterministic output, stage and capability. With Khronos SPIRV-Tools and SPIRV-Cross on PATH run `cargo test -p vektor-nv2a --test shaders -- --include-ignored` to validate Orbit, 112 MAC/ILU combinations, four final combiners and three general-stage shaders. Linux CI also translates all 120 modules to Metal Shading Language 2.1 for macOS and iOS using SPIRV-Cross as an independent test tool. On a Mac with both SDKs and the Metal toolchain installed, set `VEKTOR_COMPILE_METAL=1` to compile each translation with `xcrun`. Neither translation nor compilation establishes driver output. The default renderer still executes the scalar reference.
 
 ### Persistent shader modules
 
