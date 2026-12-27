@@ -418,14 +418,15 @@ impl KernelState {
             .ok_or(Fault::Ordinal(n))?;
         let cpu = &mut t.cpu;
         let sp = cpu.gpr[ESP];
-        let ret = mem.read_word(sp)?;
+        let ret = mem.stack_word(cpu.paging(), sp)?;
         let mut a = [0; 10];
         let mut stack = 4;
         for (i, arg) in a.iter_mut().take(export.words).enumerate() {
             if matches!(export.abi, Abi::Fastcall) && i < 2 {
                 *arg = cpu.gpr[[ECX, EDX][i]];
             } else {
-                *arg = mem.read_word(sp.checked_add(stack).ok_or(Fault::Read(sp))?)?;
+                *arg =
+                    mem.stack_word(cpu.paging(), sp.checked_add(stack).ok_or(Fault::Read(sp))?)?;
                 stack += 4;
             }
         }

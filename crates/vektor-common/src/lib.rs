@@ -40,6 +40,7 @@ pub enum Fault {
     FloatingPoint,
     Simd,
     Protection(u32),
+    Segment { vector: u8, code: u32 },
     Page { address: u32, code: u32 },
     Divide { eip: u32 },
     Ordinal(u16),
@@ -94,6 +95,10 @@ pub trait Bus {
     fn fetch8(&self, va: u32) -> GuestResult<u8>;
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()>;
+    /// Implicit descriptor and task-state reads use supervisor permissions.
+    fn read_system(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        self.read_bytes(va, out)
+    }
     fn write_bytes(&mut self, va: u32, bytes: &[u8]) -> GuestResult<()>;
     /// Check write permission without performing a read or touching MMIO.
     fn validate_write(&self, va: u32, len: usize) -> GuestResult<()>;

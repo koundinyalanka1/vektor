@@ -4,6 +4,7 @@ use super::{Bus, ESP, Fault, GuestResult, MicroOp, Source, Width, X86Cpu};
 use Width::{Dword, Word};
 mod counters;
 mod debug;
+mod privilege;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +39,7 @@ pub(super) enum SysOp {
     Arpl,
     Bound,
     Enable(bool),
-    Interrupt(u8, bool),
+    Interrupt(u8, bool, bool),
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -62,6 +63,7 @@ pub(super) struct SystemState {
     ldt: Table,
     ldtr: u16,
     tr: u16,
+    task: Option<Table>,
     cr: [u32; 5],
     dr: [u32; 8],
     sysenter: [u32; 3],
@@ -80,6 +82,7 @@ impl Default for SystemState {
             ldt: Table::default(),
             ldtr: 0,
             tr: 0,
+            task: None,
             cr: [0x80010033, 0, 0, 0, 0x600],
             dr: [0, 0, 0, 0, 0, 0, 0xffff0ff0, 0x400],
             sysenter: [0; 3],
@@ -99,6 +102,7 @@ impl Snapshot for SystemState {
         self.ldt.encode(out);
         self.ldtr.encode(out);
         self.tr.encode(out);
+        self.task.encode(out);
         self.cr.encode(out);
         self.dr.encode(out);
         self.sysenter.encode(out);
@@ -119,6 +123,11 @@ impl Snapshot for SystemState {
             ldt: input.read()?,
             ldtr: input.read()?,
             tr: input.read()?,
+            task: if input.version() >= 22 {
+                input.read()?
+            } else {
+                None
+            },
             cr: input.read()?,
             dr: input.read()?,
             sysenter: input.read()?,
@@ -221,30 +230,8 @@ impl X86Cpu {
         let Some(p) = table.entry(sel >> 3) else {
             return Ok(None);
         };
-        Ok(Some(Descriptor::decode(
-            word_at(bus, p, Dword)?,
-            word_at(bus, p.wrapping_add(4), Dword)?,
-        )))
-    }
-    fn segment(&self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<u32> {
-        if sel & !3 == 0 && !matches!(s, 1 | 2) {
-            return Ok(0);
-        }
-        let d = self.descriptor(bus, sel)?.ok_or(BAD_SEG)?;
-        let flat = d.base == 0
-            && d.rights & 0x400000 != 0
-            && d.limit == u32::MAX
-            && sel & 3 == 0
-            && d.rights & 0x6000 == 0;
-        let ok = match s {
-            1 => flat && d.kind() >= 24,
-            2 => flat && d.accessible(sel, true),
-            _ => d.accessible(sel, false),
-        };
-        if !ok || d.rights & 0x8000 == 0 {
-            return Err(BAD_SEG);
-        }
-        Ok(d.base)
+        let [lo, hi] = privilege::pair(bus, p)?;
+        Ok(Some(Descriptor::decode(lo, hi)))
     }
     fn install(&mut self, s: u8, sel: u16, base: u32) {
         self.system.selectors[s as usize] = sel;
@@ -262,7 +249,7 @@ impl X86Cpu {
         Ok(())
     }
     fn save_frame(&mut self, bus: &mut impl Bus, w: Width, values: &[u32]) -> GuestResult<()> {
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 24];
         let n = w.bytes();
         for (slot, value) in buf.chunks_exact_mut(n).zip(values) {
             slot.copy_from_slice(&value.to_le_bytes()[..n]);
@@ -275,57 +262,10 @@ impl X86Cpu {
         Ok(())
     }
     fn interrupt(&mut self, bus: &mut impl Bus, vector: u8, ret: u32) -> GuestResult<u32> {
-        self.gate(bus, vector, ret, None)
-    }
-    fn gate(
-        &mut self,
-        bus: &mut impl Bus,
-        vector: u8,
-        ret: u32,
-        error: Option<u32>,
-    ) -> GuestResult<u32> {
-        if self.system.selectors[1] & 3 != 0 {
-            return Err(Fault::Unsupported("privilege-changing interrupt"));
-        }
-        let p = self
-            .system
-            .idt
-            .and_then(|t| t.entry(u16::from(vector)))
-            .ok_or(BAD_GATE)?;
-        let lo = word_at(bus, p, Dword)?;
-        let hi = word_at(bus, p.wrapping_add(4), Dword)?;
-        let kind = (hi >> 8) & 0x9f;
-        if !matches!(kind, 0x8e | 0x8f) {
-            return Err(BAD_GATE);
-        }
-        let cs = (lo >> 16) as u16;
-        let base = self.segment(bus, 1, cs)?;
-        let flags = self.flags.materialize();
-        let frame = [
-            error.unwrap_or(0),
-            ret,
-            u32::from(self.system.selectors[1]),
-            flags,
-        ];
-        self.save_frame(bus, Dword, &frame[usize::from(error.is_none())..])?;
-        self.flags.load_flags(
-            flags & !(0x4100 | if kind == 0x8e { 512 } else { 0 }),
-            Dword,
-        );
-        self.flags.set_resume(false);
-        self.system.shadow = 0;
-        self.install(1, cs, base);
-        Ok((lo & 65535) | (hi & 0xffff0000))
+        self.gate(bus, vector, ret, None, false)
     }
     pub(super) fn configure_pages(&self, bus: &mut impl Bus) {
-        let cr = self.system.cr;
-        let active = cr[3] & !31 != 0;
-        bus.set_paging(active.then_some(vektor_common::Paging {
-            cr3: cr[3],
-            cr4: cr[4],
-            user: self.system.selectors[1] & 3 == 3,
-            write_protect: cr[0] & (1 << 16) != 0,
-        }));
+        self.set_access(bus, self.cpl());
     }
     pub fn interruptible(&self) -> bool {
         self.system.shadow == 0 && self.flags.interrupts()
@@ -413,6 +353,10 @@ impl X86Cpu {
                     6
                 }
             }
+            Fault::Segment { vector, code } => {
+                error = Some(code);
+                vector
+            }
             Fault::Protection(code) => {
                 error = Some(code);
                 13
@@ -435,7 +379,7 @@ impl X86Cpu {
         };
         let saved = self.flags;
         self.flags.set_resume(true);
-        match self.gate(bus, vector, self.eip, error) {
+        match self.gate(bus, vector, self.eip, error, false) {
             Ok(handler) => {
                 self.eip = handler;
                 Ok(())
@@ -474,10 +418,6 @@ impl X86Cpu {
                     | SysOp::Msr(_)
                     | SysOp::Sysenter(false)
                     | SysOp::Group(2 | 3 | 10 | 11 | 14 | 15)
-                    | SysOp::Enable(_)
-                    | SysOp::Port { .. }
-                    | SysOp::Far(_)
-                    | SysOp::Return { .. }
             )
         {
             return Err(Fault::Protection(0));
@@ -599,6 +539,7 @@ impl X86Cpu {
                 repeat,
             } => {
                 let port = src.read(self, bus, Word)? as u16;
+                self.check_io(bus, port, w)?;
                 if let Some(mode) = string {
                     if repeat && self.gpr[1] & mode.mask() == 0 {
                         return Ok(());
@@ -669,25 +610,14 @@ impl X86Cpu {
                 if call {
                     self.save_frame(bus, w, &[*next, u32::from(self.system.selectors[1])])?;
                 }
-                self.install(1, sel, base);
+                self.install(1, (sel & !3) | self.cpl(), base);
                 *next = pc;
             }
-            SysOp::Return { flags, pop } => {
-                let (pc, sel) = self.pointer(bus, sp, w)?;
-                let base = self.segment(bus, 1, sel)?;
-                if flags {
-                    let word = word_at(bus, sp.wrapping_add(2 * n), w)?;
-                    if word & 0x20000 != 0 {
-                        return Err(Fault::Unsupported("virtual-8086 IRET"));
-                    }
-                    self.flags.load_flags(word, w);
-                    self.flags.set_resume(w == Dword && word & 0x10000 != 0);
-                }
-                self.install(1, sel, base);
-                self.gpr[ESP] = sp.wrapping_add((2 + u32::from(flags)) * n + u32::from(pop));
-                *next = pc;
-            }
+            SysOp::Return { flags, pop } => *next = self.return_far(bus, w, flags, pop)?,
             SysOp::Enable(set) => {
+                if self.cpl() > self.iopl() {
+                    return Err(Fault::Protection(0));
+                }
                 if set && !self.flags.interrupts() {
                     self.system.shadow = 2
                 }
@@ -695,9 +625,9 @@ impl X86Cpu {
                 self.flags
                     .load_flags((f & !512) | (u32::from(set) << 9), Dword);
             }
-            SysOp::Interrupt(vector, conditional) => {
+            SysOp::Interrupt(vector, conditional, software) => {
                 if !conditional || self.flags.condition(0) {
-                    *next = self.interrupt(bus, vector, *next)?;
+                    *next = self.gate(bus, vector, *next, None, software)?;
                 }
             }
             SysOp::Bound => {
@@ -721,7 +651,7 @@ impl X86Cpu {
             SysOp::Inspect(limit) => {
                 let sel = src.read(self, bus, Word)? as u16;
                 let valid = self.descriptor(bus, sel)?.filter(|d| {
-                    d.visible(sel)
+                    d.visible(self.effective_selector(sel))
                         && (matches!(d.kind(), 1 | 2 | 3 | 9 | 11 | 16..=31)
                             || (!limit && matches!(d.kind(), 4 | 5 | 12)))
                 });
@@ -769,6 +699,10 @@ impl X86Cpu {
                                 .ok_or(BAD_SEG)?;
                             bus.write_bytes(p.wrapping_add(5), &[((d.rights >> 8) as u8) | 2])?;
                             self.system.tr = sel;
+                            self.system.task = (d.kind() == 9).then_some(Table {
+                                base: d.base,
+                                limit: d.limit,
+                            });
                         } else {
                             return Err(BAD_SEG);
                         }
@@ -778,7 +712,7 @@ impl X86Cpu {
                     let sel = src.read(self, bus, Word)? as u16;
                     let ok = self
                         .descriptor(bus, sel)?
-                        .is_some_and(|d| d.accessible(sel, g == 5));
+                        .is_some_and(|d| d.accessible(self.effective_selector(sel), g == 5));
                     self.flags.set_zero(ok);
                 }
                 8 | 9 => {

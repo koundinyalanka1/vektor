@@ -362,6 +362,12 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
             generation: mem.generations[page as usize],
         })
     }
+    fn read_system(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        if let Some(c) = self.paging {
+            return self.paged_read(Paging { user: false, ..c }, va, out);
+        }
+        self.memory.borrow().copy_from_guest(va, out)
+    }
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
         if let Some(c) = self.paging {
             return self.paged_read(c, va, out);

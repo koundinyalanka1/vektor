@@ -207,7 +207,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 0
             },
         }),
-        0xf1 => Op::System(SysOp::Interrupt(1, false)), // ICEBP
+        0xf1 => Op::System(SysOp::Interrupt(1, false, false)), // ICEBP
         0xcc..=0xce => Op::System(SysOp::Interrupt(
             match opcode {
                 0xcc => 3,
@@ -215,6 +215,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 _ => 4,
             },
             opcode == 0xce,
+            true,
         )),
         0xfa | 0xfb => Op::System(SysOp::Enable(opcode == 0xfb)),
         0xf4 => Op::System(SysOp::Halt),

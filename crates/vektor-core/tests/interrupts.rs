@@ -254,3 +254,112 @@ fn guest_paging_rebinds_cached_code_and_retries_faulting_store() {
     assert_eq!(word(0x22000), 0x25063);
     assert_eq!(word(0x21000), 0x24023);
 }
+
+fn privilege_guest() -> Vec<u8> {
+    let mut file = probe::xbe();
+    file[0x400] |= 1; // LTR sets the busy bit in the GDT
+    file[0x1300..0x1306].copy_from_slice(&[47, 0, 0, 0x16, 1, 0]); // GDTR
+    file[0x1308..0x130e].copy_from_slice(&[255, 1, 0, 0x14, 1, 0]); // IDTR
+    for (index, rights) in [(1, 0x9b), (2, 0x93), (3, 0xfb), (4, 0xf3)] {
+        let p = 0x1600 + index * 8;
+        file[p..p + 8].copy_from_slice(&[255, 255, 0, 0, 0, rights, 0xcf, 0]);
+    }
+    file[0x1628..0x1630].copy_from_slice(&[127, 0, 0, 0x17, 1, 0x89, 0, 0]); // available 32-bit TSS
+    file[0x1704..0x170c].copy_from_slice(&[0, 0x90, 0, 0, 16, 0, 0, 0]); // ESP0 and SS0
+    file[0x1766] = 104; // I/O bitmap begins just after 32-bit TSS
+    file[0x176c] = 1; // port 0x20 denied, 0x21 enabled
+    for (vector, pc, rights) in [
+        (13, 0x40, 0x8e),
+        (14, 0x60, 0x8e),
+        (48, 0, 0xee),
+        (49, 0x80, 0x8e),
+        (50, 0x80, 0xee),
+    ] {
+        let p = 0x1400 + vector * 8;
+        file[p..p + 8].copy_from_slice(&[pc, 0x12, 8, 0, 0, rights, 1, 0]);
+    }
+    let mut code = vec![
+        0x0f, 1, 0x15, 0, 0x13, 1, 0, 0x0f, 1, 0x1d, 8, 0x13, 1, 0, 0xb8, 40, 0, 0, 0, 0x0f, 0,
+        0xd8, // LTR AX
+        0xc6, 5, 0x2b, 0x16, 1, 0,
+        0, // change descriptor base after LTR to test the hidden cache
+        0xbc, 0, 0x90, 0, 0,
+    ];
+    for (pa, v) in [
+        (0x20000, 0x21007u32),
+        (0x21014, 0x5007),
+        (0x21018, 0x6003),
+        (0x2101c, 0x7007),
+        (0x21020, 0x8003),
+        (0x21044, 0x11007),
+    ] {
+        code.extend([0xc7, 5]);
+        code.extend((0x80000000u32 | pa).to_le_bytes());
+        code.extend(v.to_le_bytes());
+    }
+    code.extend([
+        0xb8, 0, 0, 2, 0, 0x0f, 0x22, 0xd8, // guest page directory
+        0x6a, 35, 0x68, 0, 0x80, 0, 0, 0x68, 2, 2, 0, 0, 0x6a, 27, 0x68, 0, 0x11, 1, 0, 0xcf,
+    ]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let user = [
+        0x66, 0xb8, 35, 0, 0x8e, 0xd8, 0x8e, 0xc0, // user data segments
+        0x68, 2, 0x30, 0, 0, 0x9d, 0x9c, 0x58, 0xa3, 0, 0x50, 0, 0, // attempt IOPL=3, IF=0
+        0xb9, 0x80, 0x84, 0x1e, 0, 0x49, 0x75, 0xfd, // frame boundary at CPL 3
+        0xcd, 48, // enter allowed gate, then IRET to this stack
+        0x89, 0x25, 4, 0x50, 0, 0, 0xbf, 32, 0x50, 0, 0, 0xcd,
+        49, // forbidden software interrupt
+        0xe4, 0x20, // restricted IN also gives #GP
+        0xe4, 0x21, 0xa2, 8, 0x50, 0, 0, // permitted IN
+        0xa1, 0, 0x60, 0, 0, // supervisor page -> #PF
+        0xcd, 50, // exit from ring zero
+    ];
+    file[0x1100..0x1100 + user.len()].copy_from_slice(&user);
+    let entry = [
+        0x89, 0x25, 12, 0x50, 0, 0, // record kernel ESP
+        0x8b, 0x44, 0x24, 4, 0xa3, 16, 0x50, 0, 0, // saved CS
+        0x8b, 0x44, 0x24, 12, 0xa3, 20, 0x50, 0, 0, // saved ESP
+        0x8b, 0x44, 0x24, 16, 0xa3, 24, 0x50, 0, 0, 0xcf, // saved SS
+    ];
+    file[0x1200..0x1200 + entry.len()].copy_from_slice(&entry);
+    for (p, length) in [(0x1240, 2), (0x1260, 5)] {
+        file[p..p + 7].copy_from_slice(&[0x58, 0xab, 0x83, 4, 0x24, length, 0xcf]);
+    }
+    file[0x1280..0x1288].copy_from_slice(&STOP);
+    file
+}
+
+#[test]
+fn user_interrupt_switches_stacks_and_enforces_gate_page_and_io_permissions() {
+    let mut c = XboxCore::boot(Some(&privilege_guest()), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Running);
+    let saved = c.save_state().unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    let words: Vec<u32> = c.ram()[0x5000..0x502c]
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            0x202,
+            0x8000,
+            255,
+            0x9000 - 20,
+            27,
+            0x8000,
+            35,
+            0,
+            49 * 8 + 2,
+            0,
+            5
+        ]
+    );
+    assert_eq!(c.ram()[0x1162d], 0x8b);
+    let expected = c.save_state().unwrap();
+    c.load_state(&saved).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert!(c.save_state().unwrap() == expected);
+}

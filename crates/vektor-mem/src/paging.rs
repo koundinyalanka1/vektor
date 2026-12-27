@@ -123,6 +123,23 @@ impl Walk<'_> {
     }
 }
 impl XboxMemory {
+    /// Read the active guest stack when entering an HLE thunk. Disallow
+    /// device-backed stack words, including one side of a split operand.
+    pub fn stack_word(&mut self, c: Option<Paging>, va: u32) -> GuestResult<u32> {
+        let Some(c) = c else {
+            return self.read_word(va);
+        };
+        let mut result = [0u8; 4];
+        let mut written = 0;
+        for (pa, n) in self.spans(c, va, 4, Access::Read)? {
+            if device(pa).is_some() {
+                return Err(Fault::Read(va));
+            }
+            result[written..written + n].copy_from_slice(&self.ram[pa as usize..pa as usize + n]);
+            written += n;
+        }
+        Ok(u32::from_le_bytes(result))
+    }
     pub(super) fn translate(&mut self, c: Paging, va: u32, access: Access) -> GuestResult<u32> {
         let write = matches!(access, Access::Check | Access::Write);
         Walk {

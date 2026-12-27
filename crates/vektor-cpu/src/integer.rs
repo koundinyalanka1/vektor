@@ -426,7 +426,7 @@ impl X86Cpu {
                 let mut data = [0; 4];
                 bus.read_bytes(self.gpr[ESP], &mut data[..width.bytes()])?;
                 self.gpr[ESP] = self.gpr[ESP].wrapping_add(width.bytes() as u32);
-                self.flags.load_flags(u32::from_le_bytes(data), width);
+                self.restore_flags(u32::from_le_bytes(data), width);
             }
             PushAll | PopAll => self.stack_registers(bus, width, matches!(op, PushAll))?,
         }

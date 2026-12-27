@@ -1,0 +1,293 @@
+//! Flat 32-bit privilege changes, interrupt stack selection and I/O checks.
+use super::*;
+
+pub(super) fn pair(bus: &impl Bus, address: u32) -> GuestResult<[u32; 2]> {
+    let mut bytes = [0; 8];
+    bus.read_system(address, &mut bytes)?;
+    Ok([
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+    ])
+}
+fn fault(selector: u16, vector: u8) -> Fault {
+    let code = u32::from(selector & !3);
+    if vector == 13 {
+        Fault::Protection(code)
+    } else {
+        Fault::Segment { vector, code }
+    }
+}
+impl Descriptor {
+    fn flat(self) -> bool {
+        self.base == 0 && self.limit == u32::MAX && self.rights & 0x400000 != 0
+    }
+    fn dpl(self) -> u16 {
+        ((self.rights >> 13) & 3) as u16
+    }
+    fn present(self) -> bool {
+        self.rights & 0x8000 != 0
+    }
+    fn conforming(self) -> bool {
+        self.kind() >= 28
+    }
+}
+impl X86Cpu {
+    pub(super) fn cpl(&self) -> u16 {
+        self.system.selectors[1] & 3
+    }
+    pub(super) fn effective_selector(&self, sel: u16) -> u16 {
+        (sel & !3) | (sel & 3).max(self.cpl())
+    }
+    pub(super) fn iopl(&mut self) -> u16 {
+        ((self.flags.materialize() >> 12) & 3) as u16
+    }
+    pub(crate) fn restore_flags(&mut self, word: u32, width: Width) {
+        let old = self.flags.materialize();
+        let mut keep = if self.cpl() == 0 { 0 } else { 0x3000 };
+        if self.cpl() > self.iopl() {
+            keep |= 0x200;
+        }
+        self.flags.load_flags((word & !keep) | (old & keep), width);
+    }
+    pub(super) fn set_access(&self, bus: &mut impl Bus, level: u16) {
+        bus.set_paging(self.paging_for(level));
+    }
+    pub fn paging(&self) -> Option<vektor_common::Paging> {
+        self.paging_for(self.cpl())
+    }
+    fn paging_for(&self, level: u16) -> Option<vektor_common::Paging> {
+        let cr = self.system.cr;
+        (cr[3] & !31 != 0).then_some(vektor_common::Paging {
+            cr3: cr[3],
+            cr4: cr[4],
+            user: level == 3,
+            write_protect: cr[0] & (1 << 16) != 0,
+        })
+    }
+    pub(super) fn segment(&self, bus: &impl Bus, s: u8, sel: u16) -> GuestResult<u32> {
+        if sel & !3 == 0 && !matches!(s, 1 | 2) {
+            return Ok(0);
+        }
+        let d = self.descriptor(bus, sel)?.ok_or_else(|| fault(sel, 13))?;
+        let ok = match s {
+            1 => {
+                d.flat()
+                    && d.kind() >= 24
+                    && if d.conforming() {
+                        d.dpl() <= self.cpl()
+                    } else {
+                        sel & 3 <= self.cpl() && d.dpl() == self.cpl()
+                    }
+            }
+            2 => {
+                d.flat()
+                    && d.dpl() == self.cpl()
+                    && sel & 3 == self.cpl()
+                    && d.accessible(sel, true)
+            }
+            _ => d.accessible(self.effective_selector(sel), false),
+        };
+        if !ok {
+            return Err(fault(sel, 13));
+        }
+        if !d.present() {
+            return Err(fault(sel, if s == 2 { 12 } else { 11 }));
+        }
+        Ok(d.base)
+    }
+
+    fn task(&self, bus: &impl Bus) -> GuestResult<Option<Table>> {
+        if self.system.task.is_some() {
+            return Ok(self.system.task);
+        }
+        // Before state v22 only the visible TR selector was stored.
+        Ok(self
+            .descriptor(bus, self.system.tr)?
+            .filter(|d| d.kind() == 11 && d.present())
+            .map(|d| Table {
+                base: d.base,
+                limit: d.limit,
+            }))
+    }
+    pub(super) fn check_io(&mut self, bus: &impl Bus, port: u16, width: Width) -> GuestResult<()> {
+        if self.cpl() <= self.iopl() {
+            return Ok(());
+        }
+        let deny = Fault::Protection(0);
+        let t = self.task(bus)?.filter(|t| t.limit >= 103).ok_or(deny)?;
+        let mut raw = [0; 2];
+        bus.read_system(t.base.wrapping_add(102), &mut raw)?;
+        let p = u32::from(u16::from_le_bytes(raw)) + u32::from(port / 8);
+        if p + 1 > t.limit {
+            return Err(deny);
+        }
+        bus.read_system(t.base.wrapping_add(p), &mut raw)?;
+        if (u16::from_le_bytes(raw) >> (port & 7)) & ((1 << width.bytes()) - 1) != 0 {
+            return Err(deny);
+        }
+        Ok(())
+    }
+    fn check_stack(&self, bus: &impl Bus, ss: u16, level: u16, from_task: bool) -> GuestResult<()> {
+        let bad = fault(ss, if from_task { 10 } else { 13 });
+        let d = self.descriptor(bus, ss)?.ok_or(bad)?;
+        if !d.flat() || d.dpl() != level || ss & 3 != level || !d.accessible(ss, true) {
+            return Err(bad);
+        }
+        if !d.present() {
+            return Err(fault(ss, 12));
+        }
+        Ok(())
+    }
+    fn task_stack(&self, bus: &impl Bus, level: u16) -> GuestResult<(u32, u16)> {
+        let at = 4 + u32::from(level) * 8;
+        let t = self
+            .task(bus)?
+            .filter(|t| t.limit >= at + 7)
+            .ok_or_else(|| fault(self.system.tr, 10))?;
+        let [sp, ss] = pair(bus, t.base.wrapping_add(at))?;
+        self.check_stack(bus, ss as u16, level, true)?;
+        Ok((sp, ss as u16))
+    }
+    pub(super) fn gate(
+        &mut self,
+        bus: &mut impl Bus,
+        vector: u8,
+        ret: u32,
+        error: Option<u32>,
+        software: bool,
+    ) -> GuestResult<u32> {
+        let idt_code = u32::from(vector) * 8 + 2;
+        let bad = if software && self.system.idt.is_some() {
+            Fault::Protection(idt_code)
+        } else {
+            BAD_GATE
+        };
+        let p = self
+            .system
+            .idt
+            .and_then(|t| t.entry(u16::from(vector)))
+            .ok_or(bad)?;
+        let [lo, hi] = pair(bus, p)?;
+        let kind = (hi >> 8) & 31;
+        if !matches!(kind, 14 | 15) || software && u32::from(self.cpl()) > (hi >> 13) & 3 {
+            return Err(bad);
+        }
+        if hi & 0x8000 == 0 {
+            return Err(Fault::Segment {
+                vector: 11,
+                code: idt_code,
+            });
+        }
+        let cs = (lo >> 16) as u16;
+        let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
+        if !d.flat() || d.kind() < 24 || d.dpl() > self.cpl() {
+            return Err(fault(cs, 13));
+        }
+        if !d.present() {
+            return Err(fault(cs, 11));
+        }
+        let level = if d.conforming() { self.cpl() } else { d.dpl() };
+        let switch = level < self.cpl();
+        let old_sp = self.gpr[ESP];
+        let (sp, ss) = if switch {
+            self.task_stack(bus, level)?
+        } else {
+            (old_sp, self.system.selectors[2])
+        };
+        let flags = self.flags.materialize();
+        let frame = [
+            error.unwrap_or(0),
+            ret,
+            u32::from(self.system.selectors[1]),
+            flags,
+            old_sp,
+            u32::from(self.system.selectors[2]),
+        ];
+        let slots = &frame[usize::from(error.is_none())..if switch { 6 } else { 4 }];
+        // No selector, stack, or privilege change can survive a failed push.
+        self.set_access(bus, level);
+        self.gpr[ESP] = sp;
+        if let Err(e) = self.save_frame(bus, Dword, slots) {
+            self.gpr[ESP] = old_sp;
+            self.configure_pages(bus);
+            return Err(e);
+        }
+        if switch {
+            self.install(2, ss, 0);
+        }
+        self.install(1, (cs & !3) | level, 0);
+        self.flags
+            .load_flags(flags & !(0x4100 | if kind == 14 { 512 } else { 0 }), Dword);
+        self.flags.set_resume(false);
+        self.system.shadow = 0;
+        Ok((lo & 65535) | (hi & 0xffff0000))
+    }
+
+    pub(super) fn return_far(
+        &mut self,
+        bus: &impl Bus,
+        w: Width,
+        flags: bool,
+        pop: u16,
+    ) -> GuestResult<u32> {
+        let sp = self.gpr[ESP];
+        let n = w.bytes() as u32;
+        let (pc, cs) = self.pointer(bus, sp, w)?;
+        let level = cs & 3;
+        let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
+        if level < self.cpl()
+            || !d.flat()
+            || d.kind() < 24
+            || if d.conforming() {
+                d.dpl() > level
+            } else {
+                d.dpl() != level
+            }
+        {
+            return Err(fault(cs, 13));
+        }
+        if !d.present() {
+            return Err(fault(cs, 11));
+        }
+        let word = if flags {
+            word_at(bus, sp.wrapping_add(2 * n), w)?
+        } else {
+            0
+        };
+        if word & 0x20000 != 0 {
+            return Err(Fault::Unsupported("virtual-8086 IRET"));
+        }
+        let cursor = sp.wrapping_add((2 + u32::from(flags)) * n + u32::from(pop));
+        let outer = level > self.cpl();
+        let mut clear = [false; 6];
+        let (new_sp, ss) = if outer {
+            let (esp, ss) = self.pointer(bus, cursor, w)?;
+            self.check_stack(bus, ss, level, false)?;
+            for i in [0, 3, 4, 5] {
+                let sel = self.system.selectors[i];
+                clear[i] = self
+                    .descriptor(bus, sel)?
+                    .is_none_or(|d| !d.conforming() && d.dpl() < level);
+            }
+            (esp.wrapping_add(u32::from(pop)), ss)
+        } else {
+            (cursor, self.system.selectors[2])
+        };
+        if flags {
+            self.restore_flags(word, w);
+            self.flags.set_resume(w == Dword && word & 0x10000 != 0);
+        }
+        if outer {
+            self.install(2, ss, 0);
+            self.system.shadow = 0;
+            for (i, reset) in clear.into_iter().enumerate() {
+                if reset {
+                    self.install(i as u8, 0, 0);
+                }
+            }
+        }
+        self.install(1, cs, 0);
+        self.gpr[ESP] = new_sp;
+        Ok(pc)
+    }
+}

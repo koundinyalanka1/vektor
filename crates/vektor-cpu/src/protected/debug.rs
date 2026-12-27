@@ -77,6 +77,9 @@ impl<B: Bus> Bus for Watch<'_, B> {
     fn validate_write(&self, p: u32, n: usize) -> GuestResult<()> {
         self.inner.validate_write(p, n)
     }
+    fn read_system(&self, p: u32, out: &mut [u8]) -> GuestResult<()> {
+        self.inner.read_system(p, out)
+    }
     fn read_bytes(&self, p: u32, out: &mut [u8]) -> GuestResult<()> {
         self.inner.read_bytes(p, out)?;
         self.check(p, out.len(), Access::Read);
