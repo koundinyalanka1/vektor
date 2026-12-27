@@ -145,9 +145,7 @@ fn compare(data: &[u8], ram: &mut Ram, cache: &mut BlockCache, op: &str) -> Resu
             b"BYTS" => code = &body[4..],
             b"EXCP" => {
                 exc = true;
-                if body[0] == 0 && matches!(op, "F7.6" | "F7.7") {
-                    saved_flags = Some(dword(&body[1..]) as usize);
-                }
+                saved_flags = Some(dword(&body[1..]) as usize);
             }
             _ => {}
         }
@@ -214,12 +212,13 @@ fn compare(data: &[u8], ram: &mut Ram, cache: &mut BlockCache, op: &str) -> Resu
         }
     }
     for (i, v) in end.bytes() {
-        // The divider leaves the six arithmetic flags undefined, including
-        // the FLAGS image saved by a divide-error handler. Compare every
-        // other bit of that image, and every other byte without masking.
+        // A fault can originate from the following HLT fetch as well
+        // as the measured instruction. Apply the same undefined-bit mask
+        // to stacked and live arithmetic flags, preserving every other bit.
+        let defined = (flags | !0x8d5_u32).to_le_bytes();
         let mask = match saved_flags {
-            Some(p) if i == p => !0xd5,
-            Some(p) if i == p + 1 => !0x08,
+            Some(p) if i == p => defined[0],
+            Some(p) if i == p + 1 => defined[1],
             _ => 0xff,
         };
         if (ram.bytes[i] ^ v) & mask != 0 {

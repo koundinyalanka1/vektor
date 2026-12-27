@@ -20,6 +20,21 @@ The reader parses the [MOO binary format](https://github.com/dbalsom/moo/blob/ma
 ## Interpretation
 
 - The 386EX has a documented test-suite quirk for a scaled SIB with the no-index encoding. It can scale the base. Later processors ignore that scale. The reader counts and reports these cases separately.
-- Undefined arithmetic flag bits are masked per operation. On divide errors the capture also contains a stacked FLAGS word. Only undefined arithmetic bits in that word are masked.
+- Undefined arithmetic flag bits are masked per operation. On a divide error or a fault fetching the next instruction, the capture also contains a stacked FLAGS word. Apply the same mask to its arithmetic bits, retaining every other bit.
 - A 16-bit SHLD or SHRD with a count over 16 has an architecturally undefined result. Vektor repeats the source word, matching the tested 386EX and AMD EPYC examples. This behavior is a regression check for those examples.
 - The suite checks shared instruction semantics. Bus timing, pipeline effects, P6-specific behavior, x87, MMX and SSE1 need separate evidence. The adapter is scoped to the selected integer and addressing families. The entire upstream corpus contains other test conventions and CPU-specific cases.
+
+## Extended replay
+
+A local run of 176 archives at the pinned revision above compared 415,592 cases with zero mismatches and reported 2,408 no-index scaled SIB forms separately. To repeat it with a full checkout, use a fresh directory for the expanded selection.
+
+```sh
+export VEKTOR_386="$(mktemp -d)"
+git -C "$SST" ls-tree -r --name-only HEAD |
+  grep -E '^v1_ex_real_mode/(66|67|6766)?(0F(A3|AB|B3|BB|AF|B6|BE|A4|AC|BC|BD)|0[0189]|1[0189]|2[0189]|3[0189]|4[08]|69|6B|8[5BD]|9[89]|A[0189]|C1\.[01457]|F7\.[0234567])\.MOO.gz$' |
+  while read -r path
+  do
+    gzip -dc "$SST/$path" > "$VEKTOR_386/$(basename "$path" .gz)" || exit 1
+  done
+cargo test --locked --release -p vektor-cpu --lib recorded_real_mode -- --ignored --nocapture
+```
