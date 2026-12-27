@@ -331,8 +331,12 @@ impl Frontend {
                 }
             }
         }
+        let debug_log = m.take_debug_log();
         let motors = m.rumble();
         self.set_motors(motors);
+        for line in debug_log {
+            self.message(1, &format!("guest DbgPrint {line}"));
+        }
         if let Some(n) = submitted {
             self.reported_draw = true;
             let [w, h, _] = self.scale.extent();

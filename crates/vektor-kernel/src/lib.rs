@@ -89,6 +89,7 @@ exports! {
     2=>AvSendTVEncoderOption(Stdcall,4),
     3=>AvSetDisplayMode(Stdcall,6),
     4=>AvSetSavedDataAddress(Stdcall,1),
+    8=>DbgPrint(Cdecl,1),
     9=>HalReadSMCTrayState(Stdcall,2),
     14=>ExAllocatePool(Stdcall,1),
     15=>ExAllocatePoolWithTag(Stdcall,2),
@@ -276,6 +277,10 @@ exports! {
     335=>XcSHAInit(Stdcall,1),
     336=>XcSHAUpdate(Stdcall,3),
     337=>XcSHAFinal(Stdcall,2),
+    361=>RtlSnprintf(Cdecl,3),
+    362=>RtlSprintf(Cdecl,2),
+    363=>RtlVsnprintf(Cdecl,4),
+    364=>RtlVsprintf(Cdecl,3),
     366=>HalWriteSMCScratchRegister(Stdcall,1),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
@@ -346,6 +351,7 @@ pub struct KernelState {
     objects: threads::Objects,
     deferred: deferred::Deferred,
     memory: memory::MemoryManager,
+    debug_log: Vec<String>,
 }
 impl KernelState {
     pub fn boot(cpu: X86Cpu, start: u32, limit: u32) -> Self {
@@ -368,8 +374,12 @@ impl KernelState {
             console: console::Console::default(),
             objects: threads::Objects::default(),
             deferred: deferred::Deferred::default(),
+            debug_log: Vec::new(),
             memory: memory::MemoryManager::new(start, limit),
         }
+    }
+    pub fn take_debug_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.debug_log)
     }
     pub fn set_system_directory(&mut self, root: Option<&std::path::Path>) -> std::io::Result<()> {
         self.storage.system = root.map(Media::system_partition).transpose()?.flatten();
@@ -441,6 +451,7 @@ impl KernelState {
                 };
                 0
             }
+            8 | 361..=364 => self.format_call(n, &a, cpu, stack, mem)?,
             14 | 15 => self
                 .memory
                 .pool(a[0], if n == 15 { a[1] } else { 0 })

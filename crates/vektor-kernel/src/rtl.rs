@@ -1,5 +1,6 @@
 //! HLE RTL services. Lengths in ANSI_STRING and UNICODE_STRING are bytes.
 //! Read complete sources before publishing writes, including aliased buffers.
+mod format;
 use super::{INVALID, KernelState, NO_MEMORY};
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;

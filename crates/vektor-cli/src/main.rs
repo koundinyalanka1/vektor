@@ -247,6 +247,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
         }
+        for line in core.take_debug_log() {
+            eprintln!("guest DbgPrint {line}");
+        }
         if trace {
             for call in core.take_kernel_trace() {
                 let value = call

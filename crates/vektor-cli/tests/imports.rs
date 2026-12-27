@@ -61,3 +61,28 @@ fn export_inventory_covers_the_supported_ordinal_range() {
     assert!(csv.contains(",373,,reserved,,"));
     assert!(csv.contains(",374,MmDbgAllocateMemory,missing_function,,"));
 }
+
+#[test]
+fn guest_debug_print_reaches_cli_through_a_cdecl_import() {
+    let path = std::env::temp_dir().join(format!("vektor-debug-{}.xbe", process::id()));
+    let mut data = probe::xbe();
+    data[0x1800..0x1804].copy_from_slice(&0x8000_0008u32.to_le_bytes());
+    let fmt = b"slot %d: %%s\n\0";
+    data[0x1400..0x1400 + fmt.len()].copy_from_slice(fmt);
+    let code = [
+        0x6a, 42, 0x68, 0, 0x14, 1, 0, // value, format
+        0xff, 0x15, 0, 0x18, 1, 0, // DbgPrint
+        0x83, 0xc4, 8, // caller cleans both parameters
+        0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0, // HalReturnToFirmware
+    ];
+    data[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    fs::write(&path, data).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vektor"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains(r"guest DbgPrint slot 42: %s\n"), "{log}");
+}

@@ -609,6 +609,7 @@ impl KernelState {
             cycles,
             storage,
             console,
+            debug_log: Vec::new(),
             sections: self.sections.restore(input)?,
             objects,
             memory,

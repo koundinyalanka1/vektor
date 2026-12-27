@@ -304,6 +304,9 @@ impl XboxCore {
     pub fn chains(&self) -> u64 {
         self.cache.chains
     }
+    pub fn take_debug_log(&mut self) -> Vec<String> {
+        self.kernel.take_debug_log()
+    }
     pub fn enable_kernel_trace(&mut self) {
         self.trace = Some(VecDeque::with_capacity(256))
     }
