@@ -6,6 +6,8 @@ use vektor_common::{Bus, CodeStamp, Fault, GuestResult, Paging, RamSize};
 
 pub const PAGE: usize = 4096;
 pub const KERNEL: u32 = 0x8000_0000;
+pub const PRAMIN: u32 = 0xfd70_0000;
+pub const INSTANCE_SIZE: u32 = 128 * 1024;
 const UNMAPPED: u32 = u32::MAX;
 const PAGES: usize = 1 << 20;
 
@@ -93,6 +95,35 @@ impl XboxMemory {
             }
         }
         Ok(mem)
+    }
+
+    /// Kernel guests using MmClaimGpuInstanceMemory reserve the last
+    /// 128 KiB before stack placement. Bind PRAMIN to those same pages.
+    pub fn map_instances(&mut self) -> GuestResult<()> {
+        let base = self.ram.len() - INSTANCE_SIZE as usize;
+        if self.read_table[base / PAGE..self.ram.len() / PAGE]
+            .iter()
+            .any(|&x| x != UNMAPPED)
+        {
+            return Err(Fault::Write(PRAMIN));
+        }
+        for off in (0..INSTANCE_SIZE as usize).step_by(PAGE) {
+            let i = (PRAMIN as usize + off) / PAGE;
+            self.read_table[i] = (base + off) as u32;
+            self.write_table[i] = self.read_table[i];
+        }
+        self.mapping = self.mapping.wrapping_add(1);
+        Ok(())
+    }
+    pub fn instance_window(&self) -> Option<u32> {
+        lookup(&self.read_table, PRAMIN)
+    }
+    fn device_at(&self, addr: u32) -> Option<Device> {
+        if addr.wrapping_sub(PRAMIN) < INSTANCE_SIZE && self.instance_window().is_some() {
+            None
+        } else {
+            device(addr)
+        }
     }
 
     pub fn ram(&self) -> &[u8] {
@@ -387,7 +418,7 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         if let Some(c) = self.paging {
             return self.paged_read(c, va, out);
         }
-        if let Some(d) = device(va) {
+        if let Some(d) = self.memory.borrow().device_at(va) {
             return self.devices.read_bytes(d, va, out);
         }
         self.memory.borrow().copy_from_guest(va, out)
@@ -396,7 +427,7 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         if let Some(c) = self.paging {
             return self.paged_write(c, va, data);
         }
-        if let Some(d) = device(va) {
+        if let Some(d) = self.memory.borrow().device_at(va) {
             return self.devices.write_bytes(d, va, data);
         }
         self.memory.get_mut().copy_to_guest(va, data)
@@ -428,7 +459,7 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         } else {
             va
         };
-        if let Some(d) = device(addr) {
+        if let Some(d) = self.memory.get_mut().device_at(addr) {
             return self.devices.read(d, addr);
         }
         self.memory.get_mut().read_word(addr)
@@ -443,7 +474,7 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         } else {
             va
         };
-        if let Some(d) = device(addr) {
+        if let Some(d) = self.memory.get_mut().device_at(addr) {
             return self.devices.write(d, addr, value);
         }
         self.memory.get_mut().write_word(addr, value)

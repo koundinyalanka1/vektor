@@ -108,6 +108,7 @@ exports! {
     44=>HalGetInterruptVector(Stdcall,2),
     45=>HalReadSMBusValue(Stdcall,4),
     46=>HalReadWritePCISpace(Stdcall,6),
+    47=>HalRegisterShutdownNotification(Stdcall,2),
     49=>HalReturnToFirmware(Stdcall,1),
     50=>HalWriteSMBusValue(Stdcall,4),
     51=>InterlockedCompareExchange(Fastcall,3),
@@ -156,6 +157,7 @@ exports! {
     165=>MmAllocateContiguousMemory(Stdcall,1),
     166=>MmAllocateContiguousMemoryEx(Stdcall,5),
     167=>MmAllocateSystemMemory(Stdcall,2),
+    168=>MmClaimGpuInstanceMemory(Stdcall,2),
     169=>MmCreateKernelStack(Stdcall,2),
     170=>MmDeleteKernelStack(Stdcall,2),
     171=>MmFreeContiguousMemory(Stdcall,1),
@@ -525,7 +527,14 @@ impl KernelState {
                 effect = Effect::Pci([a[0], a[1], a[2], a[3], a[4], a[5]]);
                 0
             }
+            47 => self
+                .deferred
+                .shutdown
+                .register(a[0], a[1] as u8 != 0, mem)?,
             49 => {
+                if self.deferred.shutdown.enter(cpu, mem)? {
+                    return Ok(Effect::Continue);
+                }
                 effect = Effect::Halt;
                 0
             }
@@ -600,6 +609,18 @@ impl KernelState {
             }
             173 => mem.physical(a[0])?,
             167 => self.memory.system(a[0], a[1], false, mem),
+            168 => {
+                // Preserve the lower 64 KiB for video. The sentinel requests
+                // the entire remaining instance area.
+                let padding = vektor_mem::INSTANCE_SIZE / 2;
+                match mem.instance_window() {
+                    Some(base) if a[0] == u32::MAX || a[0] <= padding => {
+                        mem.write_word(a[1], padding)?;
+                        KERNEL + base + padding
+                    }
+                    _ => 0,
+                }
+            }
             169 => self.memory.system(a[0], 4, true, mem),
             170 => {
                 self.memory.release_system(a[1], a[0], true);

@@ -2,6 +2,7 @@
 //! run through the same interpreter, on the interrupted thread's stack.
 use super::*;
 mod interrupt;
+mod shutdown;
 use std::collections::{BTreeMap, BTreeSet};
 use vektor_common::{
     CALLBACK_RETURN,
@@ -26,6 +27,7 @@ pub(super) struct Deferred {
     active: Option<Call>,
     idle: Option<Thread>,
     interrupts: interrupt::Interrupts,
+    pub(super) shutdown: shutdown::Shutdown,
 }
 
 impl Deferred {
@@ -42,6 +44,7 @@ impl Deferred {
         self.active.encode(out);
         self.idle.encode(out);
         self.interrupts.encode(out);
+        self.shutdown.encode(out);
     }
     pub(super) fn restore(
         input: &mut Decoder<'_>,
@@ -81,6 +84,7 @@ impl Deferred {
             state.idle = input.read()?;
         }
         state.interrupts = input.read()?;
+        state.shutdown = input.read()?;
         if state.interrupts.level().is_some() && state.active.is_none() {
             return Err(Corrupt);
         }

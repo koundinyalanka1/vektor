@@ -17,6 +17,7 @@ mod pipeline_tests;
 mod pixel;
 mod raster;
 pub mod replay;
+mod setup;
 mod spirv;
 mod texture;
 pub mod vertex;
@@ -108,6 +109,7 @@ pub struct Nv2aState {
     enable: u32,
     ramp: dac::Ramp,
     master: master::Master,
+    setup: setup::Setup,
 }
 vektor_common::state_fields!(
     PfifoCommandProcessor {
@@ -134,7 +136,8 @@ vektor_common::state_fields!(Nv2aState {
     intr,
     enable,
     ramp,
-    master
+    master,
+    setup
 });
 
 impl Nv2aState {
@@ -190,6 +193,7 @@ impl Nv2aState {
         let t = &m.timer;
         match va {
             0xfd00_0100 => Ok(self.interrupt_sources()),
+            0xfd00_1218 => Ok(0), // No expansion ROM
             0xfd00_0140 => Ok(m.irq_mode),
             0xfd00_0200 => Ok(m.engines),
             0xfd00_8100 => Ok(m.video_intr),
@@ -210,6 +214,7 @@ impl Nv2aState {
             START => Ok(self.start),
             INTR => Ok(self.intr),
             ENABLE => Ok(self.enable),
+            _ if setup::Setup::handles(va) => Ok(self.setup.read(va)),
             _ => self.dma.read(va, &self.fifo),
         }
     }
@@ -233,7 +238,12 @@ impl Nv2aState {
             }
             0xfd10_0200 => m.framebuffer[0] = v,
             0xfd10_0204 => m.framebuffer[1] = v,
-            0xfd40_0100 => m.graph_intr &= !v,
+            0xfd40_0100 => {
+                m.graph_intr &= !v;
+                if v & 0x10_0000 != 0 {
+                    self.setup.write(0xfd40_0108, 0)?;
+                }
+            }
             0xfd40_0140 => m.graph_enable = v,
             START => {
                 self.start = v;
@@ -243,6 +253,7 @@ impl Nv2aState {
             }
             INTR => self.intr &= !v,
             ENABLE => self.enable = v & 1,
+            _ if setup::Setup::handles(va) => return self.setup.write(va, v),
             _ => return self.dma.write(va, v, &mut self.fifo),
         }
         Ok(())

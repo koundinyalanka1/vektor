@@ -174,6 +174,10 @@ jobs:
           sparse-checkout: |
             bin
             tools/cxbe
+            tools/cg/linux
+            tools/fp20compiler
+            tools/vp20compiler
+            samples/triangle
             samples/hello
             lib
       - name: Compare an independent NXDK link and package
@@ -188,9 +192,9 @@ jobs:
           cargo test --release --locked -p vektor-core --test dusk nxdk_packaged_dusk -- --ignored
       - name: Run Rust Orbit through the external NXDK runtime and resume frame 17
         run: |
-          if ! command -v llvm-lib >/dev/null || ! command -v lld >/dev/null || ! command -v clang >/dev/null; then
+          if ! command -v llvm-lib >/dev/null || ! command -v lld >/dev/null || ! command -v clang >/dev/null || ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends clang lld llvm
+            sudo apt-get install -y --no-install-recommends clang lld llvm bison flex
           fi
           export NXDK_DIR="$PWD/target/nxdk"
           export PATH="$NXDK_DIR/bin:$PATH"
@@ -210,6 +214,14 @@ jobs:
           "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/hello-runtime/default.xbe \
             -TITLE:NxdkHello target/hello-runtime/main.exe
           cargo run --release --locked -p vektor-cli -- target/hello-runtime/default.xbe --frames 15 --expect-video 4ab2677fbaa25355
+          mkdir -p target/triangle-runtime
+          make -C "$NXDK_DIR/samples/triangle" -j4 ps.inl vs.inl "$NXDK_DIR/lib/pbkit.lib"
+          nxdk-cc -c -o target/triangle-runtime/main.obj "$NXDK_DIR/samples/triangle/main.c"
+          nxdk-link -include:_automount_d_drive -out:target/triangle-runtime/main.exe \
+            target/triangle-runtime/main.obj "$NXDK_DIR/lib/pbkit.lib" "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/triangle-runtime/default.xbe \
+            -TITLE:NxdkTriangle target/triangle-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test triangle -- --ignored --nocapture
   arm64-profile:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12

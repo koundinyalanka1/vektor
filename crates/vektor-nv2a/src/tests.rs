@@ -846,3 +846,44 @@ fn transformed_triangles_clip_at_eye_and_depth_and_resume_mid_primitive() {
         assert_eq!(gpu.triangles(), 1);
     }
 }
+
+#[test]
+fn trapped_nop_stops_submission_until_guest_ack_and_fifo_resume() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    let (mut gpu, mut mem) = fixture();
+    gpu.write(0xfd400140, 1 << 20).unwrap();
+    let commands = [
+        method(0, 1),
+        1,
+        method(0x1d8c, 2),
+        0x712020,
+        0x777,
+        method(0x100, 1),
+        0x121,
+        method(0x1a4, 1),
+        2,
+        method(0x1d6c, 2),
+        0x420,
+        0xabcdef,
+    ];
+    send(&mut gpu, &mut mem, &commands).unwrap();
+    assert!(gpu.irq());
+    assert_eq!(gpu.read(0xfd400704), Ok(0x100));
+    assert_eq!(gpu.read(0xfd400708), Ok(0x121));
+    assert_eq!(gpu.read(0xfd401a88), Ok(0x712020));
+    assert_eq!(gpu.read(0xfd40186c), Ok(0x777));
+    assert_eq!(gpu.read(GET), Ok(28));
+    assert!(!gpu.pending());
+    let mut state = vec![];
+    gpu.encode(&mut state);
+    let mut gpu = Nv2aState::decode(&mut Decoder::new(&state)).unwrap();
+    gpu.write(0xfd400720, 0).unwrap();
+    gpu.write(0xfd400100, 1 << 20).unwrap();
+    assert!(!gpu.irq());
+    gpu.service(&mut mem).unwrap();
+    assert_eq!(mem.read_word(0x80000420), Ok(0));
+    gpu.write(0xfd400720, 1).unwrap();
+    gpu.service(&mut mem).unwrap();
+    assert_eq!(mem.read_word(0x80000420), Ok(0xabcdef));
+    assert_eq!(gpu.read(GET), gpu.read(PUT));
+}

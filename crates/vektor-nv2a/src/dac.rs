@@ -91,6 +91,8 @@ impl Nv2aState {
         };
         let ramp = &mut self.ramp;
         match va {
+            0xfd60_13d4 => self.setup.index = value,
+            0xfd60_13d5 => self.setup.crtc[self.setup.index as usize] = value,
             MASK => ramp.mask = value,
             READ => {
                 ramp.read.set(u16::from(value) * 3);
@@ -118,7 +120,10 @@ impl Nv2aState {
         };
         let ramp = &self.ramp;
         *value = match va {
-            0xfd00_8100 => self.master.video_intr as u8,
+            0xfd00_2080 | 0xfd00_2500 | 0xfd00_3220 | 0xfd00_8100 | 0xfd00_3214 | 0xfd00_2400
+            | 0xfd40_0700 => self.read(va)? as u8,
+            0xfd60_13d4 => self.setup.index,
+            0xfd60_13d5 => self.setup.crtc[self.setup.index as usize],
             MASK => ramp.mask,
             READ => {
                 if ramp.reading {

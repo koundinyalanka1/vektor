@@ -220,7 +220,13 @@ impl Dma {
         }
         Ok(())
     }
-    fn object(&self, handle: u32) -> GuestResult<usize> {
+    fn instance_word(&self, mem: &XboxMemory, at: usize) -> u32 {
+        // The low part of PRAMIN may be a RAM alias. Higher instances
+        // and guests using the raw aperture retain the device storage.
+        mem.read_word(RAMIN + 4 * at as u32)
+            .unwrap_or_else(|_| self.ramin[at])
+    }
+    fn object(&self, mem: &XboxMemory, handle: u32) -> GuestResult<usize> {
         let bits = 9 + ((self.ramht >> 16) & 3);
         let mask = (1u32 << bits) - 1;
         let mut hash = self.channel() << (bits - 4);
@@ -233,8 +239,8 @@ impl Dma {
         let probes = 16 << ((self.ramht >> 24) & 3);
         for step in 0..probes {
             let at = (base / 4) + (((hash + step) & mask) as usize) * 2;
-            let context = self.ramin[at + 1];
-            if self.ramin[at] == handle
+            let context = self.instance_word(mem, at + 1);
+            if self.instance_word(mem, at) == handle
                 && context >> 31 != 0
                 && (context >> 24) & 31 == self.channel()
             {
@@ -243,26 +249,26 @@ impl Dma {
         }
         Err(Fault::InvalidPacket(handle))
     }
-    fn region(&self, at: usize) -> GuestResult<Region> {
-        let flags = self.ramin[at];
+    fn region(&self, mem: &XboxMemory, at: usize) -> GuestResult<Region> {
+        let flags = self.instance_word(mem, at);
         if !matches!(flags & 0xfff, 2 | 3 | 0x3d) {
             return Err(Fault::InvalidPacket(flags));
         }
-        let base = (self.ramin[at + 2] & !4095) | (flags >> 20);
+        let base = (self.instance_word(mem, at + 2) & !4095) | (flags >> 20);
         Ok(Region {
             base,
-            limit: self.ramin[at + 1],
+            limit: self.instance_word(mem, at + 1),
         })
     }
-    pub fn copy_instance(&self, handle: u32) -> GuestResult<u16> {
-        let at = self.object(handle)?;
-        if !matches!(self.ramin[at] & 255, 0x42 | 0x62) {
+    pub fn copy_instance(&self, mem: &XboxMemory, handle: u32) -> GuestResult<u16> {
+        let at = self.object(mem, handle)?;
+        if !matches!(self.instance_word(mem, at) & 255, 0x42 | 0x62) {
             return Err(Fault::InvalidPacket(handle));
         }
         Ok((at / 4) as u16)
     }
-    pub fn context(&self, handle: u32) -> GuestResult<Region> {
-        self.region(self.object(handle)?)
+    pub fn context(&self, mem: &XboxMemory, handle: u32) -> GuestResult<Region> {
+        self.region(mem, self.object(mem, handle)?)
     }
     fn control(&mut self, word: u32, next: u32) -> GuestResult<Option<u32>> {
         let target = if word & 0xe000_0003 == 0x2000_0000 {
@@ -295,7 +301,10 @@ impl Dma {
 
 impl Nv2aState {
     pub fn pending(&self) -> bool {
-        self.master.engines & 0x1100 == 0x1100 && self.dma.pending()
+        self.master.engines & 0x1100 == 0x1100
+            && self.master.graph_intr & 0x10_0000 == 0
+            && self.setup.fifo_enabled()
+            && self.dma.pending()
     }
     pub fn dma_words(&self) -> u64 {
         self.dma.words
@@ -316,7 +325,7 @@ impl Nv2aState {
     }
     fn drain(&mut self, mem: &mut XboxMemory) -> GuestResult<()> {
         let dma = &mut self.dma;
-        let region = dma.region(dma.instance as usize * 4)?;
+        let region = dma.region(mem, dma.instance as usize * 4)?;
         let stop = dma.put;
         if (stop | dma.get | region.base) & 3 != 0 {
             return Err(Fault::InvalidPacket(stop));
@@ -349,20 +358,47 @@ impl Nv2aState {
                 let index = method.subchannel as usize;
                 match method.offset {
                     0 => {
-                        let at = dma.object(method.data)?;
-                        dma.classes[index] = (dma.ramin[at] & 0xff) as u8;
+                        let at = dma.object(mem, method.data)?;
+                        dma.classes[index] = (dma.instance_word(mem, at) & 0xff) as u8;
                         self.copies.bind(index, (at / 4) as u16, dma.classes[index]);
                     }
                     0x50 => dma.reference = method.data,
+                    0x100 if dma.classes[index] == 0x97 && method.data != 0 => {
+                        self.setup.trap(dma.channel(), method)?;
+                        self.master.graph_intr |= 0x10_0000;
+                        dma.get = next;
+                        break;
+                    }
+                    0x180
+                        if matches!(
+                            dma.classes[index],
+                            0x39 | 0x42 | 0x62 | 0x5f | 0x9f | 0x97
+                        ) =>
+                    {
+                        if method.data != 0 {
+                            dma.context(mem, method.data)?;
+                        }
+                        self.setup.notify[index] = method.data;
+                    }
                     _ if matches!(dma.classes[index], 0x39 | 0x42 | 0x62 | 0x5f | 0x9f) => {
                         let mut pixels = dma.pixels_left;
                         self.copies.method(method, dma, mem, &mut pixels)?;
                         dma.pixels_left = pixels;
                     }
                     _ if dma.classes[index] == 0x97 => {
-                        let mut pixels = dma.pixels_left;
-                        self.graph.method(method, dma, mem, &mut pixels)?;
-                        dma.pixels_left = pixels;
+                        if !self.setup.kelvin(method, dma, mem)? {
+                            let mut pixels = dma.pixels_left;
+                            self.graph.method(method, dma, mem, &mut pixels)?;
+                            dma.pixels_left = pixels;
+                            if matches!(method.offset, 0x1d8c | 0x1d90) {
+                                let addr = if method.offset == 0x1d8c {
+                                    0xfd40_1a88
+                                } else {
+                                    0xfd40_186c
+                                };
+                                self.setup.write(addr, method.data)?;
+                            }
+                        }
                     }
                     _ => return Err(Fault::Unsupported("unbound or unsupported PFIFO object")),
                 }

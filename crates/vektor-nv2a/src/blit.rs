@@ -95,7 +95,7 @@ impl Engines {
         match (r.class, offset) {
             (_, 0x100) => {}
             (0x39 | 0x42 | 0x62, 0x184 | 0x188) => {
-                r.regions[((offset - 0x184) / 4) as usize] = Some(dma.context(data)?)
+                r.regions[((offset - 0x184) / 4) as usize] = Some(dma.context(mem, data)?)
             }
             (0x42 | 0x62, 0x300..=0x30c) | (0x39, 0x30c..=0x324) | (0x5f | 0x9f, 0x300 | 0x304) => {
                 r.data[i] = data
@@ -124,7 +124,7 @@ impl Engines {
                     budget,
                 )?;
             }
-            (0x5f | 0x9f, 0x19c) => r.surface = Some(dma.copy_instance(data)?),
+            (0x5f | 0x9f, 0x19c) => r.surface = Some(dma.copy_instance(mem, data)?),
             (0x5f | 0x9f, 0x2fc) => r.operation = data,
             (0x5f | 0x9f, 0x308) => {
                 if r.operation != 3 {

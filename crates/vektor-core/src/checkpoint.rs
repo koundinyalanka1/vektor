@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 31;
+const VERSION: u32 = 32;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -127,6 +127,9 @@ impl XboxCore {
             .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
             .collect();
         let mut memory = XboxMemory::restore_pages(size, &mut input)?;
+        if self.memory.instance_window().is_some() {
+            memory.map_instances().map_err(|_| Corrupt)?;
+        }
         let devices: Devices = input.read()?;
         if devices.apu.dsp_enabled != self.devices.apu.dsp_enabled {
             return Err(StateError::Dsp);

@@ -119,6 +119,11 @@ impl Walk<'_> {
             entry,
             ACCESSED | if access == Access::Write { DIRTY } else { 0 },
         )?;
+        if pa.wrapping_sub(PRAMIN) < INSTANCE_SIZE {
+            if let Some(base) = self.ram.instance_window() {
+                return Ok(base + (pa - PRAMIN));
+            }
+        }
         Ok(pa)
     }
 }

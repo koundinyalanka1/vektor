@@ -157,12 +157,13 @@ impl Kelvin {
         match offset {
             0x100 | 0x110 => (),
             0x184 | 0x188 => {
-                self.regions[((offset - 0x184) / 4) as usize] = Some(dma.context(value)?)
+                self.regions[((offset - 0x184) / 4) as usize] = Some(dma.context(mem, value)?)
             }
-            0x194 => self.color.region = Some(dma.context(value)?),
-            0x198 => self.depth.region = Some(dma.context(value)?),
+            0x194 => self.color.region = Some(dma.context(mem, value)?),
+            0x198 => self.depth.region = Some(dma.context(mem, value)?),
             0x19c | 0x1a0 => {
-                self.arrays.regions[((offset - 0x19c) / 4) as usize] = Some(dma.context(value)?)
+                self.arrays.regions[((offset - 0x19c) / 4) as usize] =
+                    Some(dma.context(mem, value)?)
             }
             0x200 => self.clip[0] = value,
             0x204 => self.clip[1] = value,

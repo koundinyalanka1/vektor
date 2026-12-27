@@ -80,7 +80,7 @@ impl Snapshot for Tests {
 impl Tests {
     pub fn set(&mut self, offset: u16, value: u32) -> GuestResult<()> {
         match offset {
-            0x290 if value & !1 == 0 => self.write_enable = value & 1 != 0,
+            0x290 if value & !0x11_0001 == 0 => self.write_enable = value & 1 != 0,
             0x290 => return Err(Fault::Unsupported("Kelvin CONTROL0 options")),
             0x300 => self.alpha = value != 0,
             0x32c => self.stencil = value != 0,

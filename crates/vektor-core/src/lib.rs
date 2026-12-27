@@ -178,7 +178,7 @@ impl XboxCore {
         save: Option<&Path>,
     ) -> io::Result<Self> {
         let mut memory = XboxMemory::new(size);
-        let limit = size.bytes() as u32;
+        let mut limit = size.bytes() as u32;
         let (state, cpu, slots, free, ceiling, image, title) = if let Some(bytes) = data {
             let image = Xbe::parse(bytes)?;
             let stack_bytes = image
@@ -186,6 +186,12 @@ impl XboxCore {
                 .max(64 * 1024)
                 .checked_next_multiple_of(PAGE as u32)
                 .ok_or(io::Error::other("stack overflow"))?;
+            image.install(&mut memory).map_err(io::Error::other)?;
+            let slots = image.imports(&memory).map_err(io::Error::other)?;
+            if slots.iter().any(|&(_, ordinal)| ordinal == 168) {
+                limit -= vektor_mem::INSTANCE_SIZE;
+                memory.map_instances().map_err(io::Error::other)?;
+            }
             let bottom = limit
                 .checked_sub(stack_bytes)
                 .ok_or(io::Error::other("stack exceeds RAM"))?;
@@ -193,8 +199,6 @@ impl XboxCore {
             if end + PAGE as u32 > bottom {
                 return Err(io::Error::other("XBE overlaps stack"));
             }
-            image.install(&mut memory).map_err(io::Error::other)?;
-            let slots = image.imports(&memory).map_err(io::Error::other)?;
             vektor_kernel::link(&mut memory, &slots).map_err(io::Error::other)?;
             memory
                 .map_image(bottom, stack_bytes, RW)
