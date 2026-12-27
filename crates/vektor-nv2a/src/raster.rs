@@ -68,6 +68,12 @@ fn compare(function: u32, source: u32, stored: u32) -> bool {
     }
 }
 fn blend(state: &Kelvin, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    if state.src == 0x302 && state.dst == 0x303 {
+        let alpha = u32::from(src[3]);
+        return std::array::from_fn(|i| {
+            ((u32::from(src[i]) * alpha + u32::from(dst[i]) * (255 - alpha) + 127) / 255) as u8
+        });
+    }
     std::array::from_fn(|i| {
         let factor = |mode: u32| -> u32 {
             match mode {
@@ -86,6 +92,85 @@ fn blend(state: &Kelvin, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         let combined = src[i] as u32 * factor(state.src) + dst[i] as u32 * factor(state.dst);
         ((combined + 127) / 255).min(255) as u8
     })
+}
+
+/// Intersect the three half-planes with a horizontal row of pixel centers.
+/// Each edge test is affine in x. An exclusive edge needs a value of at least 1.
+struct Edges {
+    origin: [i64; 3],
+    dx: [i64; 3],
+    dy: [i64; 3],
+    threshold: [i64; 3],
+}
+impl Edges {
+    fn new([a, b, c]: [Vertex; 3], x: u32, y: u32) -> Self {
+        let pairs = [(b, c), (c, a), (a, b)];
+        Self {
+            origin: pairs.map(|(p, q)| edge(p, q, i64::from(x) * 16 + 8, i64::from(y) * 16 + 8)),
+            dx: pairs.map(|(p, q)| (p.y - q.y) * 16),
+            dy: pairs.map(|(p, q)| (q.x - p.x) * 16),
+            threshold: pairs.map(|(p, q)| i64::from(!inclusive(p, q))),
+        }
+    }
+    fn span(&self, row: u32, width: u32) -> Option<(std::ops::Range<u32>, [i64; 3])> {
+        let base: [i64; 3] = std::array::from_fn(|i| self.origin[i] + i64::from(row) * self.dy[i]);
+        let (mut left, mut right) = (0, i64::from(width));
+        for (i, value) in base.iter().enumerate() {
+            let distance = value - self.threshold[i];
+            match self.dx[i] {
+                0 if distance < 0 => return None,
+                0 => (),
+                dx if dx > 0 => left = left.max(-distance.div_euclid(dx)),
+                dx => right = right.min(distance.div_euclid(-dx) + 1),
+            }
+        }
+        if right <= left {
+            return None;
+        }
+        Some((
+            left as u32..right as u32,
+            std::array::from_fn(|i| base[i] + left * self.dx[i]),
+        ))
+    }
+}
+
+/// A pixel numerator is bounded by area * (2^24 - 1) + area/2.
+/// Quantized x and y are limited to +/- 2^17, so this fits in i64.
+struct Gradient {
+    color: [i64; 4],
+    remainder: [i64; 4],
+    z: i64,
+}
+impl Gradient {
+    /// Divide once at span setup. With Euclidean remainders, adding a
+    /// potentially negative gradient produces only zero or one carry.
+    fn new([a, b, c]: [Vertex; 3], [u, v, w]: [i64; 3], bias: i64, area: i64) -> Self {
+        let numerators: [i64; 4] = std::array::from_fn(|i| {
+            u * i64::from(a.color[i]) + v * i64::from(b.color[i]) + w * i64::from(c.color[i]) + bias
+        });
+        Self {
+            color: numerators.map(|n| n.div_euclid(area)),
+            remainder: numerators.map(|n| n.rem_euclid(area)),
+            z: u * a.z + v * b.z + w * c.z + bias,
+        }
+    }
+    fn advance(&mut self, step: &Self, area: i64) {
+        for i in 0..4 {
+            let sum = self.remainder[i] + step.remainder[i];
+            let carry = sum >= area;
+            self.remainder[i] = if carry { sum - area } else { sum };
+            self.color[i] += step.color[i] + i64::from(carry);
+        }
+        self.z += step.z;
+    }
+    fn shade(&self, state: &Kelvin, dst: [u8; 4]) -> [u8; 4] {
+        let src = self.color.map(|n| n as u8);
+        if state.blend {
+            blend(state, src, dst)
+        } else {
+            src
+        }
+    }
 }
 
 pub(super) struct Target {
@@ -208,42 +293,109 @@ impl Target {
             return Ok(());
         }
         charge(budget, x1 - x0, y1 - y0)?;
-        let owners = [inclusive(b, c), inclusive(c, a), inclusive(a, b)];
+        let vertices = [a, b, c];
+        let edges = Edges::new(vertices, x0, y0);
+        let step = Gradient::new(vertices, edges.dx, 0, area);
+        let mask = state.color_mask.unwrap_or(u32::MAX);
         for y in y0..y1 {
-            for x in x0..x1 {
-                let px = i64::from(x) * 16 + 8;
-                let py = i64::from(y) * 16 + 8;
-                let w = [edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)];
-                if (0..3).any(|i| w[i] < 0 || (w[i] == 0 && !owners[i])) {
-                    continue;
+            let Some((span, weights)) = edges.span(y - y0, x1 - x0) else {
+                continue;
+            };
+            let mut sample = Gradient::new(vertices, weights, area / 2, area);
+            let range = x0 + span.start..x0 + span.end;
+            if self.depth.is_none() {
+                let bytes =
+                    mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
+                for pixel in bytes.chunks_exact_mut(4) {
+                    let dst: [u8; 4] = (&*pixel).try_into().unwrap();
+                    let color = u32::from_le_bytes(sample.shade(state, dst));
+                    pixel.copy_from_slice(
+                        &((color & mask) | (u32::from_le_bytes(dst) & !mask)).to_le_bytes(),
+                    );
+                    sample.advance(&step, area);
                 }
-                let interpolate =
-                    |x: i64, y: i64, z: i64| (w[0] * x + w[1] * y + w[2] * z + area / 2) / area;
-                if let Some(depth) = self.depth {
+            } else if let Some(depth) = self.depth {
+                for x in range {
                     let index = depth.at(x, y);
-                    let value = interpolate(a.z, b.z, c.z) as u32;
-                    if !compare(state.depth_func, value, get(mem, index) >> 8) {
-                        continue;
+                    let z = (sample.z / area) as u32;
+                    if compare(state.depth_func, z, get(mem, index) >> 8) {
+                        if state.depth_write {
+                            store(mem, index, z << 8, 0xffff_ff00)?;
+                        }
+                        let index = self.color.at(x, y);
+                        let pixel = sample.shade(state, get(mem, index).to_le_bytes());
+                        store(mem, index, u32::from_le_bytes(pixel), mask)?;
                     }
-                    if state.depth_write {
-                        store(mem, index, value << 8, 0xffff_ff00)?;
-                    }
+                    sample.advance(&step, area);
                 }
-                let index = self.color.at(x, y);
-                let mut pixel = std::array::from_fn(|i| {
-                    interpolate(a.color[i] as i64, b.color[i] as i64, c.color[i] as i64) as u8
-                });
-                if state.blend {
-                    pixel = blend(state, pixel, get(mem, index).to_le_bytes());
-                }
-                store(
-                    mem,
-                    index,
-                    u32::from_le_bytes(pixel),
-                    state.color_mask.unwrap_or(u32::MAX),
-                )?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gradients_match_signed_integer_interpolation() {
+        let vertices =
+            [[255, 0, 255, 16], [255, 255, 0, 255], [255, 0, 0, 16]].map(|color| Vertex {
+                color,
+                ..Default::default()
+            });
+        for area in [12345, 65536, 1 << 36] {
+            let mut sample = Gradient::new(vertices, [area, 0, 0], area / 2, area);
+            let step = Gradient::new(vertices, [-9, 5, 4], 0, area);
+            for t in 0..1300 {
+                for i in 0..4 {
+                    let [a, b, c] = vertices.map(|p| i64::from(p.color[i]));
+                    assert_eq!(
+                        sample.color[i],
+                        ((area - 9 * t) * a + 5 * t * b + 4 * t * c + area / 2) / area
+                    );
+                }
+                sample.advance(&step, area);
+            }
+        }
+    }
+    #[test]
+    fn spans_match_pixel_center_reference() {
+        let mut seed = 57u32;
+        let mut coordinate = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            i64::from(seed >> 22) - 256
+        };
+        for _ in 0..1000 {
+            let [a, mut b, mut c] = std::array::from_fn(|_| Vertex {
+                x: coordinate(),
+                y: coordinate(),
+                ..Vertex::default()
+            });
+            if edge(a, b, c.x, c.y) < 0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+            if edge(a, b, c.x, c.y) == 0 {
+                continue;
+            }
+            let edges = Edges::new([a, b, c], 3, 5);
+            for row in 0..23 {
+                let span = edges.span(row, 29);
+                for col in 0..29 {
+                    let x = i64::from(col + 3) * 16 + 8;
+                    let y = i64::from(row + 5) * 16 + 8;
+                    let reference = [(b, c), (c, a), (a, b)].map(|(p, q)| edge(p, q, x, y));
+                    let inside = (0..3).all(|i| reference[i] >= edges.threshold[i]);
+                    let actual = span.as_ref().and_then(|(range, start)| {
+                        range.contains(&col).then(|| {
+                            std::array::from_fn(|i| {
+                                start[i] + edges.dx[i] * i64::from(col - range.start)
+                            })
+                        })
+                    });
+                    assert_eq!(actual, inside.then_some(reference));
+                }
+            }
+        }
     }
 }

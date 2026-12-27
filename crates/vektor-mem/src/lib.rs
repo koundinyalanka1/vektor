@@ -113,18 +113,22 @@ impl XboxMemory {
         lookup(&self.read_table, va).ok_or(Fault::Read(va))
     }
     pub fn write_phys(&mut self, pa: u32, data: &[u8]) -> GuestResult<()> {
-        let start = pa as usize;
-        let end = start.checked_add(data.len()).ok_or(Fault::Write(pa))?;
-        self.ram
-            .get_mut(start..end)
-            .ok_or(Fault::Write(pa))?
+        self.physical_bytes_mut(pa, data.len())?
             .copy_from_slice(data);
-        if !data.is_empty() {
-            for g in &mut self.generations[start / PAGE..end.div_ceil(PAGE)] {
-                *g = g.wrapping_add(1);
+        Ok(())
+    }
+    /// Preflight a contiguous DMA write and invalidate every affected page once.
+    /// The exclusive borrow prevents instruction fetches until the transfer ends.
+    pub fn physical_bytes_mut(&mut self, pa: u32, len: usize) -> GuestResult<&mut [u8]> {
+        let start = pa as usize;
+        let end = start.checked_add(len).ok_or(Fault::Write(pa))?;
+        let bytes = self.ram.get_mut(start..end).ok_or(Fault::Write(pa))?;
+        if len != 0 {
+            for generation in &mut self.generations[start / PAGE..end.div_ceil(PAGE)] {
+                *generation = generation.wrapping_add(1);
             }
         }
-        Ok(())
+        Ok(bytes)
     }
     /// Check every guest page before an HLE call can affect a host resource.
     pub fn validate(&self, va: u32, len: usize, write: bool) -> GuestResult<()> {
@@ -289,6 +293,20 @@ mod tests {
         fn write(&mut self, _: Device, va: u32, _: u32) -> GuestResult<()> {
             Err(Fault::Mmio(va))
         }
+    }
+    #[test]
+    fn dma_invalidates_only_covered_pages_after_validation() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        let before = mem.generations[..4].to_vec();
+        assert!(mem.physical_bytes_mut(0xfff, usize::MAX).is_err());
+        mem.physical_bytes_mut(1, 0).unwrap();
+        assert_eq!(&mem.generations[..4], before);
+        mem.physical_bytes_mut(0xfff, 0x1001).unwrap().fill(3);
+        assert_eq!(
+            &mem.generations[..4],
+            &[before[0] + 1, before[1] + 1, before[2], before[3]]
+        );
+        assert_eq!(mem.ram()[0x1fff], 3);
     }
     #[test]
     fn mixed_protection_and_alias() {
