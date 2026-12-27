@@ -105,7 +105,11 @@ impl Frontend {
     pub(super) fn release_vulkan(&mut self) {
         if let Some(v) = self.vulkan.take() {
             if let Err(err) = v.shutdown() {
-                self.message(2, &format!("Vulkan pipeline cache write failed ({err})"));
+                if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    self.message(2, &format!("Discarded {err}"));
+                } else {
+                    self.message(2, &format!("Vulkan pipeline cache write failed ({err})"));
+                }
             }
         }
     }

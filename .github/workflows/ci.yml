@@ -203,3 +203,13 @@ jobs:
           path: target/profile/
           if-no-files-found: error
           retention-days: 14
+      - name: Validate Vulkan draws and require a complete driver cache on ARM64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cargo +stable build --release --locked -p vektor-libretro
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export VEKTOR_REQUIRE_CACHE=1
+          export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
+          timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan -- --ignored

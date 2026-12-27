@@ -132,19 +132,30 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        image
+        let truncated = log.contains("Discarded truncated Vulkan pipeline cache header");
+        (image, truncated)
     };
-    let cold = draw("cold");
-    assert!(cold == draw("restored"));
+    let (cold, truncated) = draw("cold");
     let saves = home.join("saves");
     let file = format!("{}-{}.vpc", env::consts::OS, env::consts::ARCH);
-    let path = [saves.join("Vektor"), saves]
-        .into_iter()
-        .map(|p| p.join("vektor/vulkan-v1").join(&file))
-        .find(|p| p.exists())
-        .unwrap();
-    fs::write(path, b"truncated").unwrap();
-    assert!(cold == draw("cold"));
+    let paths = [saves.join("Vektor"), saves].map(|p| p.join("vektor/vulkan-v1").join(&file));
+    if truncated {
+        // Mesa 26.2.4 on Ubuntu 26.04 can return 20 bytes on success.
+        // A restart must remain cold. A partial blob may never reach disk.
+        assert!(
+            env::var_os("VEKTOR_REQUIRE_CACHE").is_none(),
+            "driver cache unavailable"
+        );
+        assert!(!paths.iter().any(|p| p.exists()));
+        let (retry, short) = draw("cold");
+        assert!(short && retry == cold && !paths.iter().any(|p| p.exists()));
+        eprintln!("driver returned a truncated header, verified clean cold restart");
+    } else {
+        assert!(cold == draw("restored").0);
+        let path = paths.iter().find(|p| p.exists()).unwrap();
+        fs::write(path, b"truncated").unwrap();
+        assert!(cold == draw("cold").0);
+    }
     if let Some(orbit) = env::var_os("VEKTOR_ORBIT") {
         let orbit = PathBuf::from(orbit).canonicalize().unwrap();
         let sub = home.join("orbit");

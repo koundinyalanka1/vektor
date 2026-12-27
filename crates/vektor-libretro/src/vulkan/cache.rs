@@ -144,7 +144,26 @@ impl Cache {
         {
             return Err(io::Error::other("incomplete driver cache"));
         }
+        if size < 32 && bytes.len() < LIMIT {
+            // A short response cannot even contain a v1 header. Try once
+            // with extra space. Never infer the returned length from the
+            // allocation or synthesize missing bytes.
+            bytes.resize((bytes.len() + 4096).min(LIMIT), 0);
+            bytes.fill(0);
+            size = bytes.len();
+            if unsafe { (a.cache_data)(d, self.handle, &mut size, bytes.as_mut_ptr().cast()) } != 0
+                || size > bytes.len()
+            {
+                return Err(io::Error::other("incomplete driver cache retry"));
+            }
+        }
         bytes.truncate(size);
+        if size < 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated Vulkan pipeline cache header ({size} bytes)"),
+            ));
+        }
         if !self.id.matches_device(&bytes) {
             return Err(io::Error::other(format!(
                 "unexpected Vulkan header at {size} bytes, expected {:02x?}, got {:02x?}",
