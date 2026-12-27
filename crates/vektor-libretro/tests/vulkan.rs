@@ -1,7 +1,7 @@
-//! Optional Linux integration test. Compare the exact same RetroArch Vulkan
+//! Optional Linux and macOS integration tests. Compare the exact same RetroArch Vulkan
 //! driver, swapchain and guest with the two different core scanout routes.
 #![forbid(unsafe_code)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -9,6 +9,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use vektor_core::prism;
+
+fn core_path() -> PathBuf {
+    env::var_os("VEKTOR_CORE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/release")
+                .join(format!("libvektor_libretro.{}", env::consts::DLL_EXTENSION))
+        })
+        .canonicalize()
+        .expect("build the release core or set VEKTOR_CORE to its path")
+}
 
 fn render(
     home: &Path,
@@ -33,7 +45,12 @@ fn render_frames(
     let cfg = home.join("test.cfg");
     let png = home.join(format!("{mode}.png"));
     let options = home.join("options.cfg");
-    let per_core = home.join(".config/retroarch/config/Vektor");
+    let config = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/RetroArch")
+    } else {
+        home.join(".config/retroarch")
+    };
+    let per_core = config.join("config/Vektor");
     fs::create_dir_all(&per_core).unwrap();
     fs::create_dir_all(home.join("saves")).unwrap();
     fs::write(
@@ -56,7 +73,7 @@ video_font_enable = "false"
 video_shader_enable = "false"
 video_smooth = "false"
 video_gpu_screenshot = "true"
-audio_driver = "alsa"
+audio_driver = "{}"
 audio_device = "null"
 input_driver = "null"
 input_joypad_driver = "null"
@@ -65,17 +82,28 @@ menu_show_start_screen = "false"
 midi_driver = "null"
 rewind_enable = "false"
 libretro_log_level = "0"
+rgui_config_directory = "{}"
 core_options_path = "{}"
 sort_savefiles_enable = "false"
 sort_savefiles_by_content_enable = "false"
 savefile_directory = "{}"
 "#,
+            if cfg!(target_os = "macos") {
+                "null"
+            } else {
+                "alsa"
+            },
+            config.join("config").display(),
             options.display(),
             home.join("saves").display()
         ),
     )
     .unwrap();
-    let output = Command::new("retroarch")
+    let binary = env::var_os("VEKTOR_RETROARCH").unwrap_or_else(|| "retroarch".into());
+    let mut frontend = Command::new(binary);
+    #[cfg(target_os = "macos")]
+    frontend.env("MVK_CONFIG_LOG_LEVEL", "3");
+    let output = frontend
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
@@ -99,7 +127,12 @@ savefile_directory = "{}"
     fs::write(&logfile, &log).unwrap();
     let check = |condition: bool| assert!(condition, "see {}", logfile.display());
     check(output.status.success());
-    check(log.contains("libVkLayer_khronos_validation.so"));
+    check(log.contains(&format!(
+        "libVkLayer_khronos_validation.{}",
+        env::consts::DLL_EXTENSION
+    )));
+    #[cfg(target_os = "macos")]
+    check(log.contains("MoltenVK"));
     check(!log.contains("Validation Error") && !log.contains("VUID-"));
     check(!log.contains("guest stopped") && !log.contains("Vulkan command failed"));
     check(log.contains("Vulkan v5 context ready") == (mode != "software"));
@@ -157,13 +190,7 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
     fs::create_dir(&home).unwrap();
     let content = home.join("prism.xiso");
     fs::write(&content, prism::xiso()).unwrap();
-    let library = env::var_os("VEKTOR_CORE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libvektor_libretro.so")
-        })
-        .canonicalize()
-        .unwrap();
+    let library = core_path();
     let software = render(&home, &content, &library, "software", 318, 1);
     let vulkan = render(&home, &content, &library, "vulkan", 318, 1);
     assert!(
@@ -260,13 +287,7 @@ fn pbkit_delayed_flips_and_trailing_text() {
         "set VEKTOR_NXDK_SAMPLES to the directory containing triangle-runtime and mesh-runtime",
     );
     let root = PathBuf::from(root).canonicalize().unwrap();
-    let library = env::var_os("VEKTOR_CORE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libvektor_libretro.so")
-        })
-        .canonicalize()
-        .unwrap();
+    let library = core_path();
     let home = env::temp_dir().join(format!(
         "vektor-pbkit-{}-{}",
         std::process::id(),

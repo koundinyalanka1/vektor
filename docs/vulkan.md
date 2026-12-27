@@ -49,3 +49,17 @@ With `VEKTOR_PIXEL_COMPARE=1` the test also uses ImageMagick's `compare` tool on
 Run the second test with the filter `pbkit_delayed` in place of `vulkan_scanout`. It takes `VEKTOR_NXDK_SAMPLES` pointing to the parent of `triangle-runtime` and `mesh-runtime`. It runs both stock samples for 40 frames through software and Vulkan draw modes, requires 3 and 432 submitted triangles respectively and uses the same 0.02 RGB error limit. With Mesa llvmpipe on Linux x86-64 the measured errors were 0.00092 for Triangle and 0.00102 for Mesh, including their text counters. The NXDK job builds the inputs from the pinned public toolchain.
 
 On Linux x86-64, RetroArch 1.20.0 with Mesa 25.0.7 llvmpipe matched the CLI at Prism frame 45 and Orbit frames 2 and 17. These comparisons cover the Vulkan transfer, synchronization and presentation path. A separate Prism frame 45 comparison using actual Vulkan triangles had a normalized RGB root mean square error of 0.00145 relative to scalar output. The same comparison at Orbit frame 17 with programmable projection and bilinear sampling measured 0.00798. Expect differences in interpolation, depth precision and blending. The ARM64 job repeats the Prism and Orbit decisions on Linux Mesa. Physical mobile GPU execution and MoltenVK remain unverified.
+
+## Run the same comparison on Apple Silicon
+
+The macOS test uses the same Rust core and Vulkan interface. RetroArch must support Vulkan, use MoltenVK through the Vulkan loader, and load cores from the selected path. Use an interactive macOS session with the Khronos validation layer installed and visible to the loader. Install ImageMagick for the RGB comparison and build [Orbit](../homebrew/orbit/README.md) first. Adjust the executable path for the installed frontend.
+
+```sh
+cargo build --locked --release -p vektor-libretro
+export VEKTOR_RETROARCH="/Applications/RetroArch.app/Contents/MacOS/RetroArch"
+export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
+export VEKTOR_PIXEL_COMPARE=1
+cargo test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
+```
+
+Set `VEKTOR_CORE` to override the default `target/release/libvektor_libretro.dylib`. To check the stock samples, set `VEKTOR_NXDK_SAMPLES` as above and use the `pbkit_delayed` filter. The test requires both MoltenVK and the validation layer library to appear in the log and fails on validation errors or a missing hardware submission. A frontend that links MoltenVK directly without a loader cannot run this validation procedure. A failed run leaves its temporary directory with logs and screenshots. The Apple CI job compiles shader translations with the macOS and iOS SDKs. This separate runtime check still requires a Metal device.
