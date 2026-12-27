@@ -27,6 +27,8 @@ fn fixed(index: usize, reg: usize) -> u32 {
         (0..=3 | 8, 12) => 0x00800000,
         (9 | 11, 12) => 0x10000,
         (0, 16) => 0x40000008,
+        // Northbridge FSB PLL. Multiply 16 2/3 MHz by eight.
+        (1, 0x6c) => 0x01230801,
         (2, 16) => 0x8001,
         (3, 16) => 1,
         (3, 20) => 0xc001,
@@ -326,6 +328,12 @@ mod tests {
         assert_eq!(p.vector(8), None);
         p.write(0x20, 1, 0x20).unwrap();
         assert_eq!(p.vector(8), Some(0x43));
+    }
+    #[test]
+    fn fsb_pll_exposes_retail_bus_ratio() {
+        let mut p = Ports::default();
+        p.write(0xcf8, 4, 0x8000036c).unwrap();
+        assert_eq!(p.read(0xcfc, 4, 0), Ok(0x01230801));
     }
     #[test]
     fn disabled_config_and_unknown_function_float_high() {

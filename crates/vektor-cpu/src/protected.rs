@@ -567,6 +567,9 @@ impl X86Cpu {
                         0
                     }
                     (0x10, false) => self.timestamp(),
+                    // P6 EBL_CR_POWERON. Ratio code 000100 selects 5.5x
+                    // on the retail 133 MHz front-side bus.
+                    (0x2a, false) => 4 << 22,
                     (0xc1 | 0xc2 | 0x186 | 0x187, _) => self.system.counters.msr(msr, write, v)?,
                     (0x174..=0x176, _) => {
                         let slot = &mut self.system.sysenter[(msr - 0x174) as usize];

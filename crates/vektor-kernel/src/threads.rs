@@ -89,6 +89,12 @@ impl KernelState {
         }
         let fs = self.install_context(mem, bottom, top, top - 16, 0)?;
         if let Some(main) = self.scheduler.queue.front_mut() {
+            // A title may spawn workers and return from its initial routine.
+            // Use the same non-returning exit thunk as a worker start frame.
+            let sp = main.cpu.gpr[ESP];
+            if (bottom..=top - 4).contains(&sp) {
+                mem.write_word(sp, RETURN_FROM_START)?;
+            }
             main.cpu.fs_base = fs
         }
         Ok(())
@@ -101,11 +107,24 @@ impl KernelState {
         sp: u32,
         requested: u32,
     ) -> GuestResult<u32> {
-        let size = requested.max(self.objects.tls_bytes);
-        let space = size.checked_add(PAGE as u32).ok_or(Fault::Write(high))?;
-        let fs = self.memory.private(space).ok_or(Fault::Write(high))?;
+        // An explicit PsCreateSystemThreadEx allocation lives immediately
+        // below StackBase. The CRT addresses it by a negative TLS index.
+        // The implicit XBE template for other threads has its own allocation.
+        let implicit = if requested == 0 {
+            self.objects.tls_bytes
+        } else {
+            0
+        };
+        let fs = self
+            .memory
+            .private(PAGE as u32 + implicit)
+            .ok_or(Fault::Write(high))?;
         let thread = fs + 0x100;
-        let tls = fs + PAGE as u32;
+        let (tls, size) = if requested == 0 {
+            (fs + PAGE as u32, implicit)
+        } else {
+            (high - requested, requested)
+        };
         for (address, value) in [
             (fs, u32::MAX),
             (fs + 4, high),
@@ -125,9 +144,11 @@ impl KernelState {
         mem.copy_to_guest(fs + 0x24, &[0])?;
         if size != 0 {
             for offset in (0..size).step_by(PAGE) {
-                mem.copy_to_guest(tls + offset, &[0; PAGE])?;
+                let len = ((size - offset) as usize).min(PAGE);
+                mem.copy_to_guest(tls + offset, &[0; PAGE][..len])?;
             }
-            mem.copy_to_guest(tls, &self.objects.template)?;
+            let initial = &self.objects.template;
+            mem.copy_to_guest(tls, &initial[..initial.len().min(size as usize)])?;
         }
         Ok(fs)
     }
@@ -142,12 +163,13 @@ impl KernelState {
         }
         let size = a[2]
             .max(16384)
-            .checked_next_multiple_of(PAGE as u32)
+            .checked_add(a[3])
+            .and_then(|n| n.checked_next_multiple_of(PAGE as u32))
             .ok_or(NO_MEMORY)?;
         let handle = self.new_handle()?;
         let stack = self.memory.private(size).ok_or(NO_MEMORY)?;
         let top = stack + size;
-        let sp = top - 20;
+        let sp = ((top - a[3]) & !15) - 20;
         let fs = match self.install_context(mem, stack, top, sp, a[3]) {
             Ok(v) => v,
             Err(_) => {

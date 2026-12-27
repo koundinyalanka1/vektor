@@ -80,6 +80,7 @@ impl Console {
                 },
                 self.user[index as usize].to_le_bytes().to_vec(),
             ),
+            0xffff => (BINARY, self.image().to_vec()),
             0x100 => (BINARY, SERIAL.to_vec()),
             0x101 => (BINARY, MAC.to_vec()),
             0x103 => (DWORD, VIDEO.to_le_bytes().to_vec()),
@@ -272,6 +273,24 @@ mod tests {
         second.mount(None, Some(root.clone()), 3);
         assert!(!second.widescreen());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn complete_settings_query_returns_the_same_bytes_as_the_smbus_image() {
+        let mut k = machine();
+        let mut m = XboxMemory::new(RamSize::Retail);
+        assert_eq!(
+            k.settings(24, &[0xffff, P, P + 8, 255, P + 4], &mut m),
+            Err(SMALL)
+        );
+        assert_eq!(m.read_word(P + 4), Ok(256));
+        assert_eq!(
+            k.settings(24, &[0xffff, P, P + 8, 256, P + 4], &mut m),
+            Ok(0)
+        );
+        let mut image = [0; 256];
+        m.copy_from_guest(P + 8, &mut image).unwrap();
+        assert_eq!(image, k.console.image());
+        assert_eq!(m.read_word(P), Ok(BINARY));
     }
     #[test]
     fn guest_invalid_buffers_do_not_change_user_or_factory_values() {

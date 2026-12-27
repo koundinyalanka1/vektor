@@ -5,6 +5,7 @@ mod atomic;
 mod calendar;
 mod console;
 mod deferred;
+mod digest;
 mod memory;
 mod rtl;
 mod sections;
@@ -22,6 +23,8 @@ use vektor_common::{CPU_HZ, Fault, GuestResult};
 use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
+const LAUNCH_PA: u32 = 0x804;
+const THREAD_TYPE_PA: u32 = 0x900;
 const TICK_PA: u32 = 0x800;
 const HARDWARE_PA: u32 = 0x810;
 const INTERRUPT_PA: u32 = 0x820;
@@ -254,6 +257,9 @@ exports! {
     332=>WRITE_PORT_BUFFER_UCHAR(Stdcall,3),
     333=>WRITE_PORT_BUFFER_USHORT(Stdcall,3),
     334=>WRITE_PORT_BUFFER_ULONG(Stdcall,3),
+    335=>XcSHAInit(Stdcall,1),
+    336=>XcSHAUpdate(Stdcall,3),
+    337=>XcSHAFinal(Stdcall,2),
     366=>HalWriteSMCScratchRegister(Stdcall,1),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
@@ -265,6 +271,19 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
                 SYSTEM_PA + KERNEL
             }
             156 => KERNEL + TICK_PA,
+            164 => {
+                // A cold launch has no handoff page. The export is the
+                // writable pointer variable, not the page it may name.
+                mem.write_phys(LAUNCH_PA, &[0; 4])?;
+                KERNEL + LAUNCH_PA
+            }
+            259 => {
+                // Native HLE owns object lifetime. Guest code identifies the
+                // object type by this stable address, never a host pointer.
+                mem.write_phys(THREAD_TYPE_PA, &[0; 24])?;
+                mem.write_phys(THREAD_TYPE_PA + 24, b"Thre")?;
+                KERNEL + THREAD_TYPE_PA
+            }
             // XboxHardwareInfo. A clear bit 0 selects direct USB0 ports.
             322 => {
                 mem.write_phys(HARDWARE_PA, &[0; 8])?;
@@ -304,11 +323,9 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             | 102
             | 157
             | 162
-            | 164
             | 240
             | 245
             | 249
-            | 259
             | 321
             | 323
             | 325
@@ -655,6 +672,7 @@ impl KernelState {
                 cpu.gpr[EDX] = (v >> 32) as u32;
                 v as u32
             }
+            335..=337 => digest::call(mem, n, &a)?,
             327 | 328 => self.sections.change(mem, a[0], n == 327)?,
             329..=334 => {
                 let width = 1u8 << ((n - 329) % 3);

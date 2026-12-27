@@ -1441,3 +1441,12 @@ fn invalid_system_selectors_report_precise_guest_exceptions() {
         assert_eq!((c.eip, m.0[141]), (7, access));
     }
 }
+
+#[test]
+fn power_on_ratio_is_visible_to_guest_clock_calibration_and_read_only() {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 0x32, 0x0f, 0x30]);
+    c.gpr[ECX] = 0x2a;
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.gpr[EAX] >> 22 & 0x2f, c.gpr[EDX]), (4, 0));
+    assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
+}
