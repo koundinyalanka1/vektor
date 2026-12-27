@@ -95,6 +95,7 @@ impl Storage {
         };
         let (drive, path) = key.split_once('/').ok_or(INVALID_NAME)?;
         let volume = match drive {
+            "settings" if path == "console.dat" => "settings",
             "u" => "UDATA",
             "t" => "TDATA",
             "x" => "X",
@@ -107,10 +108,8 @@ impl Storage {
         let mut parent = root.clone();
         let mut parts = path.split('/').collect::<Vec<_>>();
         let file = parts.pop().ok_or(INVALID_NAME)?;
-        for part in ["vektor", volume, self.title.as_str()]
-            .into_iter()
-            .chain(parts)
-        {
+        let title = (drive != "settings").then_some(self.title.as_str());
+        for part in ["vektor", volume].into_iter().chain(title).chain(parts) {
             parent.push(part);
             match fs::create_dir(&parent) {
                 Ok(()) => (),
@@ -144,20 +143,42 @@ impl Storage {
         {
             return Err(NO_MEMORY);
         }
+        self.persist(key, &bytes)?;
+        self.cache.insert(key.to_owned(), bytes);
+        Ok(())
+    }
+    pub(super) fn read_settings(&self) -> Option<[u8; 84]> {
+        // A cold load without persistent settings must not create a save tree.
+        let root = self.root.as_ref()?;
+        if !root.join("vektor/settings/console.dat").exists() {
+            return None;
+        }
+        let path = self.backing("settings/console.dat").ok()??;
+        let mut data = [0; 84];
+        let mut f = fs::File::open(path).ok()?;
+        if f.metadata().ok()?.len() != data.len() as u64 {
+            return None;
+        }
+        io::Read::read_exact(&mut f, &mut data).ok()?;
+        Some(data)
+    }
+    pub(super) fn write_settings(&self, bytes: &[u8; 84]) -> Nt<()> {
+        self.persist("settings/console.dat", bytes)
+    }
+    fn persist(&self, key: &str, bytes: &[u8]) -> Nt<()> {
         if let Some(dest) = self.backing(key)? {
             let tmp = dest.with_file_name(format!(".vektor-{}-pending", std::process::id()));
             if tmp == dest {
                 return Err(INVALID_NAME);
             }
             let mut f = fs::File::create_new(&tmp).map_err(|_| DENIED)?;
-            let written = f.write_all(&bytes).and_then(|_| f.sync_all());
+            let written = f.write_all(bytes).and_then(|_| f.sync_all());
             drop(f);
             if written.and_then(|_| fs::rename(&tmp, &dest)).is_err() {
                 let _ = fs::remove_file(&tmp);
                 return Err(DENIED);
             }
         }
-        self.cache.insert(key.to_owned(), bytes);
         Ok(())
     }
     fn open(&mut self, mem: &mut XboxMemory, args: &[u32], create: bool, handle: u32) -> Nt<u32> {

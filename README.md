@@ -38,6 +38,8 @@ cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output targ
 
 The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
 
+With a save directory, user preferences written by an Xbox program persist across titles in `vektor/settings/console.dat`. The simulated console defaults to English, North America, NTSC-M and 4:3. Libretro's Auto aspect option follows the guest widescreen setting.
+
 ### Test NV2A drawing
 
 ![Orbit rendered by the Libretro core in RetroArch](docs/orbit.png)

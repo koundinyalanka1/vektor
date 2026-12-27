@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod atomic;
 mod calendar;
+mod console;
 mod deferred;
 mod memory;
 mod rtl;
@@ -79,7 +80,11 @@ macro_rules! exports {
     }
 }
 exports! {
+    1=>AvGetSavedDataAddress(Stdcall,0),
+    2=>AvSendTVEncoderOption(Stdcall,4),
     3=>AvSetDisplayMode(Stdcall,6),
+    4=>AvSetSavedDataAddress(Stdcall,1),
+    9=>HalReadSMCTrayState(Stdcall,2),
     14=>ExAllocatePool(Stdcall,1),
     15=>ExAllocatePoolWithTag(Stdcall,2),
     17=>ExFreePool(Stdcall,1),
@@ -87,11 +92,15 @@ exports! {
     20=>ExInterlockedAddLargeStatistic(Fastcall,2),
     21=>ExInterlockedCompareExchange64(Fastcall,3),
     23=>ExQueryPoolBlockSize(Stdcall,1),
+    24=>ExQueryNonVolatileSetting(Stdcall,5),
+    29=>ExSaveNonVolatileSetting(Stdcall,4),
     32=>ExfInterlockedInsertHeadList(Fastcall,2),
     33=>ExfInterlockedInsertTailList(Fastcall,2),
     34=>ExfInterlockedRemoveHeadList(Fastcall,1),
+    45=>HalReadSMBusValue(Stdcall,4),
     46=>HalReadWritePCISpace(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
+    50=>HalWriteSMBusValue(Stdcall,4),
     51=>InterlockedCompareExchange(Fastcall,3),
     52=>InterlockedDecrement(Fastcall,1),
     53=>InterlockedIncrement(Fastcall,1),
@@ -212,6 +221,7 @@ exports! {
     332=>WRITE_PORT_BUFFER_UCHAR(Stdcall,3),
     333=>WRITE_PORT_BUFFER_USHORT(Stdcall,3),
     334=>WRITE_PORT_BUFFER_ULONG(Stdcall,3),
+    366=>HalWriteSMCScratchRegister(Stdcall,1),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
@@ -327,6 +337,7 @@ pub struct KernelState {
     pub scheduler: ThreadScheduler,
     pub cycles: u64,
     storage: storage::Storage,
+    console: console::Console,
     objects: threads::Objects,
     deferred: deferred::Deferred,
     memory: memory::MemoryManager,
@@ -347,13 +358,15 @@ impl KernelState {
             scheduler,
             cycles: 0,
             storage: storage::Storage::default(),
+            console: console::Console::default(),
             objects: threads::Objects::default(),
             deferred: deferred::Deferred::default(),
             memory: memory::MemoryManager::new(start, limit),
         }
     }
     pub fn mount(&mut self, media: Option<Media>, save: Option<PathBuf>, title: u32) {
-        self.storage.mount(media, save, format!("{title:08X}"))
+        self.storage.mount(media, save, format!("{title:08X}"));
+        self.console = console::Console::load(self.storage.read_settings());
     }
     pub fn advance(&mut self, mem: &mut XboxMemory, cycles: u64) -> GuestResult<()> {
         self.cycles += cycles;
@@ -403,6 +416,7 @@ impl KernelState {
         let new_sp = sp.checked_add(pop).ok_or(Fault::Read(sp))?;
         let mut effect = Effect::Continue;
         let value = match n {
+            1 | 2 | 4 | 9 | 24 | 29 | 45 | 50 | 366 => self.console_call(n, &a, mem)?,
             3 => {
                 effect = Effect::Display {
                     format: a[3],

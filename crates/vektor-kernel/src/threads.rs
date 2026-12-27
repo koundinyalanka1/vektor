@@ -368,6 +368,7 @@ impl KernelState {
         }
         self.deferred.save(out);
         self.storage.save(out);
+        self.console.encode(out);
     }
     pub fn restore(
         &self,
@@ -526,6 +527,11 @@ impl KernelState {
         }
         let deferred = deferred::Deferred::restore(input, &scheduler)?;
         let storage = self.storage.restore(input)?;
+        let console = if input.version() >= 13 {
+            input.read()?
+        } else {
+            super::console::Console::default()
+        };
         if storage.count() + objects.entries.len() > 4096
             || storage.handles().any(|h| {
                 !valid(h)
@@ -540,6 +546,7 @@ impl KernelState {
             deferred,
             cycles,
             storage,
+            console,
             objects,
             memory,
         })

@@ -31,6 +31,7 @@ struct Frontend {
     log: Option<Log>,
     session: Option<Session>,
     unplugged: [bool; 4],
+    auto_aspect: bool,
     wide: bool,
     hardware: bool,
     draw: bool,
@@ -89,6 +90,7 @@ impl Frontend {
             self.message(3, "XRGB8888 required");
             return false;
         }
+        self.auto_aspect = self.option_is(c"vektor_aspect", c"Auto");
         self.wide = self.option_is(c"vektor_aspect", c"16:9");
         let ram = if self.option_is(c"vektor_ram", c"128") {
             RamSize::Debug
@@ -134,6 +136,9 @@ impl Frontend {
         if self.hardware && !vulkan::negotiate(self) {
             self.hardware = false;
             self.message(2, "frontend declined Vulkan, using XRGB8888");
+        }
+        if self.auto_aspect {
+            self.wide = machine.widescreen();
         }
         machine.enable_replay(self.hardware && self.draw);
         let descriptor = Descriptor {
@@ -218,8 +223,18 @@ impl Frontend {
             return;
         }
         let mut changed = false;
+        let previous = self.wide;
         if self.environment(GET_VARIABLE_UPDATE, &mut changed) && changed {
+            self.auto_aspect = self.option_is(c"vektor_aspect", c"Auto");
             self.wide = self.option_is(c"vektor_aspect", c"16:9");
+        }
+        if self.auto_aspect {
+            self.wide = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.machine.widescreen());
+        }
+        if self.wide != previous {
             self.environment(SET_GEOMETRY, &mut self.geometry());
         }
         // SAFETY: All buffers below live for the entire synchronous callback.

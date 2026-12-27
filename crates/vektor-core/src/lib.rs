@@ -311,8 +311,11 @@ impl XboxCore {
     pub fn enable_replay(&mut self, enabled: bool) {
         self.devices.gpu.enable_replay(enabled);
     }
+    pub fn widescreen(&self) -> bool {
+        self.kernel.widescreen()
+    }
     pub fn render_pass(&self) -> Option<&replay::RenderPass> {
-        if !matches!(self.state, State::Running | State::Halted) {
+        if self.kernel.video_blank() || !matches!(self.state, State::Running | State::Halted) {
             return None;
         }
         self.devices.gpu.render_pass(&self.memory)
@@ -373,6 +376,8 @@ impl XboxCore {
                 self.frame,
                 self.memory.ram().len() >> 20,
             );
+        } else if self.kernel.video_blank() {
+            self.video.fill(0);
         } else {
             self.devices.gpu.scanout(&self.memory, &mut self.video)?;
         }
