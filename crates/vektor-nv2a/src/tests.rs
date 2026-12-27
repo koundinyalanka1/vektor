@@ -747,3 +747,53 @@ fn invalid_stencil_operation_rejected_before_any_sample() {
     assert!(send(&mut gpu, &mut mem, &s).is_err());
     assert_eq!(&mem.ram()[0x2000..0x2004], &0xff00_0000u32.to_le_bytes());
 }
+
+#[test]
+fn fixed_matrix_and_light_reach_only_transformed_pixels() {
+    let (mut gpu, mut mem) = fixture();
+    let mut s = setup();
+    s.push(method(0x680, 16));
+    s.extend(
+        [
+            0.5f32, 0., 0., 1., 0., 0.5, 0., 1., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ]
+        .map(f32::to_bits),
+    );
+    s.extend([
+        method(0x298, 1),
+        16,
+        method(0x314, 1),
+        1,
+        method(0x3a4, 1),
+        1,
+        method(0x3bc, 1),
+        1,
+        method(0x100c, 3),
+        1f32.to_bits(),
+        0.5f32.to_bits(),
+        0,
+        method(0x1034, 3),
+        0,
+        0,
+        1f32.to_bits(),
+        method(0x1530, 3),
+        0,
+        0,
+        2f32.to_bits(),
+    ]);
+    quad(&mut s, 0x80ff_8040, 10.);
+    send(&mut gpu, &mut mem, &s).unwrap();
+    for y in 0..4 {
+        for x in 0..4 {
+            let value = mem.read_word(0x8000_2000 + y * 32 + x * 4).unwrap();
+            assert_eq!(
+                value,
+                if (1..=2).contains(&x) && (1..=2).contains(&y) {
+                    0x8040_4000
+                } else {
+                    0xff00_0000
+                }
+            );
+        }
+    }
+}

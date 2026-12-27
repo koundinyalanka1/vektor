@@ -44,3 +44,26 @@ fn skip_direct_scanout() {
     machine.run_frame([Pad::default(); 4]).unwrap();
     assert!(machine.render_pass().is_none());
 }
+
+#[test]
+fn fixed_function_prism_submits_matrix_constants_and_restores_materials() {
+    let xbe = prism::fixed_xbe();
+    let mut c = XboxCore::boot(Some(&xbe), RamSize::Retail).unwrap();
+    c.enable_replay(true);
+    c.run_frame([Pad::default(); 4]).unwrap();
+    let pass = c.render_pass().unwrap();
+    assert!(pass.valid_modules());
+    assert_eq!(pass.vertices.len(), 318 * 3);
+    let rows = pass.constants.as_ref().unwrap();
+    assert_eq!(rows[96], [0.75, 0., 0., 80.]);
+    assert_eq!(rows[97], [0., 0.75, 0., 60.]);
+    assert_eq!(c.video()[0], 0);
+    assert!(c.video()[240 * 640..241 * 640].iter().any(|&v| v != 0));
+    let state = c.save_state().unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    let expected = c.video().to_vec();
+    c.load_state(&state).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert!(c.render_pass().unwrap().valid_modules());
+    assert_eq!(c.video(), expected);
+}

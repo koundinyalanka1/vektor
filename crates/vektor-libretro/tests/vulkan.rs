@@ -205,6 +205,16 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         render(&sub, &orbit, &library, "vulkan-draw", 2498, 1);
         compare_draw(&sub);
     }
+    let fixed = home.join("fixed.xbe");
+    fs::write(&fixed, prism::fixed_xbe()).unwrap();
+    let sub = home.join("fixed");
+    let reference = render(&sub, &fixed, &library, "software", 318, 1);
+    assert!(
+        reference != software,
+        "fixed transform did not change the frame"
+    );
+    render(&sub, &fixed, &library, "vulkan-draw", 318, 1);
+    compare_draw(&sub);
     for scale in 2..=4 {
         let sub = home.join(format!("prism-{scale}x"));
         let large = render(&sub, &content, &library, "vulkan-draw", 318, scale);

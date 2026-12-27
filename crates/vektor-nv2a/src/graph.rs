@@ -179,6 +179,16 @@ impl Kelvin {
             0x290 | 0x300 | 0x32c | 0x33c | 0x340 | 0x34c | 0x360..=0x378 | 0x17bc | 0x17c0 => {
                 self.tests.set(offset, value)?
             }
+            0x298
+            | 0x314
+            | 0x3a4..=0x3bc
+            | 0x440..=0x4bc
+            | 0x580..=0x5ac
+            | 0x680..=0x6bc
+            | 0xa10..=0xa18
+            | 0xa20..=0xa2c
+            | 0xaf0..=0xafc
+            | 0x1000..=0x13fc => self.transform.fixed_method(offset, value)?,
             0x304 => self.blend = value != 0,
             0x308 => self.cull = value != 0,
             0x30c => self.depth_test = value != 0,
@@ -202,6 +212,19 @@ impl Kelvin {
                         self.position[3] = 1.;
                     }
                     self.vertex(pixels)?;
+                }
+            }
+            0x1530..=0x1538 => {
+                self.transform.inputs()[2][usize::from(offset - 0x1530) / 4] = f32::from_bits(value)
+            }
+            0x1540 | 0x1544 => {
+                let normal = self.transform.inputs();
+                let convert = |n: i16| (f32::from(n) / 32767.).max(-1.);
+                if offset == 0x1540 {
+                    normal[2][0] = convert(value as i16);
+                    normal[2][1] = convert((value >> 16) as i16);
+                } else {
+                    normal[2][2] = convert(value as i16);
                 }
             }
             0x1550..=0x1568 => {
@@ -297,7 +320,8 @@ impl Kelvin {
                 0 => self.position = value,
                 3 => self.diffuse = pack_color(value),
                 9 => self.texcoord = Some(value),
-                _ if self.transform.enabled() => (),
+                2 => (),
+                _ if self.transform.programmable() => (),
                 _ => return Err(Fault::Unsupported("unhandled fixed vertex array attribute")),
             }
         }
@@ -308,15 +332,16 @@ impl Kelvin {
         let (position, color, tex) = if self.transform.enabled() {
             self.transform.inputs()[0] = self.position;
             self.transform.inputs()[9] = tex;
+            let color = self.transform.color();
             if self.shaders.capture.is_some() {
                 let input = self.transform.inputs();
                 let mut vertex = [0.; 12];
                 vertex[..4].copy_from_slice(&input[0]);
-                vertex[4..8].copy_from_slice(&input[3]);
+                vertex[4..8].copy_from_slice(&color);
                 vertex[8..].copy_from_slice(&input[9]);
                 self.shaders.raw.push(vertex);
             }
-            let out = self.transform.run(budget)?;
+            let out = self.transform.run(budget, color)?;
             let [x, y, z, w] = out[0];
             if !w.is_finite() || w <= 0. {
                 return Err(Fault::Unsupported("vertex clipping at w <= 0"));

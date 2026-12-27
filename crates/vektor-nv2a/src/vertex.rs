@@ -1,6 +1,7 @@
 //! Decode NV2A vertex-program words to paired MAC and ILU operations. The
 //! interpreter and shader emitter share this typed, host-independent form.
 mod emit;
+mod fixed;
 use std::array::from_fn;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 use vektor_common::{Fault, GuestResult};
@@ -165,6 +166,10 @@ pub struct VertexProgram {
     ops: Vec<Operation>,
 }
 impl VertexProgram {
+    /// Shader used for fixed-function matrix transforms.
+    pub fn fixed_matrix() -> Self {
+        Self::decode(&fixed::PROGRAM).expect("constant vertex program")
+    }
     /// Pass screen-space input vertices to the shared shader epilogue.
     pub fn screen() -> Self {
         Self::decode(&[
@@ -372,10 +377,13 @@ vektor_common::state_fields!(
 pub(super) struct Transform {
     state: Upload,
     decoded: Option<VertexProgram>,
+    fixed: fixed::Fixed,
+    lowered: Option<(VertexProgram, Box<Constants>)>,
 }
 impl Snapshot for Transform {
     fn encode(&self, out: &mut Vec<u8>) {
         self.state.encode(out);
+        self.fixed.encode(out);
     }
     fn decode(input: &mut Decoder<'_>) -> StateResult<Self> {
         if input.version() < 4 {
@@ -384,11 +392,22 @@ impl Snapshot for Transform {
         Ok(Self {
             state: input.read()?,
             decoded: None,
+            fixed: if input.version() >= 19 {
+                input.read()?
+            } else {
+                Default::default()
+            },
+            lowered: None,
         })
     }
 }
 
 impl Transform {
+    pub fn fixed_method(&mut self, offset: u16, value: u32) -> GuestResult<()> {
+        self.fixed.set(offset, value)?;
+        self.lowered = None;
+        Ok(())
+    }
     pub fn method(&mut self, offset: u16, value: u32) -> GuestResult<()> {
         let s = &mut self.state;
         match offset {
@@ -422,6 +441,9 @@ impl Transform {
         if !self.enabled() {
             return None;
         }
+        if !self.programmable() {
+            return Some((&fixed::PROGRAM, &self.lowered.as_ref()?.0));
+        }
         let decoded = self.decoded.as_ref()?;
         Some((
             &self.state.words[self.state.start..][..decoded.ops.len()],
@@ -429,15 +451,45 @@ impl Transform {
         ))
     }
     pub fn constants(&self) -> &Constants {
+        if !self.programmable() {
+            if let Some((_, constants)) = &self.lowered {
+                return constants;
+            }
+        }
         &self.state.constants
     }
     pub fn inputs(&mut self) -> &mut Inputs {
         &mut self.state.current
     }
     pub fn enabled(&self) -> bool {
+        self.programmable() || self.fixed.enabled()
+    }
+    pub fn programmable(&self) -> bool {
         self.state.mode & 2 != 0
     }
-    pub fn run(&mut self, budget: &mut usize) -> GuestResult<Inputs> {
+    pub fn color(&self) -> Vector {
+        if self.programmable() {
+            self.state.current[3]
+        } else {
+            self.fixed.color(&self.state.current)
+        }
+    }
+    pub fn run(&mut self, budget: &mut usize, color: Vector) -> GuestResult<Inputs> {
+        if !self.programmable() {
+            if self.lowered.is_none() {
+                self.lowered = Some((
+                    VertexProgram::decode(&fixed::PROGRAM)?,
+                    self.fixed.constants(),
+                ));
+            }
+            let (program, constants) = self.lowered.as_ref().unwrap();
+            *budget = budget
+                .checked_sub(program.ops.len())
+                .ok_or(Fault::Unsupported("vertex instruction limit"))?;
+            let mut input = self.state.current;
+            input[3] = color;
+            return program.execute(&input, constants);
+        }
         let s = &self.state;
         let program = match &self.decoded {
             Some(p) => p,
@@ -458,16 +510,7 @@ mod tests {
 
     #[test]
     fn row_matrix_position_diffuse_and_tex0() {
-        let program = VertexProgram::decode(&[
-            [0, 0x00ec001b, 0x0836186c, 0x280007f8], // DP4 R0.x, v0, c0
-            [0, 0x00ec201b, 0x0836186c, 0x240007f8],
-            [0, 0x00ec401b, 0x0836186c, 0x220007f8],
-            [0, 0x00ec601b, 0x0836186c, 0x210007f8],
-            [0, 0x0020001b, 0x0436106c, 0x2070f800], // MOV oPos, R0
-            [0, 0x0020061b, 0x0836106c, 0x2070f818],
-            [0, 0x0020121b, 0x0836106c, 0x2070f849],
-        ])
-        .unwrap();
+        let program = VertexProgram::fixed_matrix();
         let mut inputs = [[0.; 4]; 16];
         inputs[0] = [3., 4., 5., 1.];
         inputs[3] = [1., 0.25, 0.5, 1.];

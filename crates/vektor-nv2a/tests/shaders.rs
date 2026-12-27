@@ -8,6 +8,7 @@ fn shaders() -> Vec<Vec<u32>> {
     let mut result = Vec::new();
     let orbit = VertexProgram::decode(&orbit::PROJECTION).unwrap();
     result.push(orbit.spirv());
+    result.push(VertexProgram::fixed_matrix().spirv());
     for words in [
         [4, 0x1400],
         [0x08040000, 0x1400],
