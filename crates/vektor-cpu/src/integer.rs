@@ -27,6 +27,7 @@ pub(super) enum IntOp {
     PopAll,
     CpuId,
     Timestamp,
+    Salc,
 }
 
 impl X86Cpu {
@@ -221,8 +222,12 @@ impl X86Cpu {
                 bus.read_bytes(mode.resolve(offset, self), &mut byte)?;
                 self.gpr[EAX] = (self.gpr[EAX] & !255) | u32::from(byte[0]);
             }
+            Salc => {
+                let val = if self.flags.carry() { 255 } else { 0 };
+                Source::Reg(0).write(val, self, bus, Width::Byte)?;
+            }
             Timestamp => {
-                let cycles = self.timestamp();
+                let cycles = self.read_timestamp()?;
                 self.gpr[EAX] = cycles as u32;
                 self.gpr[EDX] = (cycles >> 32) as u32;
             }

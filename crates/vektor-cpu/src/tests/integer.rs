@@ -687,3 +687,91 @@ fn fetch_page_fault_retries_the_instruction_after_mapping() {
     assert_eq!((c.eip, c.gpr[EDX], c.gpr[3]), (513, 512, 1));
     assert_eq!(c.flags.debug_bits(), 0);
 }
+
+#[test]
+fn performance_counters_gate_count_wrap_and_resume() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    // Set up counter 1 before turning on the shared enable bit.
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 0x30, // WRMSR
+        0x90, 0x40, 0xeb, 0, // NOP, INC EAX, JMP +0
+        0x0f, 0x33, // RDPMC
+        0x0f, 0x32, // RDMSR
+    ]);
+    for (id, v) in [(0xc1, 0xfffffffe), (0x187, 0x020079), (0x186, 0x4200c0)] {
+        c.eip = 0;
+        c.gpr[EAX] = v;
+        c.gpr[ECX] = id;
+        c.run(&mut m, &mut cache, 1).unwrap();
+    }
+    c.run(&mut m, &mut cache, 3).unwrap();
+    let mut saved = vec![];
+    c.encode(&mut saved);
+    let mut decoder = Decoder::new(&saved);
+    let mut c = X86Cpu::decode(&mut decoder).unwrap();
+    decoder.finish().unwrap();
+    c.gpr[ECX] = 0;
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.gpr[EDX], c.gpr[EAX]), (0, 1));
+    c.gpr[ECX] = 0xc2;
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.gpr[EDX], c.gpr[EAX]), (0, 16));
+    c.eip = 6;
+    c.gpr[ECX] = 2;
+    assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
+    assert_eq!(c.eip, 6);
+}
+
+#[test]
+fn user_time_and_counter_access_require_cr4_permissions() {
+    for (op, cr4, ok) in [
+        (0x31, 0x604, false),
+        (0x31, 0x600, true),
+        (0x33, 0x600, false),
+        (0x33, 0x700, true),
+        (8, 0x600, false),
+        (9, 0x600, false),
+    ] {
+        let (mut c, mut m, mut cache) = program(&[
+            0x0f, 0x22, 0xe0, // MOV CR4,EAX
+            0x0f, 0x30, // IA32_SYSENTER_CS
+            0x0f, 0x35, // SYSEXIT
+            0x0f, op,
+        ]);
+        c.gpr[EAX] = cr4;
+        c.run(&mut m, &mut cache, 1).unwrap();
+        c.gpr[EAX] = 8;
+        c.gpr[ECX] = 0x174;
+        c.run(&mut m, &mut cache, 1).unwrap();
+        c.gpr[ECX] = 400;
+        c.gpr[EDX] = 7;
+        c.run(&mut m, &mut cache, 1).unwrap();
+        c.gpr[ECX] = 0;
+        let result = c.run(&mut m, &mut cache, 1);
+        if ok {
+            assert!(result.is_ok());
+            assert_eq!(c.eip, 9);
+        } else {
+            assert_eq!(result, Err(Fault::Protection(0)));
+            assert_eq!(c.eip, 7);
+        }
+    }
+}
+
+#[test]
+fn salc_keeps_flags_and_82_alias_uses_a_byte_immediate() {
+    let (mut c, mut m, mut cache) = program(&[0xf9, 0xd6, 0x82, 0xc0, 1, 0xf8, 0xd6]);
+    c.gpr[EAX] = 0x12345678;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.gpr[EAX], c.flags.materialize()), (0x123456ff, 0x203));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(
+        (c.gpr[EAX], c.eip, c.flags.materialize() & 0x41),
+        (0x12345600, 5, 0x41)
+    );
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!(
+        (c.gpr[EAX], c.flags.materialize() & 0x41),
+        (0x12345600, 0x40)
+    );
+}

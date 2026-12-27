@@ -615,6 +615,7 @@ impl X86Cpu {
                 self.flags.record(kind, a, b, result, width);
             }
         }
+        self.retired(i.op, next);
         self.eip = next;
         Ok(trap)
     }

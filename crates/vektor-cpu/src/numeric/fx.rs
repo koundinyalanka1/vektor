@@ -28,7 +28,7 @@ impl NumericState {
         let data = read::<464>(bus, va)?;
         let mxcsr = u32::from_le_bytes(data[24..28].try_into().unwrap());
         if mxcsr & !0xffbf != 0 {
-            return Err(Fault::Unsupported("reserved MXCSR bits"));
+            return Err(Fault::Protection(0));
         }
         let status = u16::from_le_bytes([data[2], data[3]]);
         self.control = u16::from_le_bytes([data[0], data[1]]);

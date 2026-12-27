@@ -241,6 +241,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
             }
             Op::Integer(IntOp::Adjust(opcode))
         }
+        0xd6 => Op::Integer(IntOp::Salc),
         0xd7 => Op::Integer(IntOp::Translate(r.mode)),
         0xc8 => {
             src = Imm(r.imm(Word)?);
@@ -395,7 +396,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
             src = Imm(r.imm(width)?);
             Op::Test
         }
-        0x80 | 0x81 | 0x83 | 0xc6 | 0xc7 => {
+        0x80..=0x83 | 0xc6 | 0xc7 => {
             if opcode & 1 == 0 {
                 width = Byte
             }
@@ -585,7 +586,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 }
                 _ if repeat => return Err(bad),
                 6 => Op::System(SysOp::ClearTs),
-                8 | 9 => Op::Nop, // Coherent bus, no separate CPU data cache.
+                8 | 9 => Op::System(SysOp::Cache),
+                0x33 => Op::System(SysOp::Rdpmc),
                 0x20..=0x23 => {
                     let m = r.byte()?;
                     let id = (m >> 3) & 7;

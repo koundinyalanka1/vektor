@@ -2,12 +2,15 @@
 //! code/stack segments and a per-thread FS until guest tables take over.
 use super::{Bus, ESP, Fault, GuestResult, MicroOp, Source, Width, X86Cpu};
 use Width::{Dword, Word};
+mod counters;
 mod debug;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SysOp {
     Halt,
+    Cache,
+    Rdpmc,
     Wait,
     ClearTs,
     Special {
@@ -65,6 +68,7 @@ pub(super) struct SystemState {
     halted: bool,
     shadow: u8,
     tsc_offset: u64,
+    counters: counters::Counters,
 }
 impl Default for SystemState {
     fn default() -> Self {
@@ -82,6 +86,7 @@ impl Default for SystemState {
             halted: false,
             shadow: 0,
             tsc_offset: 0,
+            counters: Default::default(),
         }
     }
 }
@@ -100,6 +105,7 @@ impl Snapshot for SystemState {
         self.halted.encode(out);
         self.shadow.encode(out);
         self.tsc_offset.encode(out);
+        self.counters.encode(out);
     }
     fn decode(input: &mut Decoder<'_>) -> StateResult<Self> {
         if input.version() < 9 {
@@ -127,6 +133,7 @@ impl Snapshot for SystemState {
             } else {
                 0
             },
+            counters: input.read()?,
         })
     }
 }
@@ -446,6 +453,7 @@ impl X86Cpu {
             && matches!(
                 op,
                 SysOp::Halt
+                    | SysOp::Cache
                     | SysOp::ClearTs
                     | SysOp::Special { .. }
                     | SysOp::Msr(_)
@@ -477,6 +485,8 @@ impl X86Cpu {
                     return Err(Fault::FloatingPoint);
                 }
             }
+            SysOp::Cache => (), // Guest caches are coherent in the software bus.
+            SysOp::Rdpmc => self.rdpmc()?,
             SysOp::ClearTs => self.system.cr[0] &= !8,
             SysOp::Special { debug, write, id } => {
                 let slot = if debug {
@@ -529,6 +539,7 @@ impl X86Cpu {
                         0
                     }
                     (0x10, false) => self.timestamp(),
+                    (0xc1 | 0xc2 | 0x186 | 0x187, _) => self.system.counters.msr(msr, write, v)?,
                     (0x174..=0x176, _) => {
                         let slot = &mut self.system.sysenter[(msr - 0x174) as usize];
                         if write {
