@@ -302,6 +302,13 @@ impl Target {
         if area == 0 {
             return Ok(());
         }
+        if state.cull && state.primitive != 1 {
+            // Y grows down the screen, so positive area is clockwise.
+            let front = (area > 0) == (state.winding == 0x900);
+            if state.face == 0x408 || front == (state.face == 0x404) {
+                return Ok(());
+            }
+        }
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
             area = -area;

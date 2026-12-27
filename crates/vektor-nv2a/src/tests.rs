@@ -290,3 +290,111 @@ fn final_combiner_diffuse_times_constant_and_inverted_alpha() {
     send(&mut gpu, &mut mem, &stream).unwrap();
     assert_eq!(&mem.ram()[0x2000..0x2004], &[0, 128, 128, 191]);
 }
+
+fn vertex_data() -> Vec<u32> {
+    let mut data = Vec::new();
+    for (x, y, c) in [
+        (0f32, 0f32, 0xffff0000),
+        (4., 0., 0xff00ff00),
+        (4., 4., 0xff0000ff),
+        (0., 4., 0xffffffff),
+    ] {
+        data.extend([x.to_bits(), y.to_bits(), 0, c]);
+    }
+    data
+}
+fn array_setup(mem: &mut XboxMemory) -> Vec<u32> {
+    let mut stream = setup();
+    let bytes: Vec<_> = vertex_data()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    mem.write_phys(0x5000, &bytes).unwrap();
+    stream.extend([
+        method(0x19c, 2),
+        2,
+        2,
+        method(0x1720, 1),
+        0x5000,
+        method(0x172c, 1),
+        0x8000_500c,
+        method(0x1760, 1),
+        0x1032,
+        method(0x176c, 1),
+        0x1040,
+    ]);
+    stream
+}
+#[test]
+fn four_submission_methods_match_across_put_boundaries() {
+    let (mut gpu, mut mem) = fixture();
+    let mut reference = None;
+    for offset in [0x1810, 0x1800, 0x1808, 0x1818] {
+        let mut stream = array_setup(&mut mem);
+        let data = match offset {
+            0x1810 => vec![3 << 24],
+            0x1800 => vec![1 << 16, 3 << 16 | 2],
+            0x1808 => vec![0, 1, 2, 3],
+            _ => vertex_data(),
+        };
+        stream.extend([
+            method(0x17fc, 1),
+            8,
+            method(offset, data.len() as u32) | 1 << 30,
+        ]);
+        stream.extend(data);
+        stream.extend([method(0x17fc, 1), 0]);
+        for part in stream.chunks(3) {
+            send(&mut gpu, &mut mem, part).unwrap();
+        }
+        let pixels = &mem.ram()[0x2000..0x2080];
+        assert_eq!(pixels[..4], [32, 0, 223, 255]);
+        assert_eq!(pixels[108..112], [223, 0, 32, 255]);
+        assert_eq!(&**reference.get_or_insert_with(|| pixels.to_vec()), pixels);
+    }
+    assert_eq!(gpu.triangles(), 8);
+}
+#[test]
+fn partial_attribute_or_overflow_cannot_end_a_draw() {
+    for malformed in [
+        vec![method(0x1808, 1), 0xffff_ffff],
+        vec![method(0x1818, 1), 0, method(0x17fc, 1), 0],
+        vec![method(0x1810, 1), 0xff00_0000 | 0xffffff],
+    ] {
+        let (mut gpu, mut mem) = fixture();
+        let mut stream = array_setup(&mut mem);
+        stream.extend([method(0x17fc, 1), 5]);
+        stream.extend(malformed);
+        assert!(send(&mut gpu, &mut mem, &stream).is_err());
+        assert_eq!(gpu.triangles(), 0);
+    }
+}
+#[test]
+fn culling_preserves_winding_and_ignores_points() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    stream.extend([method(0x308, 1), 1, method(0x39c, 2), 0x404, 0x900]);
+    quad(&mut stream, 0xffff_ffff, 0.);
+    stream.extend([
+        method(0x43c, 1),
+        16,
+        method(0x17fc, 1),
+        1,
+        method(0x1500, 3),
+        2f32.to_bits(),
+        2f32.to_bits(),
+        0,
+        method(0x17fc, 1),
+        0,
+    ]);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    for y in 0..4 {
+        for x in 0..4 {
+            let inside = (1..=2).contains(&x) && (1..=2).contains(&y);
+            assert_eq!(
+                mem.ram()[0x2000 + y * 32 + x * 4],
+                if inside { 255 } else { 0 }
+            );
+        }
+    }
+}

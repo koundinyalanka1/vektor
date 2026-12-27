@@ -1,5 +1,6 @@
 //! Software scanout, PCRTC, PFIFO DMA and a scalar NV097 reference renderer.
 #![forbid(unsafe_code)]
+mod array;
 mod dma;
 mod fragment;
 mod graph;

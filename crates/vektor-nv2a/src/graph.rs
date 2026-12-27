@@ -1,7 +1,8 @@
-//! A bounded NV097 front end for screen-space immediate-mode vertices.
+//! A bounded NV097 front end for screen-space vertices.
 //! Method offsets and packed formats follow the public NV2A register list.
 use super::{
     Method,
+    array::{Arrays, Attributes},
     dma::{Dma, Region},
     fragment::Fragment,
     raster::Target,
@@ -46,8 +47,13 @@ pub(super) struct Kelvin {
     pub texture: TextureState,
     pub factors: [u32; 2],
     pub final_words: Option<[u32; 2]>,
+    arrays: Arrays,
+    point_size: Option<u32>,
+    pub cull: bool,
+    pub face: u32,
+    pub winding: u32,
     texcoord: Option<[f32; 4]>,
-    primitive: u32,
+    pub primitive: u32,
     position: [f32; 4],
     diffuse: [u8; 4],
     vertices: Vec<Vertex>,
@@ -64,8 +70,11 @@ impl Kelvin {
         let value = method.data;
         let offset = method.offset;
         if self.primitive != 0
-            && !matches!(offset, 0x100 | 0x1500..=0x156c | 0x1590..=0x15ac | 0x17fc)
+            && !matches!(offset, 0x100 | 0x1500..=0x156c | 0x1590..=0x15ac | 0x17fc | 0x1800 | 0x1808 | 0x1810 | 0x1818)
         {
+            return Err(Fault::InvalidPacket(offset.into()));
+        }
+        if self.arrays.partial() && offset != 0x1818 && offset != 0x100 {
             return Err(Fault::InvalidPacket(offset.into()));
         }
         match offset {
@@ -75,6 +84,9 @@ impl Kelvin {
             }
             0x194 => self.color.region = Some(dma.context(value)?),
             0x198 => self.depth.region = Some(dma.context(value)?),
+            0x19c | 0x1a0 => {
+                self.arrays.regions[((offset - 0x19c) / 4) as usize] = Some(dma.context(value)?)
+            }
             0x200 => self.clip[0] = value,
             0x204 => self.clip[1] = value,
             0x208 => self.format = value,
@@ -88,6 +100,7 @@ impl Kelvin {
                 self.final_words.get_or_insert([0; 2])[((offset - 0x288) / 4) as usize] = value
             }
             0x304 => self.blend = value != 0,
+            0x308 => self.cull = value != 0,
             0x30c => self.depth_test = value != 0,
             0x344 => self.src = value,
             0x348 => self.dst = value,
@@ -95,6 +108,9 @@ impl Kelvin {
             0x354 => self.depth_func = value,
             0x358 => self.color_mask = Some((value & 0x0101_0101) * 255),
             0x35c => self.depth_write = value != 0,
+            0x39c => self.face = value,
+            0x3a0 => self.winding = value,
+            0x43c if value <= 0x1ff => self.point_size = Some(value),
             0x1500..=0x1508 | 0x1518..=0x1524 => {
                 let four = offset >= 0x1518;
                 let base = if four { 0x1518 } else { 0x1500 };
@@ -130,10 +146,36 @@ impl Kelvin {
             0x1598 => {
                 self.texcoord = Some([value as i16 as f32, (value >> 16) as i16 as f32, 0., 1.])
             }
+            0x1720..=0x175c => self.arrays.offsets[((offset - 0x1720) / 4) as usize] = value,
+            0x1760..=0x179c => self.arrays.formats[((offset - 0x1760) / 4) as usize] = value,
             0x17fc if value == 0 => self.finish(mem, pixels)?,
-            0x17fc if (5..=8).contains(&value) && self.primitive == 0 => {
+            0x17fc if matches!(value, 1 | 5..=10) && self.primitive == 0 => {
                 self.primitive = value;
                 self.vertices.clear();
+            }
+            0x1800 | 0x1808 | 0x1810 if self.primitive != 0 => {
+                let count = match offset {
+                    0x1800 => 2,
+                    0x1810 => (value >> 24) + 1,
+                    _ => 1,
+                };
+                // A single DRAW_ARRAYS word can expand to 256 vertex fetches.
+                *pixels = pixels
+                    .checked_sub(count as usize * 16)
+                    .ok_or(Fault::Unsupported("vertex work limit"))?;
+                for n in 0..count {
+                    let index = match offset {
+                        0x1800 => (value >> (16 * n)) & 0xffff,
+                        0x1810 => (value & 0xffffff) + n,
+                        _ => value,
+                    };
+                    self.array_vertex(self.arrays.fetch(index, mem)?)?;
+                }
+            }
+            0x1818 if self.primitive != 0 => {
+                if let Some(attrs) = self.arrays.append(value)? {
+                    self.array_vertex(attrs)?;
+                }
             }
             0x1b00 => self.texture.offset = value,
             0x1b04 => self.texture.format = value,
@@ -153,6 +195,16 @@ impl Kelvin {
             _ => return Err(Fault::InvalidPacket(offset.into())),
         }
         Ok(())
+    }
+    fn array_vertex(&mut self, attributes: Attributes) -> GuestResult<()> {
+        self.position = attributes.position;
+        if let Some(color) = attributes.diffuse {
+            self.diffuse = color;
+        }
+        if let Some(st) = attributes.texcoord {
+            self.texcoord = Some(st);
+        }
+        self.vertex()
     }
     fn vertex(&mut self) -> GuestResult<()> {
         let [x, y, z, w] = self.position;
@@ -192,6 +244,9 @@ impl Kelvin {
         let vertices = &self.vertices;
         let count = vertices.len();
         let triangles = match self.primitive {
+            1 => count * 2,
+            9 if count % 2 == 0 => count.saturating_sub(2),
+            10 => count.saturating_sub(2),
             5 if count % 3 == 0 => count / 3,
             6 | 7 => count.saturating_sub(2),
             8 if count % 4 == 0 => count / 2,
@@ -199,6 +254,12 @@ impl Kelvin {
         };
         let mut target = Target::new(self, mem, self.depth_test)?;
         target.fragment = Fragment::compile(self, mem, pixels)?;
+        if self.cull
+            && (!matches!(self.face, 0x404 | 0x405 | 0x408)
+                || !matches!(self.winding, 0x900 | 0x901))
+        {
+            return Err(Fault::Unsupported("invalid face culling mode"));
+        }
         if self.depth_test && !(0x200..=0x207).contains(&self.depth_func) {
             return Err(Fault::Unsupported("Kelvin depth function"));
         }
@@ -211,11 +272,32 @@ impl Kelvin {
             return Err(Fault::Unsupported("Kelvin blend state"));
         }
         for n in 0..triangles {
+            if self.primitive == 1 {
+                let point = vertices[n / 2];
+                // Fixed point size in eighths of a pixel. Half a side in
+                // sixteenths is the same integer. Preserve the supplied UV.
+                let radius = i64::from(self.point_size.unwrap_or(8));
+                let corners = if n % 2 == 0 {
+                    [(-1, -1), (1, -1), (1, 1)]
+                } else {
+                    [(-1, -1), (1, 1), (-1, 1)]
+                };
+                let tri = corners.map(|(dx, dy)| Vertex {
+                    x: point.x + dx * radius,
+                    y: point.y + dy * radius,
+                    ..point
+                });
+                target.triangle(self, mem, tri, pixels)?;
+                self.triangles = self.triangles.wrapping_add(1);
+                continue;
+            }
             let indices = match self.primitive {
                 5 => [3 * n, 3 * n + 1, 3 * n + 2],
                 6 if n % 2 == 0 => [n, n + 1, n + 2],
                 6 => [n + 1, n, n + 2],
-                7 => [0, n + 1, n + 2],
+                9 if n % 2 == 0 => [n, n + 1, n + 3],
+                9 => [n - 1, n + 2, n + 1],
+                7 | 10 => [0, n + 1, n + 2],
                 _ => {
                     let a = (n / 2) * 4;
                     if n % 2 == 0 {
