@@ -313,3 +313,33 @@ impl XboxCore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vektor_apu::{Format, Voice};
+
+    #[test]
+    fn queued_stereo_adpcm_reaches_the_frame_audio_buffer() {
+        let mut core = XboxCore::boot(None, RamSize::Retail).unwrap();
+        let mut data = [0; 72];
+        data[..2].copy_from_slice(&500i16.to_le_bytes());
+        data[4..6].copy_from_slice(&(-1000i16).to_le_bytes());
+        let voice = Voice::from_bytes(
+            &data,
+            Format::XboxAdpcm {
+                frames_per_block: 64,
+            },
+            2,
+            48000,
+            [32768, 32768],
+        )
+        .unwrap();
+        core.devices.mixer.voices.push(voice);
+        core.run_frame([Pad::default(); 4]).unwrap();
+        assert_eq!(&core.audio()[..128], &[500, -1000].repeat(64));
+        assert!(core.audio()[128..].iter().all(|&x| x == 0));
+        core.run_frame([Pad::default(); 4]).unwrap();
+        assert!(core.audio().iter().all(|&x| x == 0));
+    }
+}
