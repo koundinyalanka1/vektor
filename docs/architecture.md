@@ -139,13 +139,13 @@ Each handle has independent access, share flags and cursor. Calls preflight gues
 
 ## 5. Interpreter
 
-[CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs) · [numeric execution](../crates/vektor-cpu/src/numeric/mod.rs)
+[CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs) · [integer execution](../crates/vektor-cpu/src/integer.rs) · [numeric execution](../crates/vektor-cpu/src/numeric/mod.rs)
 
-The runnable implementation is a protected-mode, flat-address subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 8/16/32-bit MOV, MOVSX, MOVZX, LEA, stack operations, integer arithmetic, logic, shifts, IMUL, conditional moves, SETcc, branches and string copies/fills. REP MOVS/STOS retire one element per budget unit so they can be interrupted and resumed. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
+The runnable implementation is a protected-mode, flat-address subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 8/16/32-bit MOV, MOVSX, MOVZX, LEA, stack operations, carry arithmetic, logic, shifts, rotates, implicit and explicit multiply, divide, bit scans and tests, atomic exchanges, conditional moves, SETcc, loops and branches. MOVS, STOS, LODS, CMPS and SCAS with repeat prefixes retire one element per budget unit so they can be interrupted and resumed. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
 
 ```rust
 // Abbreviated private layouts. The linked modules are the compiled contracts.
-struct X86Cpu { eip: u32, fs_base: u32, gpr: [u32; 8], flags: LazyFlags, numeric: NumericState }
+struct X86Cpu { eip: u32, fs_base: u32, gpr: [u32; 8], tsc: u64, flags: LazyFlags, numeric: NumericState }
 struct LazyFlags { bits: u32, pending: Option<Pending> }
 struct Pending { kind: Kind, sign: u32, a: u32, b: u32, r: u32 }
 struct Address { fs: bool, base: u8, index: u8, shift: u8, disp: u32 }
@@ -162,7 +162,9 @@ struct BlockCache {
 
 **Execute.** `X86Cpu::run(bus, cache, budget)` returns retired instructions and `Exit::Budget` or `Exit::Kernel(n)`. The hot loop first checks the reserved kernel control range, obtains a valid block, executes its slice using a Rust enum match and checks the exact budget after each retirement. Instructions commit EIP after successful effects. A store always returns through cache validation before the next instruction. The caller releases the bus borrow, accounts time and dispatches any guest call. No host-stack recursion is used for guest calls or block transitions.
 
-**Flags.** Record the last operation, both inputs and the width-masked result. Materialize CF, PF, AF, ZF, SF and OF at a reader such as Jcc. Compute parity on the low byte, use unsigned carry/borrow for CF and sign-bit tests for OF. INC/DEC preserve CF. Shifts handle carry separately. Add a write mask for ADC/SBB and additional partial flag writers. PUSHF, LAHF, exception entry and debugger reads must see fully materialized bits. Ignore architecturally undefined bits in conformance masks.
+**Flags.** Record the last operation, both inputs and the width-masked result. Materialize CF, PF, AF, ZF, SF and OF at a reader such as Jcc. Compute parity on the low byte, use unsigned carry/borrow for CF and sign-bit tests for OF. INC/DEC preserve CF. Shifts handle carry separately. ADC and SBB materialize the incoming carry, then distinguish the carry-in and borrow-in cases in the pending operation. Bit operations preserve unrelated flags. PUSHF, LAHF, exception entry and debugger reads must see fully materialized bits. Ignore architecturally undefined bits in conformance masks.
+
+**Integer and context operations.** [Integer helpers](../crates/vektor-cpu/src/integer.rs) validate division by zero and quotient overflow before writing either destination. A divide fault currently stops execution at the offending EIP. A LOCK prefix requires a supported read-modify-write memory form. A single CPU instruction retires without guest interleaving or device DMA. FXSAVE and FXRSTOR use logical ST order, a physical tag mask and aligned 32-bit-mode storage. Last x87 opcode and instruction/data pointers remain unmodeled. CPUID supplies a fixed Coppermine family/model and a conservative feature bitmap. RDTSC reads the guest cycle count including scheduler time spent in other threads.
 
 **Linking.** A `CALL [disp32]` at a linked import receives `Op::Import(n)` at decode. Read the current slot, push the guest return address and trap if the value is unchanged. A patched target executes normally. Indirect calls and tail jumps also trap on EIP in `0x8000_0001..=0x8000_0176`. A data slot contains an address, never an HLE code token.
 
@@ -184,7 +186,7 @@ Each thread owns eight x87 slots with explicit 64-bit significands and 16-bit si
 
 | State | Planned semantics and checks |
 |---|---|
-| Protected IA-32 | Add 8/16-bit aliases including AH, prefixes, FS/GS and segment caches, CPL, control/debug registers, IDT/GDT, CPUID model, TSC, atomic operations, interrupts and restartable faults. Enforce the 15-byte instruction limit. Split REP into interruptible iterations, updating ECX and string pointers after successful elements. Preserve the instruction start EIP for restart. |
+| Protected IA-32 | Add 8/16-bit aliases including AH, prefixes, FS/GS and segment caches, CPL, control/debug registers, IDT/GDT, fuller system instructions, interrupts and restartable faults. Enforce the 15-byte instruction limit. Split REP into interruptible iterations, updating ECX and string pointers after successful elements. Preserve the instruction start EIP for restart. |
 | x87 | Eight 80-bit registers with explicit significand and sign/exponent, TOP, tag word, control and status, last opcode and pointers. Implement integer guard/round/sticky arithmetic with selectable precision and all four rounding directions. Handle denormals, NaNs, masked exceptions, unmasked pending exceptions and stack faults. Fast f64 is opt-in and may round differently. Store canonical 80-bit bytes at memory and state boundaries. |
 | MMX | Alias the low 64 bits of the eight physical x87 slots. Apply the MMX tag transition and restore empty tags on EMMS. Check packed overflow, saturation, lane order and shift counts. |
 | SSE1 | Eight 128-bit XMM registers plus MXCSR. Preserve upper lanes for scalar operations where specified. Validate aligned MOVAPS before access. Implement exception masks, rounding, flush-to-zero and NaN selection in the guest model. Gate features on the emulated CPUID. Do not expose SSE2. |

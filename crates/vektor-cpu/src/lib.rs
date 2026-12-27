@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 mod decode;
 mod flags;
+mod integer;
+use integer::IntOp;
 mod numeric;
 use flags::Kind;
 pub use flags::LazyFlags;
@@ -9,6 +11,8 @@ use numeric::NumericOp;
 pub use numeric::NumericState;
 use vektor_common::{Bus, CodeStamp, Fault, GuestResult};
 
+/// Deterministic approximation until instruction-specific timing is available.
+pub const OP_CYCLES: u64 = 4;
 pub const EAX: usize = 0;
 pub const ECX: usize = 1;
 pub const EDX: usize = 2;
@@ -120,8 +124,20 @@ enum Shift {
     Arithmetic,
 }
 #[derive(Debug, Clone, Copy)]
+enum StringKind {
+    Move,
+    Compare,
+    Store,
+    Load,
+    Scan,
+}
+#[derive(Debug, Clone, Copy)]
 enum Op {
     Numeric(NumericOp),
+    Integer(IntOp),
+    Adc,
+    Sbb,
+    Loop(u8),
     And,
     Or,
     Not,
@@ -132,7 +148,11 @@ enum Op {
     Cmov(u8),
     Set(u8),
     Direction(bool),
-    String { copy: bool, repeat: bool, fs: bool },
+    String {
+        kind: StringKind,
+        repeat: Option<bool>,
+        fs: bool,
+    },
     Leave,
     Nop,
     Mov,
@@ -167,6 +187,8 @@ impl MicroOp {
             self.op,
             Op::Call
                 | Op::String { .. }
+                | Op::Loop(_)
+                | Op::Integer(IntOp::PushFlags | IntOp::PushAll)
                 | Op::Import(_)
                 | Op::Push
                 | Op::Jump
@@ -297,6 +319,7 @@ pub enum Exit {
 #[derive(Default, Debug, Clone)]
 pub struct X86Cpu {
     pub eip: u32,
+    pub tsc: u64,
     pub fs_base: u32,
     pub gpr: [u32; 8],
     pub flags: LazyFlags,
@@ -329,6 +352,7 @@ impl X86Cpu {
             for &op in &block.ops {
                 let trap = self.execute(op, bus)?;
                 count += 1;
+                self.tsc = self.tsc.wrapping_add(OP_CYCLES);
                 if let Some(n) = trap {
                     return Ok((count, Exit::Kernel(n)));
                 }
@@ -363,6 +387,20 @@ impl X86Cpu {
         match i.op {
             Op::Nop => (),
             Op::Numeric(op) => self.execute_numeric(op, i.src, bus)?,
+            Op::Integer(op) => self.execute_integer(op, i, b, bus)?,
+            Op::Loop(mode) => {
+                if mode != 3 {
+                    self.gpr[ECX] = self.gpr[ECX].wrapping_sub(1);
+                }
+                let take = match mode {
+                    0 | 1 => self.gpr[ECX] != 0 && self.flags.condition(5 - mode),
+                    2 => self.gpr[ECX] != 0,
+                    _ => self.gpr[ECX] == 0,
+                };
+                if take {
+                    next = b;
+                }
+            }
             Op::Mov | Op::Lea | Op::Extend(..) => i.dst.write(b, self, bus, width)?,
             Op::Set(cc) => {
                 let v = self.flags.condition(cc);
@@ -374,31 +412,15 @@ impl X86Cpu {
                 }
             }
             Op::Direction(neg) => self.flags.set_direction(neg),
-            Op::String { copy, repeat, fs } => {
-                // One element per budget unit. Keep EIP on the prefix for faults and preemption.
-                if !repeat || self.gpr[ECX] != 0 {
-                    let mut data = self.gpr[EAX].to_le_bytes();
-                    let bytes = &mut data[..width.bytes()];
-                    if copy {
-                        let base = if fs { self.fs_base } else { 0 };
-                        bus.read_bytes(base.wrapping_add(self.gpr[6]), bytes)?;
-                    }
-                    bus.write_bytes(self.gpr[7], bytes)?;
-                    let mut step = width.bytes() as u32;
-                    if self.flags.direction() {
-                        step = step.wrapping_neg()
-                    }
-                    if copy {
-                        self.gpr[6] = self.gpr[6].wrapping_add(step)
-                    }
-                    self.gpr[7] = self.gpr[7].wrapping_add(step);
-                    if repeat {
-                        self.gpr[ECX] -= 1;
-                        if self.gpr[ECX] != 0 {
-                            next = self.eip
-                        }
-                    }
+            Op::String { kind, repeat, fs } => {
+                if self.string_element(kind, repeat, fs, width, bus)? {
+                    next = self.eip;
                 }
+            }
+            Op::Push if width == Width::Word => {
+                let sp = self.gpr[ESP].wrapping_sub(2);
+                bus.write_bytes(sp, &(b as u16).to_le_bytes())?;
+                self.gpr[ESP] = sp;
             }
             Op::Push => self.push(b, bus)?,
             Op::Leave => {
@@ -407,9 +429,15 @@ impl X86Cpu {
                 self.gpr[ESP] = bp.wrapping_add(4);
             }
             Op::Pop => {
-                let v = bus.read32(self.gpr[ESP])?;
-                self.gpr[ESP] = self.gpr[ESP].wrapping_add(4);
-                i.dst.write(v, self, bus, width)?;
+                let sp = self.gpr[ESP];
+                let mut bytes = [0; 4];
+                bus.read_bytes(sp, &mut bytes[..width.bytes()])?;
+                // POP [esp+disp] computes its address after the increment.
+                self.gpr[ESP] = sp.wrapping_add(width.bytes() as u32);
+                if let Err(e) = i.dst.write(u32::from_le_bytes(bytes), self, bus, width) {
+                    self.gpr[ESP] = sp;
+                    return Err(e);
+                }
             }
             Op::Call | Op::Import(_) => {
                 self.push(next, bus)?;
@@ -475,9 +503,15 @@ impl X86Cpu {
             op => {
                 let a = i.dst.read(self, bus, width)?;
                 let (kind, result) = match op {
-                    Op::Add => (Kind::Add, a.wrapping_add(b)),
+                    Op::Adc if self.flags.carry() => {
+                        (Kind::AddCarry, a.wrapping_add(b).wrapping_add(1))
+                    }
+                    Op::Sbb if self.flags.carry() => {
+                        (Kind::SubBorrow, a.wrapping_sub(b).wrapping_sub(1))
+                    }
+                    Op::Add | Op::Adc => (Kind::Add, a.wrapping_add(b)),
                     Op::Inc => (Kind::Inc, a.wrapping_add(b)),
-                    Op::Sub | Op::Cmp => (Kind::Sub, a.wrapping_sub(b)),
+                    Op::Sub | Op::Sbb | Op::Cmp => (Kind::Sub, a.wrapping_sub(b)),
                     Op::Dec => (Kind::Dec, a.wrapping_sub(b)),
                     Op::Xor => (Kind::Logic, a ^ b),
                     Op::Or => (Kind::Logic, a | b),
@@ -499,6 +533,7 @@ impl X86Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod integer;
     mod numeric;
     struct Flat(Vec<u8>, u64);
     impl Bus for Flat {

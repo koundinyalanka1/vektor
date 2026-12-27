@@ -32,6 +32,7 @@ pub enum Fault {
     Execute(u32),
     Mmio(u32),
     Instruction { eip: u32, opcode: u8 },
+    Divide { eip: u32 },
     Ordinal(u16),
     Display,
     InvalidPacket(u32),

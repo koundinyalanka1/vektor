@@ -54,12 +54,15 @@ impl X86Cpu {
         let a = self.numeric.xmm[reg];
         let mode = self.numeric.mxcsr >> 13;
         match op {
+            0xae if reg == 7 && matches!(rm, Source::Reg(0)) => return Ok(()), // SFENCE
             0xae => {
                 let Source::Mem(addr) = rm else {
                     return Err(bad);
                 };
                 let va = addr.resolve(self);
                 match reg {
+                    0 => self.numeric.fxsave(bus, aligned(va)?)?,
+                    1 => self.numeric.fxrstor(bus, aligned(va)?)?,
                     2 => {
                         let value = u32::from_le_bytes(read(bus, va)?);
                         if value & !0xffbf != 0 {

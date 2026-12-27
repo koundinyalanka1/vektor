@@ -9,7 +9,9 @@ const MASK: u32 = CF | PF | AF | ZF | SF | OF;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kind {
     Add,
+    AddCarry,
     Sub,
+    SubBorrow,
     Logic,
     Inc,
     Dec,
@@ -71,7 +73,7 @@ impl LazyFlags {
             if !matches!(kind, Kind::Logic) {
                 f |= (a ^ b ^ r) & AF;
                 let overflow = match kind {
-                    Kind::Sub | Kind::Dec => (a ^ b) & (a ^ r),
+                    Kind::Sub | Kind::SubBorrow | Kind::Dec => (a ^ b) & (a ^ r),
                     _ => !(a ^ b) & (a ^ r),
                 };
                 if overflow & sign != 0 {
@@ -80,12 +82,32 @@ impl LazyFlags {
                 f |= match kind {
                     Kind::Inc | Kind::Dec => self.bits & CF,
                     Kind::Sub => (a < b) as u32,
+                    Kind::SubBorrow => (a <= b) as u32,
+                    Kind::AddCarry => (r <= a) as u32,
                     _ => (r < a) as u32,
                 };
             }
             self.bits = f;
         }
         self.bits
+    }
+    pub(crate) fn carry(&mut self) -> bool {
+        self.materialize() & CF != 0
+    }
+    pub(crate) fn set_carry(&mut self, carry: bool) {
+        self.bits = (self.materialize() & !CF) | u32::from(carry);
+    }
+    pub(crate) fn set_zero(&mut self, zero: bool) {
+        self.bits = (self.materialize() & !ZF) | (u32::from(zero) << 6);
+    }
+    pub(crate) fn load_status(&mut self, value: u32) {
+        const LOW: u32 = SF | ZF | AF | PF | CF;
+        self.bits = (self.materialize() & !LOW) | (value & LOW);
+    }
+    pub(crate) fn load_flags(&mut self, value: u32, width: super::Width) {
+        // Flat kernel execution. Keep reserved bits fixed and leave VM/RF clear.
+        let mask = 0x0024_7fd5 & width.mask();
+        self.bits = (self.materialize() & !mask) | (value & mask) | 2;
     }
     pub(crate) fn float_compare(&mut self, order: Option<std::cmp::Ordering>) {
         use std::cmp::Ordering::*;

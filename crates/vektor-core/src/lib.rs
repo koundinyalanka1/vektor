@@ -6,14 +6,13 @@ pub mod probe;
 use std::{collections::VecDeque, io, path::Path};
 use vektor_apu::{Mixer, aci::Aci};
 use vektor_common::*;
-use vektor_cpu::{BlockCache, Exit, X86Cpu};
+use vektor_cpu::{BlockCache, Exit, OP_CYCLES, X86Cpu};
 use vektor_kernel::{Effect, KernelState};
 use vektor_loader::{Media, Xbe};
 use vektor_mem::{CpuBus, Device, Mmio, PAGE, RW, XboxMemory};
 use vektor_nv2a::Nv2aState;
 
 const SLICE: u32 = 4096;
-const OP_CYCLES: u64 = 4;
 const HLE_CYCLES: u64 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +338,8 @@ impl XboxCore {
                 memory: &mut self.memory,
                 devices: &mut self.devices,
             };
+            // Guest TSC includes sleep, idle and other threads' elapsed cycles.
+            t.cpu.tsc = now;
             let result = t.cpu.run(&mut bus, &mut self.cache, budget);
             self.last_eip = t.cpu.eip;
             let (used, exit) = result?;

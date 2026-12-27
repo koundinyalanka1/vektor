@@ -1,3 +1,5 @@
+use super::StringKind;
+use super::integer::IntOp;
 use super::{Address, MicroOp, Op, Shift, Source, Width, numeric::NumericOp};
 use Source::{Imm, Mem, Reg};
 use vektor_common::{Bus, Fault, GuestResult};
@@ -80,22 +82,30 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         fs: false,
     };
     let mut width = Dword;
-    let mut repeat = false;
+    let mut prefix = None;
+    let mut locked = false;
     let opcode = loop {
         match r.byte()? {
             0x66 => width = Word,
             0x64 => r.fs = true,
-            0xf3 => repeat = true,
+            b @ (0xf2 | 0xf3) => prefix = Some(b),
+            0xf0 => locked = true,
             b => break b,
         }
     };
     let bad = Fault::Instruction { eip: pc, opcode };
-    if repeat && !matches!(opcode, 0x0f | 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab) {
+    let repeat = prefix.is_some();
+    if prefix == Some(0xf2) && !matches!(opcode, 0xa6 | 0xa7 | 0xae | 0xaf) {
+        return Err(bad);
+    }
+    if repeat && !matches!(opcode,0x0f|0x90|0xa4..=0xa7|0xaa..=0xaf) {
         return Err(bad);
     }
     let alu = |ext: u8| match ext & 7 {
         0 => Ok(Op::Add),
         1 => Ok(Op::Or),
+        2 => Ok(Op::Adc),
+        3 => Ok(Op::Sbb),
         4 => Ok(Op::And),
         5 => Ok(Op::Sub),
         6 => Ok(Op::Xor),
@@ -106,14 +116,48 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     let mut src = Imm(0);
     let op = match opcode {
         0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
+        0x60 => Op::Integer(IntOp::PushAll),
+        0x61 => Op::Integer(IntOp::PopAll),
+        0x86 | 0x87 => {
+            if opcode == 0x86 {
+                width = Byte;
+            }
+            let (reg, rm) = r.modrm()?;
+            (dst, src) = (rm, Reg(reg));
+            Op::Integer(IntOp::Exchange)
+        }
+        0x91..=0x97 => {
+            src = Reg(opcode & 7);
+            Op::Integer(IntOp::Exchange)
+        }
+        0x98 | 0x99 => Op::Integer(IntOp::SignExtend {
+            pair: opcode == 0x99,
+        }),
+        0x9c => Op::Integer(IntOp::PushFlags),
+        0x9d => Op::Integer(IntOp::PopFlags),
+        0x9e => Op::Integer(IntOp::LoadStatus),
+        0x9f => Op::Integer(IntOp::StoreStatus),
+        0xe0..=0xe3 => {
+            let rel = r.signed()?;
+            src = Imm(r.pc.wrapping_add(rel));
+            Op::Loop(opcode & 3)
+        }
+        0xf5 => Op::Integer(IntOp::SetCarry(None)),
+        0xf8 | 0xf9 => Op::Integer(IntOp::SetCarry(Some(opcode == 0xf9))),
         0xfc | 0xfd => Op::Direction(opcode == 0xfd),
-        0xa4 | 0xa5 | 0xaa | 0xab => {
+        0xa4..=0xa7 | 0xaa..=0xaf => {
             if opcode & 1 == 0 {
                 width = Byte
             }
             Op::String {
-                copy: opcode < 0xaa,
-                repeat,
+                kind: match opcode & !1 {
+                    0xa4 => StringKind::Move,
+                    0xa6 => StringKind::Compare,
+                    0xaa => StringKind::Store,
+                    0xac => StringKind::Load,
+                    _ => StringKind::Scan,
+                },
+                repeat: prefix.map(|p| p == 0xf3),
                 fs: r.fs,
             }
         }
@@ -122,17 +166,24 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
             src = Imm(1);
             if opcode < 0x48 { Op::Inc } else { Op::Dec }
         }
-        0x50..=0x57 if width == Dword => {
+        0x50..=0x57 => {
             src = Reg(opcode & 7);
             Op::Push
         }
-        0x58..=0x5f if width == Dword => {
+        0x58..=0x5f => {
             dst = Reg(opcode & 7);
             Op::Pop
         }
-        0x68 | 0x6a if width == Dword => {
+        0x8f => {
+            let (0, rm) = r.modrm()? else {
+                return Err(bad);
+            };
+            dst = rm;
+            Op::Pop
+        }
+        0x68 | 0x6a => {
             src = Imm(if opcode == 0x68 {
-                r.word()?
+                r.imm(width)?
             } else {
                 r.signed()?
             });
@@ -240,6 +291,13 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 }
                 2 => Op::Not,
                 3 => Op::Neg,
+                4..=7 => {
+                    src = rm;
+                    Op::Integer(IntOp::Wide {
+                        divide: ext >= 6,
+                        signed: ext & 1 != 0,
+                    })
+                }
                 _ => return Err(bad),
             }
         }
@@ -254,12 +312,16 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 0xd0 | 0xd1 => Imm(1),
                 _ => Reg(1),
             };
-            Op::Shift(match ext {
-                4 => Shift::Left,
-                5 => Shift::Right,
-                7 => Shift::Arithmetic,
+            match ext {
+                0..=3 => Op::Integer(IntOp::Rotate {
+                    right: ext & 1 != 0,
+                    carry: ext & 2 != 0,
+                }),
+                4 | 6 => Op::Shift(Shift::Left),
+                5 => Op::Shift(Shift::Right),
+                7 => Op::Shift(Shift::Arithmetic),
                 _ => return Err(bad),
-            })
+            }
         }
         0xfe | 0xff => {
             if opcode == 0xfe {
@@ -273,8 +335,9 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     src = Imm(1);
                     if ext == 0 { Op::Inc } else { Op::Dec }
                 }
+                6 if opcode == 0xff => Op::Push,
                 _ if width != Dword => return Err(bad),
-                2 => {
+                2 if !locked => {
                     if let Mem(Address {
                         base: 8,
                         index: 8,
@@ -296,7 +359,6 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     Op::Call
                 }
                 4 => Op::Jump,
-                6 => Op::Push,
                 _ => return Err(bad),
             }
         }
@@ -374,6 +436,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     })
                 }
                 _ if repeat => return Err(bad),
+                0x31 => Op::Integer(IntOp::Timestamp),
+                0xa2 => Op::Integer(IntOp::CpuId),
                 0x77 if width == Dword => Op::Numeric(NumericOp::Emms),
                 0x6e
                 | 0x6f
@@ -406,6 +470,60 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                         reg,
                     })
                 }
+                0xa3 | 0xab | 0xb3 | 0xbb => {
+                    let (reg, rm) = r.modrm()?;
+                    (dst, src) = (rm, Reg(reg));
+                    Op::Integer(IntOp::Bit((second >> 3) & 3))
+                }
+                0xba => {
+                    let (ext, rm) = r.modrm()?;
+                    if ext < 4 {
+                        return Err(bad);
+                    }
+                    (dst, src) = (rm, Imm(u32::from(r.byte()?)));
+                    Op::Integer(IntOp::Bit(ext - 4))
+                }
+                0xbc | 0xbd => {
+                    let (reg, rm) = r.modrm()?;
+                    (dst, src) = (Reg(reg), rm);
+                    Op::Integer(IntOp::Scan(second == 0xbd))
+                }
+                0xa4 | 0xa5 | 0xac | 0xad => {
+                    let (reg, rm) = r.modrm()?;
+                    (dst, src) = (rm, Reg(reg));
+                    let count = if second & 1 == 0 {
+                        Some(r.byte()?)
+                    } else {
+                        None
+                    };
+                    Op::Integer(IntOp::DoubleShift {
+                        right: second & 8 != 0,
+                        count,
+                    })
+                }
+                0xb0 | 0xb1 | 0xc0 | 0xc1 => {
+                    if second & 1 == 0 {
+                        width = Byte;
+                    }
+                    let (reg, rm) = r.modrm()?;
+                    (dst, src) = (rm, Reg(reg));
+                    Op::Integer(if second >= 0xc0 {
+                        IntOp::ExchangeAdd
+                    } else {
+                        IntOp::CompareExchange
+                    })
+                }
+                0xc7 if width == Dword => {
+                    let (1, rm @ Mem(_)) = r.modrm()? else {
+                        return Err(bad);
+                    };
+                    dst = rm;
+                    Op::Integer(IntOp::CompareExchange8)
+                }
+                0xc8..=0xcf if width == Dword => {
+                    dst = Reg(second & 7);
+                    Op::Integer(IntOp::ByteSwap)
+                }
                 0x80..=0x8f if width == Dword => {
                     let rel = r.word()?;
                     src = Imm(r.pc.wrapping_add(rel));
@@ -434,6 +552,34 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         }
         _ => return Err(bad),
     };
+    // A scheduled guest instruction is indivisible on the single CPU. LOCK
+    // is legal only for specified read-modify-write memory destinations.
+    if locked
+        && (!matches!(dst, Mem(_))
+            || !matches!(
+                op,
+                Op::Add
+                    | Op::Adc
+                    | Op::Sub
+                    | Op::Sbb
+                    | Op::And
+                    | Op::Or
+                    | Op::Xor
+                    | Op::Inc
+                    | Op::Dec
+                    | Op::Not
+                    | Op::Neg
+                    | Op::Integer(
+                        IntOp::Exchange
+                            | IntOp::ExchangeAdd
+                            | IntOp::CompareExchange
+                            | IntOp::CompareExchange8
+                            | IntOp::Bit(1..=3)
+                    )
+            ))
+    {
+        return Err(bad);
+    }
     Ok(MicroOp {
         op,
         dst,

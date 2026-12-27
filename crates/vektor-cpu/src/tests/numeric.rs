@@ -200,3 +200,34 @@ fn extended_moves_keep_bits_below_binary64_precision() {
     assert_eq!(bus.0[288..298], bytes);
     assert_eq!(bus.0[312..320], i64::MAX.to_le_bytes());
 }
+
+#[test]
+fn fxsave_uses_logical_registers_and_physical_tag_mask_and_restores_atomically() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0xd9, 0xe8, 0xd9, 0xee, // FLD1, FLDZ
+        0x0f, 0xae, 0x03, // FXSAVE [EBX]
+        0xdb, 0xe3, 0x0f, 0x57, 0xc0, // FNINIT, XORPS XMM0,XMM0
+        0x0f, 0xae, 0x0b, // FXRSTOR [EBX]
+        0x0f, 0xae, 0x0b,
+    ]);
+    bus.0.resize(768, 0xaa);
+    let xmm = [0x1111, 0x2222, 0x3333, 0x4444];
+    cpu.numeric.xmm[0] = xmm;
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!(bus.0[260], 0xc0);
+    assert_eq!(bus.0[288..298], [0; 10]);
+    assert_eq!(bus.0[304..314], [0, 0, 0, 0, 0, 0, 0, 128, 255, 63]);
+    assert_eq!(bus.0[720..], [0xaa; 48]);
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.numeric.st(0), None);
+    assert_eq!(cpu.numeric.xmm[0], [0; 4]);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.numeric.st(0), Some(0.));
+    assert_eq!(cpu.numeric.st(1), Some(1.));
+    assert_eq!(cpu.numeric.xmm[0], xmm);
+    bus.write32(280, u32::MAX).unwrap();
+    bus.write32(416, 0).unwrap();
+    assert!(cpu.run(&mut bus, &mut cache, 1).is_err());
+    assert_eq!(cpu.numeric.xmm[0], xmm);
+    assert_eq!(cpu.eip, 15);
+}

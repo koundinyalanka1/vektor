@@ -1,0 +1,273 @@
+use super::{BlockCache, Bus, EAX, ECX, EDX, ESP, Fault, Flat, X86Cpu};
+
+fn program(bytes: &[u8]) -> (X86Cpu, Flat, BlockCache) {
+    let mut bus = Flat(vec![0; 512], 0);
+    bus.0[..bytes.len()].copy_from_slice(bytes);
+    (X86Cpu::new(0, 512), bus, BlockCache::new(vec![]))
+}
+#[test]
+fn carry_and_borrow_all_byte_pairs() {
+    for (code, add) in [(0x10, true), (0x18, false)] {
+        let (mut cpu, mut mem, mut cache) = program(&[0xf9, code, 0xc8]); // STC; ADC/SBB AL,CL
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                cpu.eip = 0;
+                cpu.gpr[EAX] = u32::from(a);
+                cpu.gpr[ECX] = u32::from(b);
+                cpu.run(&mut mem, &mut cache, 2).unwrap();
+                let op = |x: i16, y: i16| if add { x + y + 1 } else { x - y - 1 };
+                let unsigned = op(i16::from(a), i16::from(b));
+                let signed = op(a as i8 as i16, b as i8 as i16);
+                let low = op(i16::from(a & 15), i16::from(b & 15));
+                let v = unsigned as u8;
+                let flags = cpu.flags.materialize();
+                assert_eq!(cpu.gpr[EAX], u32::from(v));
+                assert_eq!(flags & 1 != 0, !(0..=255).contains(&unsigned));
+                assert_eq!(flags & 4 != 0, v.count_ones() % 2 == 0);
+                assert_eq!(flags & 16 != 0, !(0..=15).contains(&low));
+                assert_eq!(flags & 64 != 0, v == 0);
+                assert_eq!(flags & 128 != 0, v >= 128);
+                assert_eq!(flags & 2048 != 0, !(-128..=127).contains(&signed));
+            }
+        }
+    }
+}
+
+#[test]
+fn implicit_products_and_signed_division_use_both_halves() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0xf6, 0xe1, // MUL CL -> AX
+        0xf6, 0xf1, // DIV CL
+        0x66, 0xf7, 0xe9, // IMUL CX
+        0x66, 0xf7, 0xf9, // IDIV CX
+        0x99, 0xf7, 0xf9, // CDQ; IDIV ECX
+        0xf7, 0xe1, // MUL ECX
+    ]);
+    cpu.gpr[EAX] = 0xdead_00ff;
+    cpu.gpr[ECX] = 0xff;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xdead_fe01);
+    assert!(cpu.flags.carry());
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xdead_00ff);
+    cpu.gpr[ECX] = (-129i32) as u32;
+    cpu.gpr[EDX] = 0xaabb_0000;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EDX], 0xaabb_ffff);
+    assert!(cpu.flags.carry());
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xdead_00ff);
+    assert_eq!(cpu.gpr[EDX], 0xaabb_0000);
+    cpu.gpr[EAX] = (-17i32) as u32;
+    cpu.gpr[ECX] = 5;
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.gpr[EAX] as i32, -3);
+    assert_eq!(cpu.gpr[EDX] as i32, -2);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], u32::MAX - 14);
+    assert_eq!(cpu.gpr[EDX], 4);
+}
+
+#[test]
+fn divide_fault_is_precise_for_zero_and_quotient_overflow() {
+    for (op, hi, lo, divisor) in [
+        (0xf1, 0, 99, 0),
+        (0xf1, 1, 0, 1),
+        (0xf9, 0x8000_0000, 0, u32::MAX),
+        (0xf9, u32::MAX, 0x8000_0000, u32::MAX),
+    ] {
+        let (mut cpu, mut mem, mut cache) = program(&[0x90, 0xf7, op]);
+        cpu.gpr[EAX] = lo;
+        cpu.gpr[EDX] = hi;
+        cpu.gpr[ECX] = divisor;
+        let snapshot = cpu.gpr;
+        assert_eq!(
+            cpu.run(&mut mem, &mut cache, 2),
+            Err(Fault::Divide { eip: 1 })
+        );
+        assert_eq!((cpu.gpr, cpu.eip), (snapshot, 1));
+    }
+}
+#[test]
+fn implicit_widths_and_flags_round_trip() {
+    let (mut cpu, mut mem, mut cache) = program(&[
+        0x66, 0x98, 0x98, // CBW; CWDE
+        0x60, // PUSHAD
+        0x31, 0xc0, 0x91, // XOR EAX,EAX; XCHG EAX,ECX
+        0x61, // POPAD
+        0xf9, 0x9c, 0xf8, 0x9d, 0x9f, // STC; PUSHFD; CLC; POPFD; LAHF
+        0xb4, 0x80, 0x9e, // MOV AH,80; SAHF
+    ]);
+    cpu.gpr[EAX] = 0x1234_0081;
+    cpu.gpr[ECX] = 123;
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xffff_ff81);
+    let regs = cpu.gpr;
+    cpu.run(&mut mem, &mut cache, 3).unwrap();
+    assert_eq!(cpu.gpr[EAX], 123);
+    assert_eq!(cpu.gpr[ESP], 480);
+    assert_eq!(mem.read32(492), Ok(512));
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr, regs);
+    cpu.run(&mut mem, &mut cache, 5).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xffff_4781);
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert_eq!(cpu.flags.materialize() & 0xd7, 0x82);
+}
+
+#[test]
+fn locked_exchange_and_signed_bit_string_index() {
+    let (mut cpu, mut mem, mut cache) = program(&[
+        0xf0, 0x0f, 0xab, 0x0b, // LOCK BTS [EBX],ECX
+        0x0f, 0xa3, 0x0b, // BT [EBX],ECX
+        0xf0, 0x0f, 0xc1, 0x03, // LOCK XADD [EBX],EAX
+        0xf0, 0x0f, 0xb1, 0x13, // CMPXCHG [EBX],EDX
+        0xf0, 0x0f, 0xb1, 0x13, 0x87, 0x1b, // XCHG [EBX],EBX
+    ]);
+    cpu.gpr[3] = 256;
+    cpu.gpr[ECX] = u32::MAX;
+    cpu.gpr[EAX] = 3;
+    cpu.gpr[EDX] = 88;
+    mem.write32(256, 12).unwrap();
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert!(cpu.flags.carry());
+    assert_eq!(mem.read32(252), Ok(1 << 31));
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 12);
+    assert_eq!(mem.read32(256), Ok(15));
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert!(!cpu.flags.condition(4));
+    assert_eq!(cpu.gpr[EAX], 15);
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert!(cpu.flags.condition(4));
+    assert_eq!(mem.read32(256), Ok(88));
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[3], 88);
+    assert_eq!(mem.read32(256), Ok(256));
+}
+
+#[test]
+fn cmpxchg8b_success_failure_and_invalid_lock_forms() {
+    let (mut cpu, mut mem, mut cache) = program(&[0xf0, 0x0f, 0xc7, 0x0e, 0x0f, 0xc7, 0x0e]);
+    cpu.gpr[6] = 256;
+    cpu.gpr[3] = 12;
+    cpu.gpr[ECX] = 15;
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert!(cpu.flags.condition(4));
+    assert_eq!((mem.read32(256), mem.read32(260)), (Ok(12), Ok(15)));
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert!(!cpu.flags.condition(4));
+    assert_eq!((cpu.gpr[EAX], cpu.gpr[EDX]), (12, 15));
+    for code in [
+        &[0xf0, 0x01, 0xc8][..],
+        &[0xf0, 0x0f, 0xa3, 0x0b],
+        &[0xf0, 0x89, 0x03],
+        &[0x0f, 0xc7, 0xc8],
+    ] {
+        let (mut cpu, mut mem, mut cache) = program(code);
+        assert!(matches!(
+            cpu.run(&mut mem, &mut cache, 1),
+            Err(Fault::Instruction { eip: 0, .. })
+        ));
+    }
+}
+
+#[test]
+fn rotates_shift_double_scans_and_loop() {
+    let (mut cpu, mut mem, mut cache) = program(&[
+        0xf9, 0xd0, 0xd0, // STC; RCL AL,1
+        0xd0, 0xd8, // RCR AL,1
+        0x0f, 0xc8, // BSWAP EAX
+        0x0f, 0xa4, 0xd0, 8, // SHLD EAX,EDX,8
+        0x0f, 0xac, 0xd0, 4, // SHRD EAX,EDX,4
+        0x0f, 0xbc, 0xd8, 0x0f, 0xbd, 0xf0, // BSF EBX,EAX; BSR ESI,EAX
+        0x43, 0xe2, 0xfd, // INC EBX; LOOP
+    ]);
+    cpu.gpr[EAX] = 0x1234_5680;
+    cpu.gpr[EDX] = 0x8700_000c;
+    cpu.gpr[ECX] = 3;
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0x1234_5601);
+    assert!(cpu.flags.carry());
+    cpu.run(&mut mem, &mut cache, 4).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xc563_4128);
+    cpu.run(&mut mem, &mut cache, 8).unwrap();
+    assert_eq!((cpu.gpr[3], cpu.gpr[6], cpu.gpr[ECX]), (6, 31, 0));
+}
+
+#[test]
+fn rep_comparisons_end_on_match_or_mismatch_and_guard_zero_count() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0xf3, 0xa6, // REPE CMPSB
+        0xf2, 0xae, // REPNE SCASB
+        0xf3, 0xad, // REP LODSD
+        0xf3, 0xa6, // ECX=0, no memory read
+    ]);
+    cpu.gpr[6] = 128;
+    cpu.gpr[7] = 256;
+    cpu.gpr[ECX] = 6;
+    bus.write_bytes(128, &[1, 2, 9, 4, 5, 6, 7, 8, 9, 10, 11])
+        .unwrap();
+    bus.write_bytes(256, &[1, 2, 3, 4, 5, 6]).unwrap();
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[ECX]), (0, 4));
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(
+        (cpu.eip, cpu.gpr[ECX], cpu.gpr[6], cpu.gpr[7]),
+        (2, 3, 131, 259)
+    );
+    assert!(!cpu.flags.condition(4));
+    cpu.gpr[EAX] = 5;
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert!(cpu.flags.condition(4));
+    assert_eq!((cpu.eip, cpu.gpr[ECX], cpu.gpr[7]), (4, 1, 261));
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0x07060504);
+    cpu.gpr[7] = u32::MAX;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.eip, 8);
+}
+
+#[test]
+fn rep_fault_retries_same_element_and_pop_uses_postincrement_address() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0xf3, 0xa6, 0x66, 0x68, 0x34, 0x12, 0x66, 0x59, 0x8f, 0x04, 0x24,
+    ]);
+    cpu.gpr[6] = 128;
+    cpu.gpr[7] = 511;
+    cpu.gpr[ECX] = 2;
+    assert_eq!(cpu.run(&mut bus, &mut cache, 2), Err(Fault::Read(512)));
+    assert_eq!(
+        (cpu.eip, cpu.gpr[ECX], cpu.gpr[6], cpu.gpr[7]),
+        (0, 1, 129, 512)
+    );
+    cpu.gpr[7] = 256;
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!((cpu.gpr[ECX], cpu.gpr[ESP]), (0x1234, 512));
+    cpu.gpr[ESP] = 508;
+    assert_eq!(cpu.run(&mut bus, &mut cache, 1), Err(Fault::Write(512)));
+    assert_eq!(cpu.gpr[ESP], 508);
+    cpu.gpr[ESP] = 480;
+    bus.write32(480, 0xabcdef01).unwrap();
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(bus.read32(484), Ok(0xabcdef01));
+}
+
+#[test]
+fn cpu_identification_and_timestamp_ignore_host_features() {
+    let (mut cpu, mut mem, mut cache) = program(&[0x0f, 0xa2, 0x0f, 0xa2, 0x90, 0x0f, 0x31]);
+    cpu.tsc = 0xffff_fff8;
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert_eq!(
+        [cpu.gpr[3], cpu.gpr[EDX], cpu.gpr[ECX]]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+        b"GenuineIntel"
+    );
+    cpu.gpr[EAX] = 1;
+    cpu.run(&mut mem, &mut cache, 1).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0x68a);
+    assert_eq!(cpu.gpr[EDX] >> 23, 7);
+    cpu.run(&mut mem, &mut cache, 2).unwrap();
+    assert_eq!((cpu.gpr[EDX], cpu.gpr[EAX]), (1, 4));
+}

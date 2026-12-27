@@ -1,6 +1,7 @@
 //! Coppermine floating-point and packed execution. The current x87 backend
 //! uses host f64. MMX shares its physical register file. No host SIMD required.
 mod extended;
+mod fx;
 mod mmx;
 use extended::Extended;
 mod sse;
