@@ -404,3 +404,38 @@ fn call_gate_copies_all_parameters_and_retf_releases_both_frames() {
     assert!(words[10..41].iter().copied().eq(1..=31));
     assert_eq!(&words[41..], &[0x8000 - 124, 35]);
 }
+
+#[test]
+fn alignment_faults_only_on_user_operands_and_page_faults_take_priority() {
+    let mut file = privilege_guest();
+    let setup = [0x0f, 0x20, 0xc0, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xc0]; // CR0.AM
+    file.copy_within(0x1000..0x10e0, 0x1000 + setup.len());
+    file[0x1000..0x1000 + setup.len()].copy_from_slice(&setup);
+    file[0x1488..0x1490].copy_from_slice(&[0x40, 0x12, 8, 0, 0, 0x8e, 1, 0]);
+    // Record the #AC error code and preserve the interrupted EAX.
+    file[0x1240..0x124a].copy_from_slice(&[0x87, 4, 0x24, 0xab, 0x58, 0x83, 4, 0x24, 5, 0xcf]);
+    let user = [
+        0x66, 0xb8, 35, 0, 0x8e, 0xd8, 0x8e, 0xc0, 0xbf, 0, 0x50, 0, 0, 0xb8, 1, 2, 3, 4, 0xa3,
+        0x21, 0x50, 0, 0, // unaligned store with AC clear
+        0x9c, 0x81, 0x0c, 0x24, 0, 0, 4, 0, 0x9d, // EFLAGS.AC
+        0xb8, 5, 6, 7, 8, 0xa3, 0x21, 0x50, 0, 0, // #AC before store
+        0xa1, 0x21, 0x50, 0, 0, // #AC before load
+        0xa3, 0x10, 0x50, 0, 0, // aligned store
+        0xa1, 0xff, 0x5f, 0, 0, // #PF on supervisor page
+        0xa3, 0xff, 0x5f, 0, 0, // #PF with write bit
+        0x0f, 0x10, 5, 0x21, 0x50, 0, 0, // MOVUPS still allowed
+        0x89, 0x3d, 0x14, 0x50, 0, 0, 0xcd, 50,
+    ];
+    file[0x1100..0x1100 + user.len()].copy_from_slice(&user);
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    assert_eq!(
+        &c.ram()[0x5000..0x5018],
+        [0u32, 0, 5, 7, 0x08070605, 0x5010]
+            .map(u32::to_le_bytes)
+            .as_flattened()
+    );
+    assert_eq!(&c.ram()[0x5021..0x5025], &[1, 2, 3, 4]);
+    assert_eq!(c.ram()[0x5fff], 0);
+}

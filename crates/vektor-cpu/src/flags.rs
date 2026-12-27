@@ -120,6 +120,9 @@ impl LazyFlags {
         const LOW: u32 = SF | ZF | AF | PF | CF;
         self.bits = (self.materialize() & !LOW) | (value & LOW);
     }
+    pub(crate) fn alignment_check(&self) -> bool {
+        self.bits & (1 << 18) != 0
+    }
     pub(crate) fn debug_bits(&self) -> u32 {
         self.bits & 0x10100
     }

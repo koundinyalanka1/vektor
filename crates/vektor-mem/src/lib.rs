@@ -386,9 +386,18 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         }
         self.memory.get_mut().copy_to_guest(va, data)
     }
+    fn validate_read(&self, va: u32, len: usize) -> GuestResult<()> {
+        if let Some(c) = self.paging {
+            return self.paged_validate(c, va, len, paging::Access::Read);
+        }
+        if device(va).is_some() {
+            return Ok(());
+        }
+        self.memory.borrow().validate(va, len, false)
+    }
     fn validate_write(&self, va: u32, len: usize) -> GuestResult<()> {
         if let Some(c) = self.paging {
-            return self.paged_validate(c, va, len);
+            return self.paged_validate(c, va, len, paging::Access::Check);
         }
         self.memory.borrow().validate(va, len, true)
     }

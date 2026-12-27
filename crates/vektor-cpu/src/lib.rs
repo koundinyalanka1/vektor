@@ -673,6 +673,9 @@ mod tests {
             self.1 += 1;
             Ok(())
         }
+        fn validate_read(&self, va: u32, len: usize) -> GuestResult<()> {
+            self.validate_write(va, len).map_err(|_| Fault::Read(va))
+        }
         fn validate_write(&self, va: u32, len: usize) -> GuestResult<()> {
             self.0
                 .get(va as usize..)

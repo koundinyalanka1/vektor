@@ -203,10 +203,16 @@ impl<D: Mmio> CpuBus<'_, D> {
         }
         Ok(())
     }
-    pub(super) fn paged_validate(&self, c: Paging, va: u32, len: usize) -> GuestResult<()> {
+    pub(super) fn paged_validate(
+        &self,
+        c: Paging,
+        va: u32,
+        len: usize,
+        access: Access,
+    ) -> GuestResult<()> {
         self.memory
             .borrow_mut()
-            .spans(c, va, len, Access::Check)
+            .spans(c, va, len, access)
             .map(|_| ())
     }
 }

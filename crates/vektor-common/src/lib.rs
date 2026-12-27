@@ -100,6 +100,8 @@ pub trait Bus {
         self.read_bytes(va, out)
     }
     fn write_bytes(&mut self, va: u32, bytes: &[u8]) -> GuestResult<()>;
+    /// Check page access ahead of an alignment fault without reading a device.
+    fn validate_read(&self, va: u32, len: usize) -> GuestResult<()>;
     /// Check write permission without performing a read or touching MMIO.
     fn validate_write(&self, va: u32, len: usize) -> GuestResult<()>;
     fn masked_store(&mut self, base: u32, bytes: [u8; 8], mask: [u8; 8]) -> GuestResult<()> {

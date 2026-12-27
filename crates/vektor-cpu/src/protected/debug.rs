@@ -1,7 +1,7 @@
 //! DR0–DR3 linear and I/O breakpoints. The common case stays on the
 //! original bus. Only instrument accesses while the guest requests debugging.
 use super::{Bus, GuestResult, MicroOp, SysOp, X86Cpu};
-use crate::Op;
+use crate::{IntOp, Op};
 use std::cell::Cell;
 use vektor_common::CodeStamp;
 
@@ -16,6 +16,7 @@ struct Watch<'a, B> {
     dr: [u32; 8],
     io: bool,
     hits: Cell<u32>,
+    alignment: Option<usize>,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Access {
@@ -61,8 +62,41 @@ impl<B> Watch<'_, B> {
         }
     }
 }
+impl<B: Bus> Watch<'_, B> {
+    fn check_alignment(&self, p: u32, len: usize, write: bool) -> GuestResult<()> {
+        let Some(unit) = self.alignment else {
+            return Ok(());
+        };
+        // Bulk stack instructions operate on individual operands. MOVUPS
+        // permits any alignment. MOVAPS and FXSAVE check #GP themselves.
+        let n = if unit != 0 {
+            unit
+        } else {
+            match len {
+                2 | 10 | 14 | 94 => 2,
+                4 | 28 | 108 => 4,
+                8 => 8,
+                _ => 1,
+            }
+        };
+        if p as usize & (n - 1) == 0 {
+            return Ok(());
+        }
+        // A split or protected page wins over #AC, including for stores.
+        if write {
+            self.inner.validate_write(p, len)?;
+        } else {
+            self.inner.validate_read(p, len)?;
+        }
+        Err(vektor_common::Fault::Segment {
+            vector: 17,
+            code: 0,
+        })
+    }
+}
 impl<B: Bus> Bus for Watch<'_, B> {
     fn set_paging(&mut self, config: Option<vektor_common::Paging>) {
+        self.alignment = None; // implicit privilege-stack frames
         self.inner.set_paging(config);
     }
     fn page_present(&self, p: u32) -> bool {
@@ -74,28 +108,36 @@ impl<B: Bus> Bus for Watch<'_, B> {
     fn stamp(&self, p: u32) -> GuestResult<CodeStamp> {
         self.inner.stamp(p)
     }
+    fn validate_read(&self, p: u32, n: usize) -> GuestResult<()> {
+        self.inner.validate_read(p, n)
+    }
     fn validate_write(&self, p: u32, n: usize) -> GuestResult<()> {
+        self.check_alignment(p, n, true)?;
         self.inner.validate_write(p, n)
     }
     fn read_system(&self, p: u32, out: &mut [u8]) -> GuestResult<()> {
         self.inner.read_system(p, out)
     }
     fn read_bytes(&self, p: u32, out: &mut [u8]) -> GuestResult<()> {
+        self.check_alignment(p, out.len(), false)?;
         self.inner.read_bytes(p, out)?;
         self.check(p, out.len(), Access::Read);
         Ok(())
     }
     fn write_bytes(&mut self, p: u32, data: &[u8]) -> GuestResult<()> {
+        self.check_alignment(p, data.len(), true)?;
         self.inner.write_bytes(p, data)?;
         self.check(p, data.len(), Access::Write);
         Ok(())
     }
     fn read32(&mut self, p: u32) -> GuestResult<u32> {
+        self.check_alignment(p, 4, false)?;
         let val = self.inner.read32(p)?;
         self.check(p, 4, Access::Read);
         Ok(val)
     }
     fn write32(&mut self, p: u32, val: u32) -> GuestResult<()> {
+        self.check_alignment(p, 4, true)?;
         self.inner.write32(p, val)?;
         self.check(p, 4, Access::Write);
         Ok(())
@@ -112,9 +154,14 @@ impl<B: Bus> Bus for Watch<'_, B> {
     }
 }
 impl X86Cpu {
+    fn alignment_enabled(&self) -> bool {
+        self.system.cr[0] & (1 << 18) != 0 && self.cpl() == 3 && self.flags.alignment_check()
+    }
     #[inline]
     pub(crate) fn debug_active(&self) -> bool {
-        self.system.dr[7] & (GD | 255) != 0 || self.flags.debug_bits() != 0
+        self.system.dr[7] & (GD | 255) != 0
+            || self.flags.debug_bits() != 0
+            || self.alignment_enabled()
     }
     fn debug_gate(&mut self, bus: &mut impl Bus, reason: u32, fault: bool) -> GuestResult<()> {
         let old = self.flags;
@@ -145,6 +192,11 @@ impl X86Cpu {
             dr: self.system.dr,
             io: self.system.cr[4] & 8 != 0,
             hits: Cell::new(0),
+            alignment: self.alignment_enabled().then_some(match i.op {
+                Op::Integer(IntOp::Enter(_) | IntOp::PushAll | IntOp::PopAll)
+                | Op::System(SysOp::Bound) => i.width.bytes(),
+                _ => 0,
+            }),
         };
         if flags & RF == 0 && self.system.shadow != 3 {
             watch.check(self.eip, 1, Access::Code);
