@@ -16,6 +16,19 @@ use vektor_mem::{KERNEL, XboxMemory};
 
 const TICK_PA: u32 = 0x800;
 const HARDWARE_PA: u32 = 0x810;
+const INTERRUPT_PA: u32 = 0x820;
+const SYSTEM_PA: u32 = 0x830;
+// Start at 2001-11-15 00:00 UTC on every cold boot. NT counts 100 ns from 1601.
+const BOOT_TIME: u64 = (11644473600 + 1005782400) * 10_000_000;
+fn ticks(cycles: u64) -> u64 {
+    (u128::from(cycles) * 10_000_000 / u128::from(CPU_HZ)) as u64
+}
+fn publish_time(mem: &mut XboxMemory, pa: u32, time: u64) -> GuestResult<()> {
+    let mut bytes = [0; 12];
+    bytes[..8].copy_from_slice(&time.to_le_bytes());
+    bytes[8..].copy_from_slice(&((time >> 32) as u32).to_le_bytes());
+    mem.write_phys(pa, &bytes)
+}
 const COUNTER_HZ: u64 = 3_375_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,8 +70,14 @@ exports! {
     49=>HalReturnToFirmware(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
     103=>KeGetCurrentIrql(Stdcall,0),
+    104=>KeGetCurrentThread(Stdcall,0),
+    125=>KeQueryInterruptTime(Stdcall,0),
     126=>KeQueryPerformanceCounter(Stdcall,0),
     127=>KeQueryPerformanceFrequency(Stdcall,0),
+    128=>KeQuerySystemTime(Stdcall,1),
+    129=>KeRaiseIrqlToDpcLevel(Stdcall,0),
+    160=>KfRaiseIrql(Fastcall,1),
+    161=>KfLowerIrql(Fastcall,1),
     165=>MmAllocateContiguousMemory(Stdcall,1),
     166=>MmAllocateContiguousMemoryEx(Stdcall,5),
     171=>MmFreeContiguousMemory(Stdcall,1),
@@ -87,6 +106,11 @@ exports! {
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
         let address = match n {
+            120 => INTERRUPT_PA + KERNEL,
+            154 => {
+                publish_time(mem, SYSTEM_PA, BOOT_TIME)?;
+                SYSTEM_PA + KERNEL
+            }
             156 => KERNEL + TICK_PA,
             // XboxHardwareInfo. A clear bit 0 selects direct USB0 ports.
             322 => {
@@ -105,8 +129,6 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             | 88
             | 89
             | 102
-            | 120
-            | 154
             | 157
             | 162
             | 164
@@ -147,7 +169,16 @@ impl ThreadScheduler {
         let mut best = None;
         let mut priority = 0;
         for (i, t) in self.queue.iter().enumerate() {
-            if !t.suspended && t.wake <= now && (best.is_none() || t.priority > priority) {
+            if t.suspended || t.wake > now {
+                continue;
+            }
+            // A guest at DISPATCH_LEVEL retains the single processor across
+            // device deadlines, HLE returns and frame boundaries.
+            if t.irql >= 2 {
+                best = Some(i);
+                break;
+            }
+            if best.is_none() || t.priority > priority {
                 best = Some(i);
                 priority = t.priority;
             }
@@ -193,6 +224,9 @@ impl KernelState {
     }
     pub fn advance(&mut self, mem: &mut XboxMemory, cycles: u64) -> GuestResult<()> {
         self.cycles += cycles;
+        let interrupt = ticks(self.cycles);
+        publish_time(mem, INTERRUPT_PA, interrupt)?;
+        publish_time(mem, SYSTEM_PA, BOOT_TIME + interrupt)?;
         let ms = self.cycles / (CPU_HZ / 1000);
         mem.write_phys(TICK_PA, &(ms as u32).to_le_bytes())
     }
@@ -258,6 +292,12 @@ impl KernelState {
                 }
             }
             103 => t.irql as u32,
+            104 => cpu.fs_base.wrapping_add(0x100),
+            125 => {
+                let now = ticks(self.cycles);
+                cpu.gpr[EDX] = (now >> 32) as u32;
+                now as u32
+            }
             126 | 127 => {
                 let counter = if n == 127 {
                     COUNTER_HZ
@@ -266,6 +306,22 @@ impl KernelState {
                 };
                 cpu.gpr[EDX] = (counter >> 32) as u32;
                 counter as u32
+            }
+            128 => {
+                mem.copy_to_guest(a[0], &(BOOT_TIME + ticks(self.cycles)).to_le_bytes())?;
+                0
+            }
+            129 | 160 | 161 => {
+                let next = if n == 129 { 2 } else { a[0] as u8 };
+                let old = t.irql;
+                if next > 31 || (n == 161 && next > old) || (n != 161 && next < old) {
+                    return Err(Fault::Unsupported("invalid IRQL transition"));
+                }
+                if cpu.fs_base != 0 {
+                    mem.copy_to_guest(cpu.fs_base.wrapping_add(0x24), &[next])?;
+                }
+                t.irql = next;
+                u32::from(old)
             }
             165 => self.memory.contiguous(a[0], 0, u32::MAX, 0, 4),
             166 => self.memory.contiguous(a[0], a[1], a[2], a[3], a[4]),
@@ -309,6 +365,65 @@ impl KernelState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupt_and_absolute_time_share_the_guest_clock() {
+        let mut m = XboxMemory::new(vektor_common::RamSize::Retail);
+        let sp = KERNEL + 0x4000;
+        link(&mut m, &[(sp + 32, 120), (sp + 36, 154)]).unwrap();
+        let mut k = KernelState::boot(X86Cpu::new(0, sp), 0x20000, 0x40000);
+        k.advance(&mut m, CPU_HZ * 500).unwrap();
+        let mut t = k.scheduler.next(k.cycles).unwrap();
+        for (slot, time) in [(32, 5_000_000_000u64), (36, BOOT_TIME + 5_000_000_000)] {
+            let pa = m.read_word(sp + slot).unwrap();
+            assert_eq!(m.read_word(pa), Ok(time as u32));
+            for offset in [4, 8] {
+                assert_eq!(m.read_word(pa + offset), Ok((time >> 32) as u32));
+            }
+        }
+        k.dispatch(125, &mut t, &mut m).unwrap();
+        assert_eq!(t.cpu.gpr[EDX], 1);
+        assert_eq!(t.cpu.gpr[EAX], 5_000_000_000u64 as u32);
+        m.write_word(sp + 8, sp + 16).unwrap();
+        k.dispatch(128, &mut t, &mut m).unwrap();
+        assert_eq!(k.delay(&m, sp + 16), Ok(k.cycles));
+        m.copy_to_guest(sp + 16, &(BOOT_TIME + 5_000_000_001).to_le_bytes())
+            .unwrap();
+        assert_eq!(k.delay(&m, sp + 16), Ok(k.cycles + 74));
+        m.copy_to_guest(sp + 16, &(-1i64).to_le_bytes()).unwrap();
+        assert_eq!(k.delay(&m, sp + 16), Ok(k.cycles + 74));
+    }
+
+    #[test]
+    fn fastcall_irql_holds_cpu_until_lowered() {
+        let mut m = XboxMemory::new(vektor_common::RamSize::Retail);
+        let sp = KERNEL + 0x4000;
+        let mut k = KernelState::boot(X86Cpu::new(0, sp), 0x20000, 0x40000);
+        k.prepare_main(&mut m, None, 0x41000, 0x50000).unwrap();
+        let mut t = k.scheduler.next(0).unwrap();
+        let mut other = t.clone();
+        other.priority = 30;
+        other.id = 4;
+        k.scheduler.enqueue(other);
+        k.dispatch(104, &mut t, &mut m).unwrap();
+        assert_eq!(m.read_word(t.cpu.fs_base + 0x28), Ok(t.cpu.gpr[EAX]));
+        k.dispatch(129, &mut t, &mut m).unwrap();
+        assert_eq!((t.irql, t.cpu.gpr[EAX]), (2, 0));
+        t.cpu.gpr[ECX] = 0xabcd_0005;
+        k.dispatch(160, &mut t, &mut m).unwrap();
+        assert_eq!((t.irql, t.cpu.gpr[EAX], t.cpu.gpr[ESP]), (5, 2, sp + 12));
+        assert_eq!(m.read_word(t.cpu.fs_base + 0x24).unwrap() & 255, 5);
+        k.scheduler.enqueue(t);
+        let mut t = k.scheduler.next(0).unwrap();
+        assert_eq!(t.id, 1);
+        k.dispatch(99, &mut t, &mut m).unwrap();
+        assert_eq!(t.cpu.gpr[EAX], NOT_SUPPORTED);
+        t.cpu.gpr[ECX] = 0;
+        k.dispatch(161, &mut t, &mut m).unwrap();
+        assert_eq!((t.irql, t.cpu.gpr[ESP]), (0, sp + 32));
+        k.scheduler.enqueue(t);
+        assert_eq!(k.scheduler.next(0).unwrap().id, 4);
+    }
+
     #[test]
     fn priorities_fifo_and_sleep() {
         let mut s = ThreadScheduler::default();

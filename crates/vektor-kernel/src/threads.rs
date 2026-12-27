@@ -108,6 +108,7 @@ impl KernelState {
         ] {
             mem.write_word(address, value)?
         }
+        mem.copy_to_guest(fs + 0x24, &[0])?;
         if size != 0 {
             for offset in (0..size).step_by(PAGE) {
                 mem.copy_to_guest(tls + offset, &[0; PAGE])?;
@@ -288,14 +289,16 @@ impl KernelState {
     pub(super) fn delay(&self, mem: &XboxMemory, ptr: u32) -> Result<u64, u32> {
         let mut bytes = [0; 8];
         mem.copy_from_guest(ptr, &mut bytes).map_err(|_| ACCESS)?;
-        let ticks = i64::from_le_bytes(bytes);
-        if ticks > 0 {
-            return Err(NOT_SUPPORTED);
-        }
-        let cycles = (u128::from(ticks.unsigned_abs()) * CPU_HZ as u128).div_ceil(10_000_000);
-        Ok(self
-            .cycles
-            .saturating_add(cycles.min(u64::MAX as u128) as u64))
+        let value = i64::from_le_bytes(bytes);
+        let (base, interval) = if value > 0 {
+            (0, (value as u64).saturating_sub(BOOT_TIME))
+        } else {
+            (self.cycles, value.unsigned_abs())
+        };
+        let cycles = (u128::from(interval) * u128::from(CPU_HZ)).div_ceil(10_000_000);
+        Ok(base
+            .saturating_add(cycles.min(u128::from(u64::MAX)) as u64)
+            .max(self.cycles))
     }
 }
 
@@ -410,6 +413,16 @@ impl KernelState {
         for _ in 0..input.count(8193)? {
             let t: Thread = input.read()?;
             let fs = t.cpu.fs_base;
+            if t.irql > 31
+                || t.priority > 31
+                || (t.irql >= 2
+                    && (t.suspended
+                        || t.wait.is_some()
+                        || t.wake > cycles
+                        || scheduler.queue.iter().any(|q| q.irql >= 2)))
+            {
+                return Err(Corrupt);
+            }
             if !live.insert(t.id) || t.wait.is_some_and(|h| !objects.entries.contains_key(&h)) {
                 return Err(Corrupt);
             }

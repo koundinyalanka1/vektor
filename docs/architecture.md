@@ -219,15 +219,17 @@ exports! {
 |---|---|
 | 3 | Return a display effect with format, pitch and physical address. Fixed 640×480 mode. |
 | 49 | Stop on HalReturnToFirmware, retain the last frame. |
-| 99, 103, 238 | Relative non-alertable delay, current IRQL, yield. |
-| 126, 127, 156 | Counter and frequency at 3,375,000 Hz, millisecond tick data at kernel alias + `0x800`. |
+| 99, 103, 104, 129, 160, 161, 238 | Delay, current IRQL and thread, raise to DPC level, raise/lower IRQL, yield. A thread at IRQL 2 or above retains the CPU across slices. |
+| 120, 125–128, 154, 156 | Interrupt and system time, counter and frequency at 3,375,000 Hz, millisecond tick at kernel alias + `0x800`. |
 | 165, 166, 171, 173, 179, 180 | Contiguous allocation/free, address lookup and allocation queries. |
 | 184, 199, 204 | Virtual reserve, commit, decommit, release and basic protection changes for user allocations. |
 | 187, 190, 202, 219, 236 | Close, create, open, synchronous read and write. |
 | 186, 189, 225, 233, 234 | Clear/create/set unnamed events and wait on one event or thread. Supports auto-reset, manual reset, polling, relative and indefinite waits. |
 | 224, 254, 255, 258 | Resume, start, start with custom context, and terminate. Optional guest system routines receive the start function and context. |
 
-**Call discipline.** Read the return address at ESP and preflight stack arguments using checked addresses. For stdcall pop the return address and argument words. For cdecl pop only the return address. For fastcall consume eligible leading DWORDs in ECX and EDX, then pop remaining stack arguments and return address. Marshal 64-bit returns in EDX:EAX. Retain the raw `u32` for NTSTATUS and interpret success by signed comparison. All live functions use stdcall. Future signatures must distinguish argument widths, fastcall eligibility, input/output buffer lengths, optional pointers, guest handles and data exports. Validate every touched page and alignment before committing state. Convert ordinary bad application pointers into the specified guest status or exception. An unimplemented service remains a visible emulator fault.
+**Call discipline.** Read the return address at ESP and preflight stack arguments using checked addresses. For stdcall pop the return address and argument words. For cdecl pop only the return address. For fastcall consume eligible leading DWORDs in ECX and EDX, then pop remaining stack arguments and return address. Marshal 64-bit returns in EDX:EAX. Retain the raw `u32` for NTSTATUS and interpret success by signed comparison. KfRaiseIrql and KfLowerIrql take the low byte of ECX and update FS + `0x24`. Future signatures must distinguish argument widths, fastcall eligibility, input/output buffer lengths, optional pointers, guest handles and data exports. Validate every touched page and alignment before committing state. Convert ordinary bad application pointers into the specified guest status or exception. An unimplemented service remains a visible emulator fault.
+
+**Time.** The deterministic cold boot epoch is November 15, 2001 at midnight UTC. Interrupt time counts elapsed 100 ns intervals. System time adds the epoch in NT units from 1601. The data imports point to 12-byte KSYSTEM_TIME records with both high halves at kernel offsets `0x820` and `0x830`. The scheduler rounds relative and absolute deadlines up to whole guest cycles. Expired absolute times return immediately.
 
 ### Planned kernel services
 
