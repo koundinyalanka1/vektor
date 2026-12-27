@@ -47,6 +47,8 @@ midi_driver = "null"
 rewind_enable = "false"
 libretro_log_level = "0"
 core_options_path = "{}"
+sort_savefiles_enable = "false"
+sort_savefiles_by_content_enable = "false"
 savefile_directory = "{}"
 "#,
             options.display(),
@@ -123,8 +125,12 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         assert!(
             log.contains(&format!("Vulkan pipeline cache {expected}"))
                 && !log.contains("cache write failed"),
-            "see {}",
-            home.display()
+            "expected {expected} in {}\n{}",
+            home.display(),
+            log.lines()
+                .filter(|l| l.contains("[Vektor]") || l.contains("SAVE_DIRECTORY"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         image
     };

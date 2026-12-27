@@ -104,8 +104,8 @@ extern "C" fn destroy() {
 impl Frontend {
     pub(super) fn release_vulkan(&mut self) {
         if let Some(v) = self.vulkan.take() {
-            if !v.shutdown() {
-                self.message(2, "Vulkan pipeline cache write failed");
+            if let Err(err) = v.shutdown() {
+                self.message(2, &format!("Vulkan pipeline cache write failed ({err})"));
             }
         }
     }
@@ -433,7 +433,7 @@ impl Renderer {
         }
         Ok(())
     }
-    fn shutdown(self) -> bool {
+    fn shutdown(self) -> std::io::Result<()> {
         let v = self.vk;
         // SAFETY: called while the supplied context is still alive. Serialize
         // device idle with frontend queue submission before destroying images.
@@ -445,6 +445,6 @@ impl Renderer {
         for frame in self.frames.into_values() {
             frame.free(&v, &self.api);
         }
-        self.cache.is_none_or(|c| c.close(v.device, &self.api))
+        self.cache.map_or(Ok(()), |c| c.close(v.device, &self.api))
     }
 }

@@ -31,6 +31,14 @@ impl Identity {
         bytes[16..].copy_from_slice(&self.uuid);
         bytes
     }
+    fn matches_device(&self, data: &[u8]) -> bool {
+        // A driver can pad the header before the private payload. Validate
+        // the complete public prefix and the bounds of the reported header.
+        data.len() >= 32
+            && (32..=data.len())
+                .contains(&(u32::from_le_bytes(data[..4].try_into().unwrap()) as usize))
+            && data[4..32] == self.header()[4..]
+    }
     fn prefix(&self, data: &[u8]) -> [u8; PREFIX] {
         let mut out = [0; PREFIX];
         out[..8].copy_from_slice(MAGIC);
@@ -46,9 +54,7 @@ impl Identity {
     }
     fn unpack<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
         let data = bytes.get(PREFIX..)?;
-        (data.len() <= LIMIT
-            && data.starts_with(&self.header())
-            && self.prefix(data) == bytes[..PREFIX])
+        (data.len() <= LIMIT && self.matches_device(data) && self.prefix(data) == bytes[..PREFIX])
             .then_some(data)
     }
 }
@@ -122,23 +128,29 @@ impl Cache {
     fn store(&self, d: usize, a: &Api) -> io::Result<()> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let mut size = 0;
-        let invalid = || io::Error::other("Vulkan cache data unavailable");
+
         // SAFETY: frontend is idle. Query the byte count, then pass that
         // exact capacity to the second call. Never persist VK_INCOMPLETE.
         if unsafe { (a.cache_data)(d, self.handle, &mut size, null_mut()) } != 0
             || !(32..=LIMIT).contains(&size)
         {
-            return Err(invalid());
+            return Err(io::Error::other(format!(
+                "invalid driver cache length {size}"
+            )));
         }
         let mut bytes = vec![0u8; size];
         if unsafe { (a.cache_data)(d, self.handle, &mut size, bytes.as_mut_ptr().cast()) } != 0
             || size > bytes.len()
         {
-            return Err(invalid());
+            return Err(io::Error::other("incomplete driver cache"));
         }
         bytes.truncate(size);
-        if !bytes.starts_with(&self.id.header()) {
-            return Err(invalid());
+        if !self.id.matches_device(&bytes) {
+            return Err(io::Error::other(format!(
+                "unexpected Vulkan header at {size} bytes, expected {:02x?}, got {:02x?}",
+                self.id.header(),
+                &bytes[..size.min(32)]
+            )));
         }
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let tmp = self
@@ -155,8 +167,8 @@ impl Cache {
         }
         result
     }
-    pub fn close(self, d: usize, a: &Api) -> bool {
-        let saved = self.store(d, a).is_ok();
+    pub fn close(self, d: usize, a: &Api) -> io::Result<()> {
+        let saved = self.store(d, a);
         // SAFETY: this object exclusively owns the cache and no pipeline
         // creation is in progress during context teardown.
         unsafe { (a.destroy_cache)(d, self.handle, null()) };
@@ -179,6 +191,11 @@ mod tests {
         payload.extend_from_slice(&[1, 2, 3, 4]);
         let bytes = [id.prefix(&payload).as_slice(), &payload].concat();
         assert_eq!(id.unpack(&bytes), Some(payload.as_slice()));
+        let mut padded = payload.clone();
+        padded[..4].copy_from_slice(&36u32.to_le_bytes());
+        assert!(id.matches_device(&padded));
+        padded[..4].copy_from_slice(&37u32.to_le_bytes());
+        assert!(!id.matches_device(&padded));
         for i in 0..bytes.len() {
             assert!(id.unpack(&bytes[..i]).is_none());
             let mut damaged = bytes.clone();
