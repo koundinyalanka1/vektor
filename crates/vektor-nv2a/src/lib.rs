@@ -150,10 +150,13 @@ impl Nv2aState {
     }
     pub fn begin_host_frame(&mut self) {
         self.graph.decoded = Default::default();
-        self.graph.shaders.capture = None;
+        // The display controller can present the preceding buffer while
+        // PGRAPH renders a new one. Bound retention to one completed frame.
+        self.graph.shaders.previous = self.graph.shaders.capture.take();
     }
     pub fn enable_replay(&mut self, enabled: bool) {
         self.graph.shaders.replay = enabled;
+        self.graph.shaders.capture = None;
         self.begin_host_frame();
     }
     pub fn render_pass(&self, mem: &XboxMemory) -> Option<&replay::RenderPass> {
@@ -161,11 +164,17 @@ impl Nv2aState {
         if !self.ramp.identity() {
             return None;
         }
-        self.graph
-            .shaders
+        let shaders = &self.graph.shaders;
+        shaders
             .capture
-            .as_ref()?
-            .finish(self.start, self.pitch, mem)
+            .as_ref()
+            .and_then(|c| c.finish(self.start, self.pitch, mem, false))
+            .or_else(|| {
+                shaders
+                    .previous
+                    .as_ref()?
+                    .finish(self.start, self.pitch, mem, true)
+            })
     }
     pub fn shader_stats(&self) -> ShaderStats {
         self.graph.shaders.stats
@@ -173,6 +182,7 @@ impl Nv2aState {
     pub fn inherit_host_resources(&mut self, previous: &mut Self) {
         self.graph.shaders = std::mem::take(&mut previous.graph.shaders);
         self.graph.shaders.vblank();
+        self.graph.shaders.capture = None;
         self.begin_host_frame();
     }
     pub fn triangles(&self) -> u64 {

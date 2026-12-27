@@ -18,6 +18,18 @@ fn render(
     triangles: u32,
     scale: u32,
 ) -> Vec<u8> {
+    render_frames(home, content, library, mode, triangles, scale, 12)
+}
+
+fn render_frames(
+    home: &Path,
+    content: &Path,
+    library: &Path,
+    mode: &str,
+    triangles: u32,
+    scale: u32,
+    frames: u32,
+) -> Vec<u8> {
     let cfg = home.join("test.cfg");
     let png = home.join(format!("{mode}.png"));
     let options = home.join("options.cfg");
@@ -70,7 +82,8 @@ savefile_directory = "{}"
         .env("VK_LOADER_DEBUG", "layer")
         .args(["-v", "-c"])
         .arg(cfg)
-        .args(["--max-frames=12", "--max-frames-ss"])
+        .arg(format!("--max-frames={frames}"))
+        .arg("--max-frames-ss")
         .arg(format!("--max-frames-ss-path={}", png.display()))
         .arg("-L")
         .arg(library)
@@ -236,6 +249,39 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
             "{scale}x draw unchanged at {}",
             sub.display()
         );
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[ignore = "requires the two NXDK runtime samples, a release core, RetroArch and validation"]
+fn pbkit_delayed_flips_and_trailing_text() {
+    let root = env::var_os("VEKTOR_NXDK_SAMPLES").expect(
+        "set VEKTOR_NXDK_SAMPLES to the directory containing triangle-runtime and mesh-runtime",
+    );
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    let library = env::var_os("VEKTOR_CORE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libvektor_libretro.so")
+        })
+        .canonicalize()
+        .unwrap();
+    let home = env::temp_dir().join(format!(
+        "vektor-pbkit-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for (name, count) in [("triangle", 3), ("mesh", 432)] {
+        let sub = home.join(name);
+        let content = root.join(format!("{name}-runtime/default.xbe"));
+        for mode in ["software", "vulkan-draw"] {
+            render_frames(&sub, &content, &library, mode, count, 1, 40);
+        }
+        compare_draw(&sub);
     }
     fs::remove_dir_all(home).unwrap();
 }

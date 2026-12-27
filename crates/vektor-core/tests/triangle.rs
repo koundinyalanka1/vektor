@@ -31,6 +31,7 @@ fn stock_triangle_receives_gpu_notifications_and_flips_after_restore() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/triangle-runtime/default.xbe");
     let mut machine = XboxCore::load(Some(&path), RamSize::Retail).unwrap();
     machine.enable_kernel_trace();
+    machine.enable_replay(true);
     let mut seen = std::collections::BTreeSet::new();
     let mut step = |machine: &mut XboxCore| {
         machine.run_frame([Pad::default(); 4]).unwrap();
@@ -44,6 +45,12 @@ fn stock_triangle_receives_gpu_notifications_and_flips_after_restore() {
         step(&mut machine);
     }
     check_image(&machine);
+    let pass = machine
+        .render_pass()
+        .expect("flipped triangle should be replayable");
+    assert!(pass.valid_modules());
+    assert_eq!(pass.vertices.len(), 9);
+    assert!(!pass.trailing_clears.is_empty());
     let first = machine.video().to_vec();
     let (words, drawn) = machine.gpu_work();
     assert!(drawn >= 3 && words > 1024);
@@ -56,10 +63,12 @@ fn stock_triangle_receives_gpu_notifications_and_flips_after_restore() {
     assert_eq!(machine.gpu_work().1, drawn + 24);
     let end = machine.save_state().unwrap();
     machine.load_state(&save).unwrap();
+    assert!(machine.render_pass().is_none());
     for _ in 0..8 {
         step(&mut machine);
     }
     assert_eq!(machine.gpu_work().1, drawn + 24);
+    assert!(machine.render_pass().is_some());
     assert!(machine.save_state().unwrap() == end, "guest state diverged");
     for ordinal in [44, 47, 98, 109, 119, 168, 205, 233] {
         assert!(seen.contains(&ordinal), "missing ordinal {ordinal}");

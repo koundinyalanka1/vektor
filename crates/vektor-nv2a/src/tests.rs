@@ -887,3 +887,71 @@ fn trapped_nop_stops_submission_until_guest_ack_and_fifo_resume() {
     assert_eq!(mem.read_word(0x80000420), Ok(0xabcdef));
     assert_eq!(gpu.read(GET), gpu.read(PUT));
 }
+
+#[test]
+fn split_clears_and_bitmap_text_survive_a_delayed_flip() {
+    let (mut gpu, mut mem) = fixture();
+    gpu.enable_replay(true);
+    gpu.configure(LIN_X8R8G8B8, 2560, 0x800000).unwrap();
+    gpu.write(0xfd70_0024, 0xffffff).unwrap();
+    let mut stream = vec![
+        method(0, 1),
+        1,
+        method(0x194, 2),
+        2,
+        2,
+        method(0x200, 6),
+        640 << 16,
+        480 << 16,
+        0x128,
+        0x0a000a00,
+        0x800000,
+        0xa00000,
+        method(0x1d98, 2),
+        639 << 16,
+        479 << 16,
+        method(0x1d8c, 3),
+        0xffffff00,
+        0xff123456,
+        3,
+        method(0x1d94, 1),
+        0xf0,
+        method(0x308, 2),
+        1,
+        1,
+        method(0x32c, 1),
+        1,
+        method(0x354, 3),
+        0x203,
+        0x01010101,
+        1,
+        method(0x39c, 2),
+        0x405,
+        0x900,
+    ];
+    quad(&mut stream, 0xff112233, 1.);
+    stream.extend([
+        method(0x1d98, 2),
+        (700 << 16) | 635,
+        (52 << 16) | 50,
+        method(0x1d90, 2),
+        0x00ff0000,
+        0xf0,
+    ]);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    let pass = gpu.render_pass(&mem).unwrap();
+    assert!(pass.initial_color.is_none());
+    assert_eq!(pass.clear, [18. / 255., 52. / 255., 86. / 255., 1.]);
+    assert_eq!(pass.vertices.len(), 6);
+    let pipeline = pass.batches[0].pipeline;
+    assert!(pipeline.cull_back && !pipeline.cull_front && pipeline.clockwise);
+    assert_eq!(pipeline.compare, 3);
+    assert_eq!(pass.trailing_clears.len(), 1);
+    assert_eq!(pass.trailing_clears[0].area, [635, 50, 5, 3]);
+    assert_eq!(pass.trailing_clears[0].color, [1., 0., 0., 1.]);
+    // A late CPU store before another glyph may never be hidden by the
+    // refreshed page stamps after that glyph.
+    mem.write_phys(0x800000, &[1]).unwrap();
+    send(&mut gpu, &mut mem, &[method(0x1d94, 1), 0xf0]).unwrap();
+    assert!(gpu.render_pass(&mem).is_none());
+}

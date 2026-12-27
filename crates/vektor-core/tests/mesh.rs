@@ -38,20 +38,20 @@ fn textured_indexed_mesh_rotates_and_restores_exactly() {
             assert_eq!(m.state(), State::Running);
             if let Some(pass) = m.render_pass() {
                 assert!(pass.valid_modules());
-                eprintln!(
-                    "Frame {} replayed {} vertices",
-                    m.frames(),
-                    pass.vertices.len()
-                );
+                assert_eq!(pass.vertices.len(), 432 * 3);
+                assert!(!pass.trailing_clears.is_empty());
+                assert!(pass.image.is_some());
             }
         }
     };
     step(&mut m, 40);
+    assert!(m.render_pass().is_some());
     check_mesh(&m);
     let saved = m.save_state().unwrap();
     let first = m.video().to_vec();
     let (_, start) = m.gpu_work();
     step(&mut m, 24);
+    assert!(m.render_pass().is_some());
     check_mesh(&m);
     let (words, end) = m.gpu_work();
     assert_eq!(end - start, 432 * 24);

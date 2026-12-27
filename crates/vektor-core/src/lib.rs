@@ -640,6 +640,24 @@ mod tests {
     }
 
     #[test]
+    fn delayed_flip_can_reuse_depth_but_not_modified_color_or_a_previous_session() {
+        let mut core = XboxCore::boot(Some(&prism::xbe()), RamSize::Retail).unwrap();
+        core.enable_replay(true);
+        core.run_frame([Pad::default(); 4]).unwrap();
+        core.devices.gpu.begin_host_frame();
+        core.memory.write_phys(0xa00000, &[7]).unwrap();
+        assert!(core.render_pass().is_some());
+        core.memory.write_phys(0x800000, &[7]).unwrap();
+        assert!(core.render_pass().is_none());
+        core.run_frame([Pad::default(); 4]).unwrap();
+        assert!(core.render_pass().is_some());
+        core.devices.gpu.begin_host_frame();
+        assert!(core.render_pass().is_some());
+        core.devices.gpu.begin_host_frame();
+        assert!(core.render_pass().is_none());
+    }
+
+    #[test]
     fn queued_stereo_adpcm_reaches_the_frame_audio_buffer() {
         let mut core = XboxCore::boot(None, RamSize::Retail).unwrap();
         let mut data = [0; 72];

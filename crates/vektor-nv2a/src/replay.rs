@@ -11,6 +11,11 @@ pub type Modules = (Arc<[u32]>, Arc<[u32]>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pipeline {
     pub depth: bool,
+    /// Ordinal within the eight NV097 comparison operations.
+    pub compare: u8,
+    pub cull_front: bool,
+    pub cull_back: bool,
+    pub clockwise: bool,
     pub write: bool,
     pub blend: bool,
     pub material: usize,
@@ -39,7 +44,13 @@ pub struct Material {
     pub modules: Modules,
 }
 pub const FACTOR_BYTES: usize = std::mem::size_of::<[[f32; 4]; super::fragment::FACTORS]>();
+/// A color clear after the last draw. Coordinates are native guest pixels.
+pub struct ColorRect {
+    pub area: [u32; 4],
+    pub color: [f32; 4],
+}
 pub struct RenderPass {
+    pub trailing_clears: Vec<ColorRect>,
     pub initial_color: Option<Vec<u8>>,
     pub clear: [f32; 4],
     pub depth: f32,
@@ -121,6 +132,38 @@ impl Capture {
         capture.snapshot(mem);
         Some(capture)
     }
+    /// Accept split depth/color setup and trailing bitmap text. Check both
+    /// surfaces before the scalar clear so it cannot conceal earlier writes.
+    pub fn color_clear(&mut self, g: &Kelvin, t: &Target, mem: &XboxMemory) -> Option<()> {
+        if t.full_frame()?.0 != self.targets[0] || !self.unchanged(mem) {
+            return None;
+        }
+        let start = g.clear.map(|p| p & 0xfff);
+        let end = g.clear.map(|p| ((p >> 16) & 0xfff) + 1);
+        let [x, y] = start;
+        let [right, bottom] = [end[0].min(WIDTH as u32), end[1].min(HEIGHT as u32)];
+        if x >= right || y >= bottom {
+            return Some(());
+        }
+        if let Some(pass) = &mut self.pass {
+            if pass.trailing_clears.len() >= 4096 {
+                return None;
+            }
+            let mut color = rgba(g.clear_color.to_le_bytes());
+            color[3] = 1.;
+            pass.trailing_clears.push(ColorRect {
+                area: [x, y, right - x, bottom - y],
+                color,
+            });
+        } else if [x, y, right, bottom] == [0, 0, WIDTH as u32, HEIGHT as u32] {
+            self.clear = g.clear_color;
+            self.initial_color = None;
+        } else {
+            return None;
+        }
+        Some(())
+    }
+
     pub fn snapshot(&mut self, mem: &XboxMemory) {
         for (&base, versions) in self.targets.iter().zip(&mut self.stamps) {
             versions.clear();
@@ -147,12 +190,11 @@ impl Capture {
         if base != self.targets[0]
             || z.is_some_and(|p| p != self.targets[1])
             || !self.unchanged(mem)
-            || g.cull
             || (g.transform.enabled() && g.primitive == 1)
             || g.color_mask.is_some_and(|mask| mask != u32::MAX)
-            || g.depth_test && g.depth_func != 0x201
+            || g.depth_test && !(0x200..=0x207).contains(&g.depth_func)
             || g.tests.alpha
-            || g.tests.stencil
+            || !g.tests.stencil_unconditional()
             || g.tests.logic
             || g.blend && (g.src != 0x302 || g.dst != 0x303 || g.equation != 0x8006)
         {
@@ -160,6 +202,7 @@ impl Capture {
         }
         let factors = g.combiners.uniforms(g.factors);
         let pass = self.pass.get_or_insert_with(|| RenderPass {
+            trailing_clears: Vec::new(),
             initial_color: self.initial_color.take(),
             clear: rgba(self.clear.to_le_bytes()),
             depth: (self.depth >> 8) as f32 / 16777215.,
@@ -170,7 +213,10 @@ impl Capture {
             constants: None,
             factors,
         });
-        if pass.vertices.len() + 3 * n > 65536 || pass.batches.len() >= 1024 {
+        if !pass.trailing_clears.is_empty()
+            || pass.vertices.len() + 3 * n > 65536
+            || pass.batches.len() >= 1024
+        {
             return None;
         }
         if pass.factors != factors {
@@ -236,8 +282,17 @@ impl Capture {
             });
             next
         };
+        let cull = g.cull && g.primitive != 1;
         let pipeline = Pipeline {
             material,
+            compare: if g.depth_test {
+                (g.depth_func - 0x200) as u8
+            } else {
+                1
+            },
+            cull_front: cull && g.face != 0x405,
+            cull_back: cull && g.face != 0x404,
+            clockwise: cull && g.winding == 0x900,
             depth: g.depth_test,
             write: g.depth_test && g.depth_write,
             blend: g.blend,
@@ -284,10 +339,29 @@ impl Capture {
             ]);
         }
     }
-    pub fn finish(&self, start: u32, pitch: u32, mem: &XboxMemory) -> Option<&RenderPass> {
-        if self.targets[0] != start || pitch != WIDTH as u32 * 4 || !self.unchanged(mem) {
+    pub fn finish(
+        &self,
+        start: u32,
+        pitch: u32,
+        mem: &XboxMemory,
+        prior: bool,
+    ) -> Option<&RenderPass> {
+        // The next back buffer may have reused the same depth surface.
+        // Replay reconstructs depth from the original clear and every draw.
+        // Only the selected color buffer must still match the guest image.
+        if self.targets[0] != start
+            || pitch != WIDTH as u32 * 4
+            || (!prior
+                && mem.physical_versions(self.targets[1], BYTES) != Some(self.stamps[1].as_slice()))
+            || mem.physical_versions(start, BYTES) != Some(self.stamps[0].as_slice())
+        {
             return None;
         }
-        self.pass.as_ref()
+        let pass = self.pass.as_ref()?;
+        (pass
+            .batches
+            .last()
+            .is_some_and(|b| b.first as usize + b.count as usize == pass.vertices.len()))
+        .then_some(pass)
     }
 }

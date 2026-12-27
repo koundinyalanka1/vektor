@@ -130,6 +130,11 @@ impl Tests {
         }
         Ok(())
     }
+    // The scalar pass owns guest Z24S8, including the stencil updates.
+    // Host D32 replay is valid only if stencil cannot reject a fragment.
+    pub fn stencil_unconditional(&self) -> bool {
+        !self.stencil || self.stencil_func == 0x207
+    }
     #[inline]
     pub fn alpha_passes(&self, a: u8) -> bool {
         !self.alpha || compare(self.alpha_func, a.into(), self.alpha_ref.into())

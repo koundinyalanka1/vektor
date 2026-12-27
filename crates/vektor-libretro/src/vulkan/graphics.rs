@@ -373,6 +373,8 @@ impl Graphics {
             ..Default::default()
         };
         let raster = RasterInfo {
+            cull: u32::from(state.cull_front) | (u32::from(state.cull_back) << 1),
+            front: u32::from(state.clockwise),
             line_width: 1.,
             ..Default::default()
         };
@@ -383,7 +385,7 @@ impl Graphics {
         let depth = DepthInfo {
             test: state.depth.into(),
             write: state.write.into(),
-            compare: 1,
+            compare: u32::from(state.compare),
             max: 1.,
             ..Default::default()
         };
@@ -439,6 +441,13 @@ impl Graphics {
             || pass.image.as_ref().is_some_and(|im| {
                 im.pixels.len() != im.sampler.width as usize * im.sampler.height as usize
                     || im.pixels.len() > 512 * 512
+            })
+            || pass.trailing_clears.iter().any(|r| {
+                let [x, y, w, h] = r.area;
+                w == 0
+                    || h == 0
+                    || x.saturating_add(w) > WIDTH as u32
+                    || y.saturating_add(h) > HEIGHT as u32
             })
             || pass.batches.iter().any(|b| {
                 b.pipeline.material >= self.shaders.len()
@@ -532,6 +541,21 @@ impl Graphics {
             for batch in &pass.batches {
                 (a.bind_pipeline)(cmd, 0, self.pipelines[&batch.pipeline]);
                 (a.draw)(cmd, batch.count, 1, batch.first, 0);
+            }
+            // SAFETY: validated native rectangles scale within this pass.
+            // Both descriptors live until the Vulkan call returns.
+            for r in &pass.trailing_clears {
+                let color = ClearAttachment {
+                    aspect: 1,
+                    attachment: 0,
+                    color: r.color,
+                };
+                let rect = ClearRect {
+                    area: r.area.map(|n| n * frame.scale as u32),
+                    layer: 0,
+                    layers: 1,
+                };
+                (a.clear_rects)(cmd, 1, &color, 1, &rect);
             }
             (a.end_pass)(cmd);
             let barrier = Barrier {

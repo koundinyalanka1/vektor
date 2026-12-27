@@ -57,7 +57,7 @@ jobs:
           target/package-dusk --orbit
           export VEKTOR_PIXEL_COMPARE=1
           export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
-          timeout 120s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan -- --ignored --nocapture
+          timeout 120s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
       - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
@@ -128,7 +128,7 @@ jobs:
           retention-days: 14
   dusk:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
@@ -250,6 +250,16 @@ jobs:
               exit 1
             fi
           done
+      - name: Validate stock NXDK Triangle and Mesh through RetroArch Vulkan
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends imagemagick retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cargo build --release --locked -p vektor-libretro
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export VEKTOR_PIXEL_COMPARE=1
+          export VEKTOR_NXDK_SAMPLES="$PWD/target"
+          timeout 180s xvfb-run -a cargo test --locked -p vektor-libretro --test vulkan pbkit_delayed -- --ignored --nocapture
   cpu-recordings:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -340,4 +350,4 @@ jobs:
           export VEKTOR_REQUIRE_CACHE=1
           export VEKTOR_PIXEL_COMPARE=1
           export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
-          timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan -- --ignored --nocapture
+          timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture

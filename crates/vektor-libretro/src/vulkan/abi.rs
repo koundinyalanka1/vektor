@@ -161,6 +161,7 @@ api! {
     create_graphics:c"vkCreateGraphicsPipelines"(usize,u64,u32,*const GraphicsInfo,Allocator,*mut u64)->Status,
     destroy_graphics:c"vkDestroyPipeline"(usize,u64,Allocator),
     begin_pass:c"vkCmdBeginRenderPass"(usize,*const RenderBegin,u32),
+    clear_rects:c"vkCmdClearAttachments"(usize,u32,*const ClearAttachment,u32,*const ClearRect),
     end_pass:c"vkCmdEndRenderPass"(usize),
     bind_vertex:c"vkCmdBindVertexBuffers"(usize,u32,u32,*const u64,*const u64),
     bind_sets:c"vkCmdBindDescriptorSets"(usize,u32,u64,u32,u32,*const u64,u32,*const u32),
@@ -205,6 +206,18 @@ pub struct Binding {
     pub count: u32,
     pub stages: u32,
     pub samplers: usize,
+}
+#[repr(C)]
+pub struct ClearAttachment {
+    pub aspect: u32,
+    pub attachment: u32,
+    pub color: [f32; 4],
+}
+#[repr(C)]
+pub struct ClearRect {
+    pub area: [u32; 4],
+    pub layer: u32,
+    pub layers: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

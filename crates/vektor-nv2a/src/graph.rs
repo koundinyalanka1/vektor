@@ -316,8 +316,19 @@ impl Kelvin {
             0x1d90 => self.clear_color = value,
             0x1d94 => {
                 let target = Target::new(self, mem, value & 3 != 0)?;
+                let color_only = if self.shaders.replay && value == 0xf0 {
+                    self.shaders.capture.take().and_then(|mut c| {
+                        c.color_clear(self, &target, mem)?;
+                        Some(c)
+                    })
+                } else {
+                    None
+                };
                 target.clear(self, mem, value, pixels)?;
-                if self.shaders.replay {
+                if let Some(mut c) = color_only {
+                    c.snapshot(mem);
+                    self.shaders.capture = Some(c);
+                } else if self.shaders.replay {
                     self.shaders.capture = super::replay::Capture::clear(self, &target, mem, value);
                 }
             }
