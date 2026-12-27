@@ -64,6 +64,19 @@ pub trait Bus {
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()>;
     fn write_bytes(&mut self, va: u32, bytes: &[u8]) -> GuestResult<()>;
+    /// Check write permission without performing a read or touching MMIO.
+    fn validate_write(&self, va: u32, len: usize) -> GuestResult<()>;
+    fn masked_store(&mut self, base: u32, bytes: [u8; 8], mask: [u8; 8]) -> GuestResult<()> {
+        let selected = (0..8).filter(|&i| mask[i] & 128 != 0);
+        for i in selected.clone() {
+            self.validate_write(base.wrapping_add(i as u32), 1)?;
+        }
+        for i in selected {
+            self.write_bytes(base.wrapping_add(i as u32), &bytes[i..i + 1])?;
+        }
+        Ok(())
+    }
+
     fn read32(&mut self, va: u32) -> GuestResult<u32>;
     fn write32(&mut self, va: u32, value: u32) -> GuestResult<()>;
 }

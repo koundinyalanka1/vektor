@@ -186,6 +186,7 @@ impl MicroOp {
         matches!(
             self.op,
             Op::Call
+                | Op::Numeric(NumericOp::Mmx { opcode: 0xf7, .. })
                 | Op::String { .. }
                 | Op::Loop(_)
                 | Op::Integer(IntOp::PushFlags | IntOp::PushAll)
@@ -592,6 +593,14 @@ mod tests {
             self.1 += 1;
             Ok(())
         }
+        fn validate_write(&self, va: u32, len: usize) -> GuestResult<()> {
+            self.0
+                .get(va as usize..)
+                .filter(|data| data.len() >= len)
+                .map(|_| ())
+                .ok_or(Fault::Write(va))
+        }
+
         fn read32(&mut self, va: u32) -> GuestResult<u32> {
             let mut value = [0; 4];
             self.read_bytes(va, &mut value)?;

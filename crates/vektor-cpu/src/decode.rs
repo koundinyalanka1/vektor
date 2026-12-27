@@ -390,32 +390,13 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         0x0f => {
             let second = r.byte()?;
             match second {
-                0x10
-                | 0x11
-                | 0x2a
-                | 0x2c
-                | 0x2d
-                | 0x51
-                | 0x58
-                | 0x59
-                | 0x5c..=0x5f
-                | 0x14
-                | 0x15
-                | 0x28
-                | 0x29
-                | 0x2e
-                | 0x2f
-                | 0x50
-                | 0x54..=0x57
-                | 0xc2
-                | 0xc6
-                | 0xae
+                0x10..=0x18 | 0x28..=0x2f | 0x50..=0x59 | 0x5c..=0x5f | 0xc2 | 0xc6 | 0xae
                     if width == Dword =>
                 {
                     if repeat
                         && !matches!(
                             second,
-                            0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x51 | 0x58 | 0x59 | 0x5c
+                            0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x51..=0x53 | 0x58 | 0x59 | 0x5c
                                 ..=0x5f | 0xc2
                         )
                     {
@@ -439,35 +420,42 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 0x31 => Op::Integer(IntOp::Timestamp),
                 0xa2 => Op::Integer(IntOp::CpuId),
                 0x77 if width == Dword => Op::Numeric(NumericOp::Emms),
-                0x6e
-                | 0x6f
+                0x60..=0x6b
+                | 0x6e..=0x76
                 | 0x7e
                 | 0x7f
-                | 0x74..=0x76
-                | 0x64..=0x66
-                | 0xdb
-                | 0xdf
-                | 0xeb
-                | 0xef
+                | 0xc4
+                | 0xc5
+                | 0xd1..=0xd3
                 | 0xd5
-                | 0xe5
+                | 0xd7..=0xdf
+                | 0xe0..=0xe5
+                | 0xe7..=0xef
+                | 0xf1..=0xf3
+                | 0xf5..=0xfa
                 | 0xfc..=0xfe
-                | 0xf8..=0xfa
-                | 0xec
-                | 0xed
-                | 0xdc
-                | 0xdd
-                | 0xe8
-                | 0xe9
-                | 0xd8
-                | 0xd9
                     if width == Dword =>
                 {
                     let (reg, rm) = r.modrm()?;
+                    if matches!(second, 0x71..=0x73)
+                        && (!matches!(reg, 2 | 4 | 6) || second == 0x73 && reg == 4)
+                        || matches!(second, 0x71..=0x73 | 0xc5 | 0xd7 | 0xf7)
+                            && !matches!(rm, Reg(_))
+                        || second == 0xe7 && !matches!(rm, Mem(_))
+                    {
+                        return Err(bad);
+                    }
+                    let imm = if matches!(second, 0x70..=0x73 | 0xc4 | 0xc5) {
+                        r.byte()?
+                    } else {
+                        0
+                    };
                     src = rm;
                     Op::Numeric(NumericOp::Mmx {
                         opcode: second,
                         reg,
+                        imm,
+                        fs: r.fs,
                     })
                 }
                 0xa3 | 0xab | 0xb3 | 0xbb => {

@@ -312,6 +312,10 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         }
         self.memory.copy_to_guest(va, data)
     }
+    fn validate_write(&self, va: u32, len: usize) -> GuestResult<()> {
+        self.memory.validate(va, len, true)
+    }
+
     fn read32(&mut self, va: u32) -> GuestResult<u32> {
         if let Some(d) = device(va) {
             return self.devices.read(d, va);

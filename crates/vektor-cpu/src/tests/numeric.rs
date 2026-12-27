@@ -155,7 +155,7 @@ fn mxcsr_conversion_rounds_or_truncates() {
     cpu.run(&mut bus, &mut cache, 4).unwrap();
     assert_eq!(cpu.gpr[EAX] as i32, -4);
     assert_eq!(cpu.gpr[ECX] as i32, -3);
-    assert_eq!(bus.read32(260), Ok(0x3f80));
+    assert_eq!(bus.read32(260), Ok(0x3fa0));
 }
 
 #[test]
@@ -276,4 +276,150 @@ fn x87_masked_zero_divisor_sets_status_and_unmasked_stops_before_pop() {
             assert_eq!(cpu.numeric.st(1), Some(1.));
         }
     }
+}
+
+#[test]
+fn mmx_byte_masks_shuffle_insert_and_extract() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x0f, 0x6f, 0x03, // movq mm0,[ebx]
+        0x0f, 0x70, 0xc8, 0x1b, // pshufw mm1,mm0, reverse
+        0x0f, 0xc4, 0xca, 0x06, // pinsrw mm1,edx,2
+        0x0f, 0xc5, 0xc1, 0x02, // pextrw eax,mm1,2
+        0x0f, 0xd7, 0xc9, // pmovmskb ecx,mm1
+        0x0f, 0xe7, 0x4b, 8, // movntq [ebx+8],mm1
+        0x0f, 0xf7, 0xc1, // maskmovq mm0,mm1
+    ]);
+    cpu.gpr[2] = 0xabcd;
+    cpu.gpr[7] = 304;
+    let data = [1, 2, 3, 4, 5, 6, 0x80, 8];
+    bus.write_bytes(256, &data).unwrap();
+    cpu.run(&mut bus, &mut cache, 7).unwrap();
+    assert_eq!(cpu.gpr[EAX], 0xabcd);
+    assert_eq!(cpu.gpr[ECX], 0b00110001);
+    assert_eq!(bus.0[264..272], [0x80, 8, 5, 6, 0xcd, 0xab, 1, 2]);
+    assert_eq!(bus.0[304..312], [1, 0, 0, 0, 5, 6, 0, 0]);
+}
+#[test]
+fn mmx_shift_counts_are_not_reduced_modulo_lane_width() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x0f, 0x6f, 0x03, 0x0f, 0x71, 0xe0, 0xff, // psraw mm0,255
+        0x0f, 0x7f, 0x43, 16, 0x0f, 0x6f, 0x03, 0x0f, 0xd3, 0x43,
+        8, // psrlq with full qword count
+        0x0f, 0x7f, 0x43, 24, 0x0f, 0x6f, 0x03, 0x0f, 0x73, 0xf0, 63, 0x0f, 0x7f, 0x43, 32,
+    ]);
+    bus.write_bytes(256, &0x800000017fffffff_u64.to_le_bytes())
+        .unwrap();
+    bus.write_bytes(264, &(1u64 << 32).to_le_bytes()).unwrap();
+    cpu.run(&mut bus, &mut cache, 9).unwrap();
+    assert_eq!(bus.0[272..280], 0xffff00000000ffffu64.to_le_bytes());
+    assert_eq!(bus.0[280..288], [0; 8]);
+    assert_eq!(bus.0[288..296], (1u64 << 63).to_le_bytes());
+}
+#[test]
+fn mmx_pack_unpack_multiply_add_and_sad() {
+    let run = |op: u8, a: u64, b: u64| {
+        let (mut cpu, mut bus, mut cache) =
+            program(&[0x0f, 0x6f, 0x03, 0x0f, op, 0x43, 8, 0x0f, 0x7f, 0x43, 16]);
+        bus.write_bytes(256, &a.to_le_bytes()).unwrap();
+        bus.write_bytes(264, &b.to_le_bytes()).unwrap();
+        cpu.run(&mut bus, &mut cache, 3).unwrap();
+        u64::from_le_bytes(bus.0[272..280].try_into().unwrap())
+    };
+    let a = 0x8000800080008000;
+    assert_eq!(run(0xf5, a, a), 0x8000000080000000);
+    assert_eq!(run(0x63, 0xff00007f0100ffff, 0), 0x807f7fff);
+    assert_eq!(run(0x67, 0xff00007f0100ffff, 0), 0x007fff00);
+    assert_eq!(run(0x6b, 0x10000ffff0000, 0), 0x7fff8000);
+    assert_eq!(run(0x60, 0x04030201, 0x08070605), 0x0804070306020501);
+    assert_eq!(run(0x6a, 1 << 32, 2 << 32), 0x0000000200000001);
+    assert_eq!(run(0xf6, 0, u64::MAX), 2040);
+    assert_eq!(run(0xe3, 0, u64::MAX), a);
+    assert_eq!(run(0xe4, a, a), 0x4000400040004000);
+    assert_eq!(run(0xda, 0xff0001, 0x0102ff), 0x010001);
+    assert_eq!(run(0xee, a, 0), 0);
+}
+#[test]
+fn mmx_masked_page_edge_and_low_unpack_touch_only_selected_bytes() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x0f, 0x6f, 0x03, 0x0f, 0x6f, 0x4b, 8, 0x0f, 0xf7, 0xc1, 0x0f, 0x60,
+        0x07, // punpcklbw mm0,[edi] (m32)
+    ]);
+    cpu.gpr[7] = 508;
+    bus.write_bytes(256, &[9; 8]).unwrap();
+    bus.write_bytes(264, &[128; 8]).unwrap();
+    assert_eq!(cpu.run(&mut bus, &mut cache, 3), Err(Fault::Write(512)));
+    assert_eq!(bus.0[508..], [0; 4]);
+    cpu.eip = 3;
+    bus.write_bytes(268, &[0; 4]).unwrap();
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!(bus.0[508..], [9; 4]);
+}
+
+#[test]
+fn sse_move_halves_prefetch_and_streaming_store() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x0f, 0x12, 0xc1, // movhlps
+        0x0f, 0x16, 0xc8, // movlhps
+        0x0f, 0x13, 0x03, 0x0f, 0x17, 0x43, 8, 0x0f, 0x2b, 0x4b, 16, 0x0f, 0x12, 0x53, 8, 0x0f,
+        0x16, 0x53, 16, 0x0f, 0x18, 0x08, // prefetch an unmapped address
+    ]);
+    cpu.gpr[EAX] = 0xc0000000;
+    cpu.numeric.xmm[0] = [1, 2, 3, 4];
+    cpu.numeric.xmm[1] = [5, 6, 7, 8];
+    cpu.run(&mut bus, &mut cache, 8).unwrap();
+    assert_eq!(cpu.numeric.xmm[0], [7, 8, 3, 4]);
+    assert_eq!(cpu.numeric.xmm[1], [5, 6, 7, 8]);
+    assert_eq!(cpu.numeric.xmm[2], [3, 4, 5, 6]);
+    assert_eq!(bus.read32(256), Ok(7));
+    assert_eq!(bus.read32(284), Ok(8));
+}
+#[test]
+fn sse_sticky_status_and_directed_rounding() {
+    for (rc, expected) in [0x3f800000, 0x3f800000, 0x3f800001, 0x3f800000]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut cpu, mut bus, mut cache) =
+            program(&[0xf3, 0x0f, 0x58, 0xc1, 0xf3, 0x0f, 0x2a, 0xd0]);
+        cpu.numeric.mxcsr |= (rc as u32) << 13;
+        cpu.numeric.xmm[0] = [1f32.to_bits(), 7, 8, 9];
+        cpu.numeric.xmm[1] = [0x33800000; 4];
+        cpu.gpr[EAX] = 16777217;
+        cpu.run(&mut bus, &mut cache, 2).unwrap();
+        assert_eq!(cpu.numeric.xmm[0], [expected, 7, 8, 9]);
+        assert_eq!(cpu.numeric.xmm[2][0], expected + 0xc000000);
+        assert_eq!(cpu.numeric.mxcsr & 63, 32);
+    }
+    let (mut cpu, mut bus, mut cache) = program(&[0x0f, 0x5e, 0xc1]);
+    cpu.numeric.mxcsr |= 0x8000;
+    cpu.numeric.xmm[0] = [0x00800000, 1f32.to_bits(), 0, 0x7f7fffff];
+    cpu.numeric.xmm[1] = [2f32.to_bits(), 0, 0, 0.5f32.to_bits()];
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.numeric.xmm[0], [0, 0x7f800000, 0xffc00000, 0x7f800000]);
+    assert_eq!(cpu.numeric.mxcsr & 63, 0x3d);
+}
+#[test]
+fn sse_trapping_lane_prevents_all_writes() {
+    let (mut cpu, mut bus, mut cache) = program(&[0x0f, 0x5e, 0xc1]);
+    cpu.numeric.mxcsr &= !(1 << 9);
+    cpu.numeric.xmm[0] = [1f32.to_bits(); 4];
+    cpu.numeric.xmm[1] = [2f32.to_bits(), 0, 0, 0];
+    let saved = cpu.numeric.xmm;
+    assert!(cpu.run(&mut bus, &mut cache, 1).is_err());
+    assert_eq!(cpu.eip, 0);
+    assert_eq!(cpu.numeric.xmm, saved);
+    assert_eq!(cpu.numeric.mxcsr & 63, 4);
+}
+#[test]
+fn sse_reciprocal_estimate_and_special_values() {
+    let (mut cpu, mut bus, mut cache) = program(&[0x0f, 0x52, 0xc1, 0x0f, 0x53, 0xd1]);
+    cpu.numeric.xmm[1] = [3f32.to_bits(), 0x80000000, 1, (-4f32).to_bits()];
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    let a = cpu.numeric.xmm[0];
+    let b = cpu.numeric.xmm[2];
+    assert!((f32::from_bits(a[0]) * 3f32.sqrt() - 1.).abs() < 0.000367);
+    assert!((f32::from_bits(b[0]) * 3. - 1.).abs() < 0.000367);
+    assert_eq!(a[1..], [0xff800000, 0x7f800000, 0xffc00000]);
+    assert_eq!(b[1..], [0xff800000, 0x7f800000, (-0.25f32).to_bits()]);
+    assert_eq!(cpu.numeric.mxcsr, 0x1f80);
 }

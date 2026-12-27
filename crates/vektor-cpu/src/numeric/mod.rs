@@ -20,6 +20,8 @@ pub(super) enum NumericOp {
     Mmx {
         opcode: u8,
         reg: u8,
+        imm: u8,
+        fs: bool,
     },
     Emms,
     Sse {
@@ -93,9 +95,6 @@ fn rounded(x: f64, mode: u32) -> f64 {
         _ => x.trunc(),
     }
 }
-fn to_integer(x: f64, bits: u32, mode: u32) -> i64 {
-    Extended::from_f64(x).integer(bits, mode)
-}
 
 impl X86Cpu {
     fn invalid_numeric(&self, opcode: u8) -> Fault {
@@ -113,7 +112,12 @@ impl X86Cpu {
     ) -> GuestResult<()> {
         match op {
             NumericOp::X87 { opcode, reg } => self.x87(opcode, reg, rm, bus, fast),
-            NumericOp::Mmx { opcode, reg } => self.mmx(opcode, reg as usize, rm, bus),
+            NumericOp::Mmx {
+                opcode,
+                reg,
+                imm,
+                fs,
+            } => self.mmx(opcode, reg as usize, rm, imm, fs, bus),
             NumericOp::Emms => {
                 self.numeric.valid = 0;
                 self.numeric.mmx = false;
