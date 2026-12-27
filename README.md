@@ -6,7 +6,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. Basic x87 arithmetic uses an integer implementation of extended precision. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU runs vertex programs and supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. Save states work in the CLI and Libretro. MCPX voice programming, CPU interrupt delivery, complete programmable shaders and hardware acceleration remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. Basic x87 arithmetic uses an integer implementation of extended precision. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Guest audio supports AC’97 PCM and an initial MCPX PCM/ADPCM buffer voice path. The software GPU runs vertex programs and supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. Save states work in the CLI and Libretro. MCPX command processing, CPU interrupt delivery, complete programmable shaders and hardware acceleration remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 
@@ -63,10 +63,11 @@ Use `--profile-csv frames.csv` for per-frame wall times, interpreter and kernel 
 
 ### Test guest audio
 
-The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz.
+The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz. The second probe programs a looping stereo ADPCM voice in guest RAM, reads its playback cursor and pauses after 22 ms.
 
 ```sh
 cargo run --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5 --audio-output target/check.wav
+cargo run --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
 ```
 
 ### Homebrew and saves

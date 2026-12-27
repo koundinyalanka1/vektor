@@ -95,3 +95,24 @@ fn mixed_numeric_guest_writes_scanout_through_the_kernel_alias() {
     assert_eq!(core.state(), State::Halted);
     assert_eq!(&core.video()[..4], &[8, 8, 0, 1]);
 }
+
+#[test]
+fn guest_mcpx_adpcm_loop_cursor_pause_and_restore() {
+    let mut core = XboxCore::boot(Some(&probe::voice_xbe()), RamSize::Retail).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(&core.audio()[..6], &[1024, -2048, 1024, -2049, 1025, -2049]);
+    assert_eq!(&core.audio()[256..258], &[-4096, 8192]);
+    assert_eq!(&core.audio()[512..514], &[1024, -2048]);
+    assert_eq!(core.ram()[0x11458], 16);
+    let state = core.save_state().unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.state(), State::Halted);
+    assert_eq!(core.ram()[0x230000], 16);
+    assert_eq!(core.ram()[0x11456] & 4, 4);
+    let second = core.audio().to_vec();
+    assert!(second[..512].iter().all(|x| *x != 0));
+    assert!(second[512..].iter().all(|x| *x == 0));
+    core.load_state(&state).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(second, core.audio());
+}

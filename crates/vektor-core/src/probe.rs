@@ -111,3 +111,49 @@ pub fn audio_xbe() -> Vec<u8> {
     put(&mut file, 0x1900 + 399 * 4, 0x0800_f800);
     file
 }
+
+/// The guest sets up an MCPX buffer voice, waits for DMA, samples the
+/// playback cursor and pauses the voice. Test impulses only, no media files.
+pub fn voice_xbe() -> Vec<u8> {
+    let mut file = xbe();
+    put(&mut file, 0x1808, 0x80000063);
+    let mut code = Vec::new();
+    for (reg, value) in [
+        (0x202c, 0x11400u32),
+        (0x2030, 0x11500),
+        (0x2054, 0),
+        (0x2000, 1),
+    ] {
+        code.extend([0xc7, 5]);
+        code.extend((0xfe800000u32 + reg).to_le_bytes());
+        code.extend(value.to_le_bytes());
+    }
+    code.extend([
+        0x68, 0x20, 0x15, 1, 0, 0x6a, 0, 0x6a, 0, 0xff, 0x15, 8, 0x18, 1, 0, // sleep 22 ms
+        0xa1, 0x58, 0x14, 1, 0, 0xa3, 0, 0, 0x23, 0x80, // save offset
+        0x81, 0x0d, 0x54, 0x14, 1, 0x80, 0, 0, 4, 0, // pause via kernel alias
+        0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0,
+    ]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    for (off, value) in [
+        (0x1400, 1 << 5),     // front bins
+        (0x1404, 0x9a000000), // stereo looping ADPCM
+        (0x1420, 0x900),      // byte address in the first scatter page
+        (0x1454, 0x50200000), // active, amplitude sustain
+        (0x1458, 0xff000000),
+        (0x145c, 127),
+        (0x147c, 0xf000ffff), // -1 octave, list terminator
+        (0x1500, 0x11000),
+    ] {
+        put(&mut file, off, value);
+    }
+    file[0x1520..0x1528].copy_from_slice(&(-220000i64).to_le_bytes());
+    for (i, pair) in [[1024i16, -2048], [-4096, 8192]].into_iter().enumerate() {
+        for (side, value) in pair.into_iter().enumerate() {
+            let head = 0x1900 + 72 * i + side * 4;
+            file[head..head + 2].copy_from_slice(&value.to_le_bytes());
+            file[head + 8] = if side == 0 { 0x11 } else { 0x99 };
+        }
+    }
+    file
+}

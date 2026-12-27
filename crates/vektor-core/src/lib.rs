@@ -36,6 +36,7 @@ struct Devices {
     gpu: Nv2aState,
     mixer: Mixer,
     aci: Aci,
+    apu: vektor_apu::voice::Apu,
     xid: [[u8; 20]; 4],
     usb: ohci::Ohci,
 }
@@ -57,6 +58,7 @@ impl Mmio for Devices {
     }
     fn read(&mut self, d: Device, va: u32) -> GuestResult<u32> {
         match d {
+            Device::Apu => self.apu.read(va),
             Device::Nv2a => self.gpu.read(va),
             Device::Ohci => self.usb.read(va),
             Device::Aci => {
@@ -64,15 +66,14 @@ impl Mmio for Devices {
                 self.aci.read(va, &mut bytes)?;
                 Ok(u32::from_le_bytes(bytes))
             }
-            _ => Err(Fault::Mmio(va)),
         }
     }
     fn write(&mut self, d: Device, va: u32, value: u32) -> GuestResult<()> {
         match d {
+            Device::Apu => self.apu.write(va, value),
             Device::Nv2a => self.gpu.write(va, value),
             Device::Ohci => self.usb.write(va, value),
             Device::Aci => self.aci.write(va, &value.to_le_bytes()),
-            _ => Err(Fault::Mmio(va)),
         }
     }
 }
@@ -336,7 +337,7 @@ impl XboxCore {
         self.devices
             .usb
             .advance(end, &mut self.memory, &self.devices.xid);
-        self.service_audio(end);
+        self.service_audio(end)?;
         self.service_gpu(profile.as_deref_mut())?;
         let started = profile.as_ref().map(|_| Instant::now());
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
@@ -358,22 +359,25 @@ impl XboxCore {
     }
     // MCPX works in quanta of 32 stereo frames. Derive deadlines from the
     // absolute sample index so rounding never accumulates across video frames.
-    fn service_audio(&mut self, now: u64) -> Option<u64> {
-        const QUANTUM: usize = 32;
+    fn service_audio(&mut self, now: u64) -> GuestResult<Option<u64>> {
+        use vektor_apu::voice::QUANTUM;
         while self.audio_position < AUDIO_FRAMES {
             let next = self.audio_position + QUANTUM;
             let samples = u128::from(self.frame) * AUDIO_FRAMES as u128 + next as u128;
             let deadline = (samples * u128::from(CPU_HZ) / AUDIO_HZ as u128) as u64;
             if now < deadline {
-                return self.devices.aci.running().then_some(deadline);
+                return Ok(
+                    (self.devices.aci.running() || self.devices.apu.running()).then_some(deadline)
+                );
             }
-            self.devices.aci.mix(
-                self.memory.ram(),
-                &mut self.audio[2 * self.audio_position..2 * next],
-            );
+            let out = &mut self.audio[2 * self.audio_position..2 * next];
+            for &(pa, value) in self.devices.apu.mix(self.memory.ram(), out)? {
+                self.memory.write_phys(pa, &value.to_le_bytes())?;
+            }
+            self.devices.aci.mix(self.memory.ram(), out);
             self.audio_position = next;
         }
-        None
+        Ok(None)
     }
     fn service_gpu(&mut self, profile: Option<&mut FrameProfile>) -> GuestResult<()> {
         let started = profile.as_ref().map(|_| Instant::now());
@@ -394,7 +398,7 @@ impl XboxCore {
                 .usb
                 .advance(now, &mut self.memory, &self.devices.xid);
             let usb = self.devices.usb.deadline().unwrap_or(end);
-            let sound = self.service_audio(now).unwrap_or(end);
+            let sound = self.service_audio(now)?.unwrap_or(end);
             let next = self
                 .kernel
                 .scheduler

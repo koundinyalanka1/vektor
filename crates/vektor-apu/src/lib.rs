@@ -1,7 +1,8 @@
-//! Deterministic mono/stereo PCM and Xbox ADPCM mixer. Guest MCPX register programming is pending.
+//! Deterministic mono/stereo PCM and Xbox ADPCM mixer. Guest voice tables and AC’97 output.
 #![forbid(unsafe_code)]
 pub mod aci;
 mod adpcm;
+pub mod voice;
 
 use std::ops::Range;
 use vektor_common::{AUDIO_FRAMES, AUDIO_HZ};

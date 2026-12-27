@@ -49,6 +49,7 @@ jobs:
       - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5
+      - run: cargo +stable run --locked --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-prism target/prism.xiso
       - name: Render, time and verify a complete Prism loop
         run: cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 181 --profile --expect-video 8c2ddd779d23f6fd
