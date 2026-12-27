@@ -305,7 +305,7 @@ impl Graphics {
         }
         Ok(())
     }
-    fn pipeline(&self, d: usize, a: &Api, state: Pipeline) -> Result<u64> {
+    fn pipeline(&self, d: usize, a: &Api, cache: u64, state: Pipeline) -> Result<u64> {
         let stage = |index: usize, stage| ShaderStage {
             stage,
             module: self.shaders[state.material][index],
@@ -381,7 +381,7 @@ impl Graphics {
         let mut handle = 0;
         // SAFETY: the two stages use this descriptor layout and vertex stride.
         // All pipeline state arrays are local through the creation call.
-        check(unsafe { (a.create_graphics)(d, 0, 1, &info, null(), &mut handle) })?;
+        check(unsafe { (a.create_graphics)(d, cache, 1, &info, null(), &mut handle) })?;
         Ok(handle)
     }
 
@@ -391,6 +391,7 @@ impl Graphics {
         v: &Interface,
         a: &Api,
         pass: &RenderPass,
+        cache: u64,
     ) -> Result<()> {
         let cmd = frame.cmd;
         let bytes = std::mem::size_of_val(pass.vertices.as_slice());
@@ -412,7 +413,7 @@ impl Graphics {
         }
         for b in &pass.batches {
             if !self.pipelines.contains_key(&b.pipeline) {
-                let pipeline = self.pipeline(v.device, a, b.pipeline)?;
+                let pipeline = self.pipeline(v.device, a, cache, b.pipeline)?;
                 self.pipelines.insert(b.pipeline, pipeline);
             }
         }

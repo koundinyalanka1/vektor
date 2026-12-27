@@ -100,7 +100,7 @@ The first launch needs no content. Use **Start Core** in the RetroArch menu to o
 
 **vulkan-draw** additionally submits eligible Prism and Orbit frames as Vulkan triangles with depth, blending, guest vertex programs and stage-zero textures. This experimental comparison mode keeps the CPU-rendered guest surfaces coherent. It duplicates rasterization work and does not yet accelerate emulation. Unsupported frames use Vulkan transfer scanout.
 
-The optional `--shader-cache DIR` switch translates shaders used by actual draws and caches Vulkan SPIR-V modules under `DIR/vektor/spirv-v1`. The RetroArch option uses the frontend save root. It defaults to disabled. The CLI reports compilation, memory reuse, disk hits, errors and deferred requests. This prepares shader modules while the scalar renderer draws the frame. Driver-specific pipeline caching is still in progress.
+The optional `--shader-cache DIR` switch translates shaders used by actual draws and caches Vulkan SPIR-V modules under `DIR/vektor/spirv-v1`. The RetroArch option uses the frontend save root. It defaults to disabled. The CLI reports compilation, memory reuse, disk hits, errors and deferred requests. This prepares shader modules while the scalar renderer draws the frame. In **vulkan-draw** the option also saves [device-specific pipeline data](docs/vulkan.md#native-pipeline-cache) on shutdown. Use a trusted local save directory.
 
 ![Vektor running the RetroPad monitor in RetroArch](docs/monitor.png)
 

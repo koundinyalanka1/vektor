@@ -1,6 +1,7 @@
 //! Libretro Vulkan interface v5. The frontend submits our command buffer
 //! before its own draw. One upload buffer and image per frontend sync index.
 mod abi;
+mod cache;
 mod graphics;
 use self::abi::*;
 use super::{Frontend, HEIGHT, Video, WIDTH, guard};
@@ -68,7 +69,7 @@ extern "C" fn reset() {
             }
         };
         match result {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
                 if f.draw && !renderer.can_draw {
                     f.draw = false;
                     if let Some(session) = &mut f.session {
@@ -78,6 +79,16 @@ extern "C" fn reset() {
                         2,
                         "Vulkan render target formats unavailable, using transfer scanout",
                     );
+                }
+                if let Some(path) = f.pipeline_root.as_deref().filter(|_| f.draw) {
+                    renderer.cache = cache::Cache::open(path, &renderer.vk, &renderer.api);
+                    match &renderer.cache {
+                        Some(cache) if cache.restored => {
+                            f.message(1, "Vulkan pipeline cache restored")
+                        }
+                        Some(_) => f.message(1, "Vulkan pipeline cache cold"),
+                        None => f.message(2, "Vulkan pipeline cache unavailable"),
+                    }
                 }
                 f.vulkan = Some(renderer);
                 f.message(1, "Vulkan v5 context ready");
@@ -93,7 +104,9 @@ extern "C" fn destroy() {
 impl Frontend {
     pub(super) fn release_vulkan(&mut self) {
         if let Some(v) = self.vulkan.take() {
-            v.shutdown();
+            if !v.shutdown() {
+                self.message(2, "Vulkan pipeline cache write failed");
+            }
         }
     }
 }
@@ -298,6 +311,7 @@ impl Frame {
 pub(super) struct Renderer {
     vk: Interface,
     can_draw: bool,
+    cache: Option<cache::Cache>,
     api: Api,
     props: MemoryProperties,
     frames: BTreeMap<u32, Frame>,
@@ -330,6 +344,7 @@ impl Renderer {
         }
         Ok(Self {
             vk: v,
+            cache: None,
             can_draw: color[1] & 0x1181 == 0x1181 && depth[1] & 0x200 != 0,
             api,
             props,
@@ -389,7 +404,13 @@ impl Renderer {
                     g
                 }
             };
-            let result = g.record(frame, v, a, scene);
+            let result = g.record(
+                frame,
+                v,
+                a,
+                scene,
+                self.cache.as_ref().map_or(0, |c| c.handle),
+            );
             frame.graphics = Some(g);
             result?;
         } else {
@@ -412,7 +433,7 @@ impl Renderer {
         }
         Ok(())
     }
-    fn shutdown(self) {
+    fn shutdown(self) -> bool {
         let v = self.vk;
         // SAFETY: called while the supplied context is still alive. Serialize
         // device idle with frontend queue submission before destroying images.
@@ -424,5 +445,6 @@ impl Renderer {
         for frame in self.frames.into_values() {
             frame.free(&v, &self.api);
         }
+        self.cache.is_none_or(|c| c.close(v.device, &self.api))
     }
 }

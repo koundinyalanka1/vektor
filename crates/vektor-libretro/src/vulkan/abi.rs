@@ -89,6 +89,7 @@ macro_rules! api {
     ($($name:ident : $symbol:literal ($($arg:ty),*) $(-> $ret:ty)?),+ $(,)?)=>{
         pub struct Api {
             pub format:unsafe extern "system" fn(usize,u32,*mut [u32;3]),
+            pub properties:unsafe extern "system" fn(usize,*mut GpuProperties),
             pub memory:unsafe extern "system" fn(usize,*mut MemoryProperties),
             $(pub $name:unsafe extern "system" fn($($arg),*) $(->$ret)?),+
         }
@@ -103,6 +104,8 @@ macro_rules! api {
                     Ok(Self{
                         format:std::mem::transmute::<Proc,unsafe extern "system" fn(usize,u32,*mut [u32;3])>(
                             instance(vk.instance,c"vkGetPhysicalDeviceFormatProperties".as_ptr()).ok_or("Vulkan format query unavailable")?),
+                        properties:std::mem::transmute::<Proc,unsafe extern "system" fn(usize,*mut GpuProperties)>(
+                            instance(vk.instance,c"vkGetPhysicalDeviceProperties".as_ptr()).ok_or("Vulkan device query unavailable")?),
                         memory:std::mem::transmute::<Proc,unsafe extern "system" fn(usize,*mut MemoryProperties)>(
                             instance(vk.instance,c"vkGetPhysicalDeviceMemoryProperties".as_ptr()).ok_or("Vulkan memory query unavailable")?),
                         $($name:std::mem::transmute::<Proc,unsafe extern "system" fn($($arg),*) $(->$ret)?>(
@@ -152,6 +155,9 @@ api! {
     destroy_sampler:c"vkDestroySampler"(usize,u64,Allocator),
     create_shader:c"vkCreateShaderModule"(usize,*const ShaderInfo,Allocator,*mut u64)->Status,
     destroy_shader:c"vkDestroyShaderModule"(usize,u64,Allocator),
+    create_cache:c"vkCreatePipelineCache"(usize,*const CacheInfo,Allocator,*mut u64)->Status,
+    destroy_cache:c"vkDestroyPipelineCache"(usize,u64,Allocator),
+    cache_data:c"vkGetPipelineCacheData"(usize,u64,*mut usize,*mut c_void)->Status,
     create_graphics:c"vkCreateGraphicsPipelines"(usize,u64,u32,*const GraphicsInfo,Allocator,*mut u64)->Status,
     destroy_graphics:c"vkDestroyPipeline"(usize,u64,Allocator),
     begin_pass:c"vkCmdBeginRenderPass"(usize,*const RenderBegin,u32),
@@ -247,4 +253,18 @@ info!(RasterInfo,23,flags:u32,depth_clamp:u32,discard:u32,polygon:u32,cull:u32,f
 info!(SampleInfo,24,flags:u32,samples:u32,shading:u32,min:f32,mask:usize,coverage:u32,one:u32);
 info!(DepthInfo,25,flags:u32,test:u32,write:u32,compare:u32,bounds:u32,stencil:u32,front:Stencil,back:Stencil,min:f32,max:f32);
 info!(BlendInfo,26,flags:u32,logic:u32,op:u32,attachments:u32,attachment:usize,constants:[f32;4]);
+// Fixed VkPhysicalDeviceProperties 1.0 prefix. Leave aligned space
+// for the unconsumed limits and sparse properties (824 bytes total on LP64).
+#[repr(C, align(8))]
+pub struct GpuProperties {
+    pub api: u32,
+    pub driver: u32,
+    pub vendor: u32,
+    pub device: u32,
+    pub kind: u32,
+    pub name: [u8; 256],
+    pub uuid: [u8; 16],
+    pub remaining: [u8; 732],
+}
+info!(CacheInfo,17,flags:u32,size:usize,data:usize);
 info!(GraphicsInfo,28,flags:u32,stages:u32,stage:usize,vertex:usize,assembly:usize,tessellation:usize,viewport:usize,raster:usize,samples:usize,depth:usize,blend:usize,dynamic:usize,layout:u64,pass:u64,subpass:u32,base:u64,index:i32);

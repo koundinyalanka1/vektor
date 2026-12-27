@@ -35,6 +35,7 @@ struct Frontend {
     hardware: bool,
     draw: bool,
     reported_draw: bool,
+    pipeline_root: Option<PathBuf>,
     vulkan: Option<vulkan::Renderer>,
 }
 static FRONTEND: LazyLock<Mutex<Frontend>> = LazyLock::new(Mutex::default);
@@ -113,11 +114,14 @@ impl Frontend {
             }
         };
         machine.set_fast_fpu(self.option_is(c"vektor_fast_fpu", c"enabled"));
+        self.pipeline_root = None;
         if self.option_is(c"vektor_shader_cache", c"enabled") {
             match save.as_deref() {
                 Some(root) => {
                     if let Err(error) = machine.set_shader_cache(Some(root)) {
                         self.message(2, &format!("SPIR-V cache disabled: {error}"));
+                    } else {
+                        self.pipeline_root = Some(root.to_path_buf());
                     }
                 }
                 None => self.message(2, "SPIR-V cache requires a save directory"),
@@ -327,7 +331,8 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             },
             Variable {
                 key: c"vektor_shader_cache".as_ptr(),
-                value: c"Cache SPIR-V shaders on disk (restart); disabled|enabled".as_ptr(),
+                value: c"Cache shaders and Vulkan pipelines on disk (restart); disabled|enabled"
+                    .as_ptr(),
             },
             Variable {
                 key: c"vektor_aspect".as_ptr(),

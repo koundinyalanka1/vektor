@@ -117,7 +117,28 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         "screenshots differ, see {}",
         home.display()
     );
-    render(&home, &content, &library, "vulkan-draw", 318);
+    let draw = |expected: &str| {
+        let image = render(&home, &content, &library, "vulkan-draw", 318);
+        let log = fs::read_to_string(home.join("vulkan-draw.log")).unwrap();
+        assert!(
+            log.contains(&format!("Vulkan pipeline cache {expected}"))
+                && !log.contains("cache write failed"),
+            "see {}",
+            home.display()
+        );
+        image
+    };
+    let cold = draw("cold");
+    assert!(cold == draw("restored"));
+    let saves = home.join("saves");
+    let file = format!("{}-{}.vpc", env::consts::OS, env::consts::ARCH);
+    let path = [saves.join("Vektor"), saves]
+        .into_iter()
+        .map(|p| p.join("vektor/vulkan-v1").join(&file))
+        .find(|p| p.exists())
+        .unwrap();
+    fs::write(path, b"truncated").unwrap();
+    assert!(cold == draw("cold"));
     if let Some(orbit) = env::var_os("VEKTOR_ORBIT") {
         let orbit = PathBuf::from(orbit).canonicalize().unwrap();
         let sub = home.join("orbit");
