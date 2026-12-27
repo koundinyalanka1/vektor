@@ -5,6 +5,11 @@ use vektor_core::{State, XboxCore, probe};
 const STOP: [u8; 8] = [0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0];
 
 fn vblank(mask: u8, delay_enable: bool) -> XboxCore {
+    // STI shadow must extend through HLT
+    vblank_with_enable(mask, delay_enable, &[0xfb, 0xf4])
+}
+
+fn vblank_with_enable(mask: u8, delay_enable: bool, enable: &[u8]) -> XboxCore {
     let mut file = probe::xbe();
     let mut code = vec![
         0xfa, // cli
@@ -16,7 +21,7 @@ fn vblank(mask: u8, delay_enable: bool) -> XboxCore {
         // Keep IF clear while waiting for the interrupt status to latch.
         code.extend([0xa1, 0, 1, 0x60, 0xfd, 0x85, 0xc0, 0x74, 0xf7]);
     }
-    code.extend([0xfb, 0xf4]); // STI shadow must extend through HLT
+    code.extend_from_slice(enable);
     code.extend(STOP);
     file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
     let handler = [
@@ -64,6 +69,23 @@ fn sti_does_not_deliver_latched_irq_before_following_hlt() {
     }
     assert_eq!(c.ram()[0x5100], 8);
     assert_eq!(c.state(), State::Halted);
+}
+#[test]
+fn popfd_delivers_latched_irq_before_the_next_load() {
+    let mut c = vblank_with_enable(
+        0xf7,
+        true,
+        &[
+            0x68, 0x02, 0x02, 0, 0, 0x9d, // PUSH 202h; POPFD sets IF with no STI shadow
+            0x8b, 0x1d, 4, 0x51, 0, 0x80, // load the handler's PCRTC status
+            0x89, 0x1d, 8, 0x51, 0, 0x80, // record what the first instruction saw
+        ],
+    );
+    for _ in 0..2 {
+        c.run_frame([Pad::default(); 4]).unwrap();
+    }
+    assert_eq!(c.state(), State::Halted);
+    assert_eq!(c.ram()[0x5108], 1);
 }
 #[test]
 fn pci_access_from_hal_and_io_instructions_shares_configuration() {

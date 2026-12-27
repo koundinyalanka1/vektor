@@ -221,7 +221,9 @@ impl MicroOp {
                 | Op::Numeric(NumericOp::Mmx { opcode: 0xf7, .. })
                 | Op::String { .. }
                 | Op::Loop(..)
-                | Op::Integer(IntOp::PushFlags | IntOp::PushAll | IntOp::Enter(_))
+                | Op::Integer(
+                    IntOp::PushFlags | IntOp::PopFlags | IntOp::PushAll | IntOp::Enter(_)
+                )
                 | Op::Import(_)
                 | Op::Push
                 | Op::Jump
@@ -466,8 +468,10 @@ impl X86Cpu {
             };
             let block = cache.blocks[slot].as_ref().unwrap();
             last = Some(slot);
+            // POPF and system instructions end their block, so debug
+            // enables, CPL and alignment checks stay fixed inside the loop.
+            let debug = self.debug_active();
             for &op in &block.ops {
-                let debug = self.debug_active();
                 let result = if debug {
                     self.debug_step(op, bus, cache.fast_fpu)
                 } else {

@@ -24,6 +24,29 @@ struct Pending {
     b: u32,
     r: u32,
 }
+impl Pending {
+    #[inline]
+    fn carry(self, previous: u32) -> bool {
+        match self.kind {
+            Kind::Inc | Kind::Dec => previous & CF != 0,
+            Kind::Sub => self.a < self.b,
+            Kind::SubBorrow => self.a <= self.b,
+            Kind::AddCarry => self.r <= self.a,
+            Kind::Add => self.r < self.a,
+            Kind::Logic => false,
+        }
+    }
+    #[inline]
+    fn overflow(self) -> bool {
+        let differing = self.a ^ self.b;
+        let signed = match self.kind {
+            Kind::Sub | Kind::SubBorrow | Kind::Dec => differing,
+            Kind::Logic => 0,
+            _ => !differing,
+        };
+        signed & (self.a ^ self.r) & self.sign != 0
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub struct LazyFlags {
     bits: u32,
@@ -57,7 +80,8 @@ impl LazyFlags {
     pub(crate) fn record(&mut self, kind: Kind, a: u32, b: u32, r: u32, width: super::Width) {
         let sign = 1 << (width.bits() - 1);
         if matches!(kind, Kind::Inc | Kind::Dec) {
-            self.materialize();
+            // INC and DEC inherit only CF. Discard every other pending bit.
+            self.bits = (self.bits & !CF) | u32::from(self.carry());
         }
         self.pending = Some(Pending {
             kind,
@@ -68,13 +92,15 @@ impl LazyFlags {
         });
     }
     pub fn materialize(&mut self) -> u32 {
-        if let Some(Pending {
-            kind,
-            a,
-            b,
-            r,
-            sign,
-        }) = self.pending.take()
+        if let Some(
+            p @ Pending {
+                kind,
+                a,
+                b,
+                r,
+                sign,
+            },
+        ) = self.pending.take()
         {
             let mut f = self.bits & !MASK;
             if r == 0 {
@@ -88,27 +114,16 @@ impl LazyFlags {
             }
             if !matches!(kind, Kind::Logic) {
                 f |= (a ^ b ^ r) & AF;
-                let overflow = match kind {
-                    Kind::Sub | Kind::SubBorrow | Kind::Dec => (a ^ b) & (a ^ r),
-                    _ => !(a ^ b) & (a ^ r),
-                };
-                if overflow & sign != 0 {
-                    f |= OF
-                }
-                f |= match kind {
-                    Kind::Inc | Kind::Dec => self.bits & CF,
-                    Kind::Sub => (a < b) as u32,
-                    Kind::SubBorrow => (a <= b) as u32,
-                    Kind::AddCarry => (r <= a) as u32,
-                    _ => (r < a) as u32,
-                };
+                f |= u32::from(p.overflow()) << 11;
+                f |= u32::from(p.carry(self.bits));
             }
             self.bits = f;
         }
         self.bits
     }
-    pub(crate) fn carry(&mut self) -> bool {
-        self.materialize() & CF != 0
+    pub(crate) fn carry(&self) -> bool {
+        self.pending
+            .map_or(self.bits & CF != 0, |p| p.carry(self.bits))
     }
     pub(crate) fn set_carry(&mut self, carry: bool) {
         self.bits = (self.materialize() & !CF) | u32::from(carry);
@@ -166,8 +181,24 @@ impl LazyFlags {
     pub(crate) fn set_direction(&mut self, neg: bool) {
         self.bits = (self.bits & !0x400) | (u32::from(neg) << 10)
     }
-    pub fn condition(&mut self, cc: u8) -> bool {
-        let f = self.materialize();
+    pub fn condition(&self, cc: u8) -> bool {
+        // A Jcc, SETcc or CMOVcc often consumes a single bit before the
+        // next arithmetic operation. Leave the pending record intact.
+        if let Some(p) = self.pending {
+            let negative = p.r & p.sign != 0;
+            let yes = match cc >> 1 {
+                0 => p.overflow(),
+                1 => p.carry(self.bits),
+                2 => p.r == 0,
+                3 => p.r == 0 || p.carry(self.bits),
+                4 => negative,
+                5 => (p.r as u8).count_ones() % 2 == 0,
+                6 => negative ^ p.overflow(),
+                _ => p.r == 0 || (negative ^ p.overflow()),
+            };
+            return yes ^ (cc & 1 != 0);
+        }
+        let f = self.bits;
         let lt = (f & SF != 0) ^ (f & OF != 0);
         let yes = match cc >> 1 {
             0 => f & OF != 0,
@@ -196,6 +227,49 @@ mod tests {
         assert!(f.condition(4) && f.condition(2));
         f.record(Kind::Logic, 1, 1, 1, crate::Width::Dword);
         assert_eq!(f.materialize() & MASK, 0);
+    }
+
+    #[test]
+    fn pending_conditions_match_full_flags_without_consuming_them() {
+        use crate::Width::{Byte, Dword, Word};
+        let mut flags = LazyFlags::default();
+        let mut seed = 0x8b31_5317u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for width in [Byte, Word, Dword] {
+            for i in 0..4096 {
+                let a = next() & width.mask();
+                let b = if i % 11 == 0 {
+                    a
+                } else {
+                    next() & width.mask()
+                };
+                let sum = a.wrapping_add(b);
+                let diff = a.wrapping_sub(b);
+                for (kind, rhs, r) in [
+                    (Kind::Add, b, sum),
+                    (Kind::Inc, 1, a.wrapping_add(1)),
+                    (Kind::AddCarry, b, sum.wrapping_add(1)),
+                    (Kind::Sub, b, diff),
+                    (Kind::Dec, 1, a.wrapping_sub(1)),
+                    (Kind::SubBorrow, b, diff.wrapping_sub(1)),
+                    (Kind::Logic, b, a & b),
+                ] {
+                    let mut full = flags;
+                    full.materialize();
+                    flags.record(kind, a, rhs, r & width.mask(), width);
+                    full.record(kind, a, rhs, r & width.mask(), width);
+                    full.materialize();
+                    for cc in 0..16 {
+                        assert_eq!(flags.condition(cc), full.condition(cc), "{kind:?} cc={cc}");
+                    }
+                    assert_eq!(flags.carry(), full.carry());
+                    assert!(flags.pending.is_some());
+                }
+            }
+        }
     }
 
     #[test]
