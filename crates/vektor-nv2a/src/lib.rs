@@ -1,11 +1,13 @@
 //! Software scanout, PCRTC, PFIFO DMA and a scalar NV097 reference renderer.
 #![forbid(unsafe_code)]
 mod dma;
+mod fragment;
 mod graph;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod pipeline_tests;
 mod raster;
+mod texture;
 use vektor_common::{Fault, GuestResult, HEIGHT, WIDTH};
 use vektor_mem::XboxMemory;
 

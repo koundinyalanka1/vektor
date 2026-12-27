@@ -211,3 +211,82 @@ fn mask_clear_inclusive_rect_and_region_limit() {
     );
     assert_eq!(mem.ram()[0xffc0..0x10000], before);
 }
+
+fn texture_pass(stream: &mut Vec<u32>, source: u32, dest: u32, mirror: bool) {
+    stream.extend([
+        method(0x184, 1),
+        2,
+        method(0x210, 1),
+        dest,
+        method(0x1b00, 6),
+        source,
+        0x0001_1221,
+        0x303,
+        1 << 30,
+        32 << 16,
+        0x0101_0000,
+        method(0x1b1c, 1),
+        0x0004_0004,
+        method(0x1e70, 1),
+        1,
+        method(0x288, 2),
+        8,
+        0x1800, // D = TEX0.rgb, G = TEX0.a
+        method(0x17fc, 1),
+        8,
+    ]);
+    for (x, y) in [(0f32, 0f32), (4., 0.), (4., 4.), (0., 4.)] {
+        let u = if mirror { 4. - x } else { x };
+        stream.extend([
+            method(0x1590, 2),
+            u.to_bits(),
+            y.to_bits(),
+            method(0x1500, 3),
+            x.to_bits(),
+            y.to_bits(),
+            0,
+        ]);
+    }
+    stream.extend([method(0x17fc, 1), 0]);
+}
+#[test]
+fn render_to_texture_cpu_store_and_in_place_feedback() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    quad(&mut stream, 0xff11_2233, 0.);
+    texture_pass(&mut stream, 0x2000, 0x4000, false);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(&mem.ram()[0x4000..0x4004], &[17, 34, 51, 255]);
+    mem.write_phys(0x4000, &[7, 6, 5, 4]).unwrap();
+    stream.clear();
+    texture_pass(&mut stream, 0x4000, 0x4000, true);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(&mem.ram()[0x4000..0x4004], &[17, 34, 51, 255]);
+    assert_eq!(&mem.ram()[0x400c..0x4010], &[7, 6, 5, 4]);
+    assert_eq!(&mem.ram()[0x4010..0x4020], &[0; 16]);
+    assert_eq!(gpu.triangles(), 6);
+}
+#[test]
+fn texture_dma_range_checked_before_color_writes() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    texture_pass(&mut stream, 0xffc0, 0x4000, false);
+    assert!(send(&mut gpu, &mut mem, &stream).is_err());
+    assert_eq!(&mem.ram()[0x4000..0x4080], &[0; 128]);
+    assert_eq!(gpu.triangles(), 0);
+}
+#[test]
+fn final_combiner_diffuse_times_constant_and_inverted_alpha() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    stream.extend([
+        method(0x1e20, 1),
+        0xff80_ff00,
+        method(0x288, 2),
+        0x0401_0000,
+        0x3400,
+    ]);
+    quad(&mut stream, 0x4040_80ff, 1.);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(&mem.ram()[0x2000..0x2004], &[0, 128, 128, 191]);
+}

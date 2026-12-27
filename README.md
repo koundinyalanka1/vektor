@@ -6,7 +6,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. MCPX voice programming, CPU interrupt delivery, programmable shaders, hardware acceleration and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. MCPX voice programming, CPU interrupt delivery, programmable shaders, hardware acceleration and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 

@@ -1,5 +1,6 @@
 //! Scalar reference rasterizer. Four subpixel bits, top-left edge ownership,
 //! integer barycentrics, linear 32-bit color and Z24S8 surfaces in unified RAM.
+use super::fragment::Fragment;
 use super::graph::{Kelvin, Plane, Vertex};
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;
@@ -163,8 +164,16 @@ impl Gradient {
         }
         self.z += step.z;
     }
-    fn shade(&self, state: &Kelvin, dst: [u8; 4]) -> [u8; 4] {
-        let src = self.color.map(|n| n as u8);
+    #[inline]
+    fn shade(
+        &self,
+        state: &Kelvin,
+        dst: [u8; 4],
+        source: Option<&Fragment>,
+        stq: [f64; 3],
+    ) -> [u8; 4] {
+        let diffuse = self.color.map(|n| n as u8);
+        let src = source.map_or(diffuse, |shader| shader.apply(diffuse, stq));
         if state.blend {
             blend(state, src, dst)
         } else {
@@ -174,6 +183,7 @@ impl Gradient {
 }
 
 pub(super) struct Target {
+    pub fragment: Option<Fragment>,
     color: Surface,
     depth: Option<Surface>,
     left: u32,
@@ -212,6 +222,7 @@ impl Target {
             None
         };
         Ok(Self {
+            fragment: None,
             color,
             depth,
             left,
@@ -271,6 +282,19 @@ impl Target {
         &self,
         state: &Kelvin,
         mem: &mut XboxMemory,
+        vertices: [Vertex; 3],
+        budget: &mut usize,
+    ) -> GuestResult<()> {
+        if self.fragment.is_some() {
+            self.draw::<true>(state, mem, vertices, budget)
+        } else {
+            self.draw::<false>(state, mem, vertices, budget)
+        }
+    }
+    fn draw<const SHADE: bool>(
+        &self,
+        state: &Kelvin,
+        mem: &mut XboxMemory,
         [a, mut b, mut c]: [Vertex; 3],
         budget: &mut usize,
     ) -> GuestResult<()> {
@@ -296,11 +320,22 @@ impl Target {
         let vertices = [a, b, c];
         let edges = Edges::new(vertices, x0, y0);
         let step = Gradient::new(vertices, edges.dx, 0, area);
+        let program = if SHADE { self.fragment.as_ref() } else { None };
+        let uv = |w: [i64; 3]| -> [f64; 3] {
+            if !SHADE {
+                return [0.; 3];
+            }
+            std::array::from_fn(|i| {
+                w[0] as f64 * a.stq[i] + w[1] as f64 * b.stq[i] + w[2] as f64 * c.stq[i]
+            })
+        };
+        let delta = uv(edges.dx);
         let mask = state.color_mask.unwrap_or(u32::MAX);
         for y in y0..y1 {
             let Some((span, weights)) = edges.span(y - y0, x1 - x0) else {
                 continue;
             };
+            let mut coord = uv(weights);
             let mut sample = Gradient::new(vertices, weights, area / 2, area);
             let range = x0 + span.start..x0 + span.end;
             if self.depth.is_none() {
@@ -308,11 +343,16 @@ impl Target {
                     mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
                 for pixel in bytes.chunks_exact_mut(4) {
                     let dst: [u8; 4] = (&*pixel).try_into().unwrap();
-                    let color = u32::from_le_bytes(sample.shade(state, dst));
+                    let color = u32::from_le_bytes(sample.shade(state, dst, program, coord));
                     pixel.copy_from_slice(
                         &((color & mask) | (u32::from_le_bytes(dst) & !mask)).to_le_bytes(),
                     );
                     sample.advance(&step, area);
+                    if SHADE {
+                        for i in 0..3 {
+                            coord[i] += delta[i];
+                        }
+                    }
                 }
             } else if let Some(depth) = self.depth {
                 for x in range {
@@ -323,10 +363,16 @@ impl Target {
                             store(mem, index, z << 8, 0xffff_ff00)?;
                         }
                         let index = self.color.at(x, y);
-                        let pixel = sample.shade(state, get(mem, index).to_le_bytes());
+                        let pixel =
+                            sample.shade(state, get(mem, index).to_le_bytes(), program, coord);
                         store(mem, index, u32::from_le_bytes(pixel), mask)?;
                     }
                     sample.advance(&step, area);
+                    if SHADE {
+                        for i in 0..3 {
+                            coord[i] += delta[i];
+                        }
+                    }
                 }
             }
         }

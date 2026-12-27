@@ -3,7 +3,9 @@
 use super::{
     Method,
     dma::{Dma, Region},
+    fragment::Fragment,
     raster::Target,
+    texture::TextureState,
 };
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;
@@ -20,6 +22,7 @@ pub(super) struct Vertex {
     pub x: i64,
     pub y: i64,
     pub z: i64,
+    pub stq: [f64; 3],
     pub color: [u8; 4], // BGRA, same byte order as the render target
 }
 #[derive(Default)]
@@ -39,6 +42,11 @@ pub(super) struct Kelvin {
     pub src: u32,
     pub dst: u32,
     pub equation: u32,
+    pub regions: [Option<Region>; 2],
+    pub texture: TextureState,
+    pub factors: [u32; 2],
+    pub final_words: Option<[u32; 2]>,
+    texcoord: Option<[f32; 4]>,
     primitive: u32,
     position: [f32; 4],
     diffuse: [u8; 4],
@@ -55,11 +63,16 @@ impl Kelvin {
     ) -> GuestResult<()> {
         let value = method.data;
         let offset = method.offset;
-        if self.primitive != 0 && !matches!(offset, 0x100 | 0x1500..=0x156c | 0x17fc) {
+        if self.primitive != 0
+            && !matches!(offset, 0x100 | 0x1500..=0x156c | 0x1590..=0x15ac | 0x17fc)
+        {
             return Err(Fault::InvalidPacket(offset.into()));
         }
         match offset {
             0x100 | 0x110 => (),
+            0x184 | 0x188 => {
+                self.regions[((offset - 0x184) / 4) as usize] = Some(dma.context(value)?)
+            }
             0x194 => self.color.region = Some(dma.context(value)?),
             0x198 => self.depth.region = Some(dma.context(value)?),
             0x200 => self.clip[0] = value,
@@ -71,6 +84,9 @@ impl Kelvin {
             }
             0x210 => self.color.offset = value,
             0x214 => self.depth.offset = value,
+            0x288 | 0x28c => {
+                self.final_words.get_or_insert([0; 2])[((offset - 0x288) / 4) as usize] = value
+            }
             0x304 => self.blend = value != 0,
             0x30c => self.depth_test = value != 0,
             0x344 => self.src = value,
@@ -85,6 +101,9 @@ impl Kelvin {
                 let index = ((offset - base) / 4) as usize;
                 self.position[index] = f32::from_bits(value);
                 if index == if four { 3 } else { 2 } {
+                    if !four {
+                        self.position[3] = 1.;
+                    }
                     self.vertex()?;
                 }
             }
@@ -100,11 +119,32 @@ impl Kelvin {
                 let [r, g, b, a] = value.to_le_bytes();
                 self.diffuse = [b, g, r, a];
             }
+            0x1590..=0x1594 | 0x15a0..=0x15ac => {
+                let st = self.texcoord.get_or_insert([0., 0., 0., 1.]);
+                if offset == 0x1590 {
+                    st[2] = 0.;
+                    st[3] = 1.;
+                }
+                st[((offset & 15) / 4) as usize] = f32::from_bits(value);
+            }
+            0x1598 => {
+                self.texcoord = Some([value as i16 as f32, (value >> 16) as i16 as f32, 0., 1.])
+            }
             0x17fc if value == 0 => self.finish(mem, pixels)?,
             0x17fc if (5..=8).contains(&value) && self.primitive == 0 => {
                 self.primitive = value;
                 self.vertices.clear();
             }
+            0x1b00 => self.texture.offset = value,
+            0x1b04 => self.texture.format = value,
+            0x1b08 => self.texture.address = value,
+            0x1b0c => self.texture.control = value,
+            0x1b10 => self.texture.pitch = value,
+            0x1b14 => self.texture.filter = value,
+            0x1b1c => self.texture.rect = value,
+            0x1b20 => self.texture.palette = value,
+            0x1e20 | 0x1e24 => self.factors[((offset - 0x1e20) / 4) as usize] = value,
+            0x1e70 => self.texture.program = value,
             0x1d8c => self.clear_depth = value,
             0x1d90 => self.clear_color = value,
             0x1d94 => Target::new(self, mem, value & 3 != 0)?.clear(self, mem, value, pixels)?,
@@ -115,7 +155,18 @@ impl Kelvin {
         Ok(())
     }
     fn vertex(&mut self) -> GuestResult<()> {
-        let [x, y, z, _] = self.position;
+        let [x, y, z, w] = self.position;
+        let [s, t, _, q] = self.texcoord.unwrap_or([0., 0., 0., 1.]);
+        if self.texture.program != 0
+            && (!w.is_finite()
+                || w <= 0.
+                || !s.is_finite()
+                || !t.is_finite()
+                || !q.is_finite()
+                || q <= 0.)
+        {
+            return Err(Fault::Unsupported("Kelvin projective coordinates"));
+        }
         if self.primitive == 0
             || self.vertices.len() >= 4096
             || !z.is_finite()
@@ -129,6 +180,11 @@ impl Kelvin {
             y: (y * 16.).round() as i64,
             z: z.clamp(0., 16777215.).round() as i64,
             color: self.diffuse,
+            stq: if self.texture.program == 0 {
+                [0., 0., 1.]
+            } else {
+                [s, t, q].map(|n| f64::from(n) / f64::from(w))
+            },
         });
         Ok(())
     }
@@ -141,7 +197,8 @@ impl Kelvin {
             8 if count % 4 == 0 => count / 2,
             _ => return Err(Fault::Unsupported("incomplete Kelvin primitive")),
         };
-        let target = Target::new(self, mem, self.depth_test)?;
+        let mut target = Target::new(self, mem, self.depth_test)?;
+        target.fragment = Fragment::compile(self, mem, pixels)?;
         if self.depth_test && !(0x200..=0x207).contains(&self.depth_func) {
             return Err(Fault::Unsupported("Kelvin depth function"));
         }
