@@ -8,6 +8,18 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 **Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest sound, full XID/OHCI, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
+## Download a test build
+
+Open a successful [GitHub Actions run on main](https://github.com/koundinyalanka1/vektor/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) while signed in. Download the artifact for your platform and `vektor-Dusk`. Extract both archives into one directory. Build artifacts expire after 14 days.
+
+On a desktop, load the `vektor_libretro` core in RetroArch and open `dusk.xiso`. For a headless check on Linux or macOS, run `chmod +x vektor` after extracting the Actions archive, then run the following command. On Windows use `.\vektor.exe`.
+
+```sh
+./vektor dusk.xiso --frames 180 --save-dir saves --expect-video 99ff346aa6b1c32f
+```
+
+The mobile downloads contain an Android shared library or an iOS static library for frontend integration. An iOS app needs a signed host build.
+
 ## Run the test guest
 
 Install Rust 1.85 or newer with Cargo and the native linker for your host. The ten crates use only Rust's standard library and each other.
