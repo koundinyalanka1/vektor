@@ -155,20 +155,26 @@ exports! {
     192=>NtCreateMutant(Stdcall,3),
     193=>NtCreateSemaphore(Stdcall,4),
     194=>NtCreateTimer(Stdcall,3),
+    196=>NtDeviceIoControlFile(Stdcall,10),
+    198=>NtFlushBuffersFile(Stdcall,2),
     199=>NtFreeVirtualMemory(Stdcall,3),
     202=>NtOpenFile(Stdcall,6),
     204=>NtProtectVirtualMemory(Stdcall,4),
     205=>NtPulseEvent(Stdcall,2),
     206=>NtQueueApcThread(Stdcall,5),
     209=>NtQueryEvent(Stdcall,2),
+    210=>NtQueryFullAttributesFile(Stdcall,2),
+    211=>NtQueryInformationFile(Stdcall,5),
     213=>NtQueryMutant(Stdcall,2),
     214=>NtQuerySemaphore(Stdcall,2),
     216=>NtQueryTimer(Stdcall,2),
+    218=>NtQueryVolumeInformationFile(Stdcall,5),
     219=>NtReadFile(Stdcall,8),
     221=>NtReleaseMutant(Stdcall,2),
     222=>NtReleaseSemaphore(Stdcall,3),
     224=>NtResumeThread(Stdcall,2),
     225=>NtSetEvent(Stdcall,2),
+    226=>NtSetInformationFile(Stdcall,5),
     229=>NtSetTimerEx(Stdcall,8),
     230=>NtSignalAndWaitForSingleObjectEx(Stdcall,5),
     233=>NtWaitForSingleObject(Stdcall,3),
@@ -570,6 +576,10 @@ impl KernelState {
                 .unwrap_or_else(|status| status),
             219 | 236 if a[1] != 0 || a[2] != 0 => {
                 self.submit_io(t, n, &a, mem).unwrap_or_else(|e| e)
+            }
+            196 => self.device_control(t, &a, mem).unwrap_or_else(|e| e),
+            198 | 210 | 211 | 218 | 226 => {
+                self.storage.information(n, &a, mem).unwrap_or_else(|e| e)
             }
             190 | 202 | 219 | 236 => {
                 let handle = if matches!(n, 190 | 202) {

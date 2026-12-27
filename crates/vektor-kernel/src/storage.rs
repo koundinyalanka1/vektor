@@ -1,4 +1,5 @@
 //! Xbox byte streams. The guest never supplies an absolute host path.
+mod information;
 mod requests;
 use super::{ACCESS, INVALID, INVALID_HANDLE, NO_MEMORY, NOT_SUPPORTED};
 use std::{
@@ -20,6 +21,7 @@ const MAX_CACHE: usize = 32 * 1024 * 1024;
 type Nt<T> = Result<T, u32>;
 
 enum Data {
+    Volume,
     Disc(Asset),
     Save,
 }
@@ -76,14 +78,28 @@ impl Storage {
             .to_ascii_lowercase()
             .replace('\\', "/");
         let path = path.strip_prefix("/??/").unwrap_or(&path);
-        let (drive, tail) = if let Some(rest) = path.strip_prefix("/device/cdrom0/") {
-            ("d", rest)
+        let (drive, tail) = if let Some(dev) = path.strip_prefix("/device/") {
+            let (name, tail) = dev
+                .strip_prefix("harddisk0/")
+                .map(|p| p.split_once('/').unwrap_or((p, "")))
+                .unwrap_or_else(|| dev.split_once('/').unwrap_or((dev, "")));
+            let drive = match (dev.starts_with("harddisk0/"), name) {
+                (false, "cdrom0") => "d",
+                (true, "partition1") => "u",
+                (true, "partition3") => "x",
+                (true, "partition4") => "y",
+                (true, "partition5") => "z",
+                _ => return Err(INVALID_NAME),
+            };
+            (drive, tail)
+        } else if let Some(drive) = path.strip_suffix(':') {
+            (drive, "")
         } else {
             path.split_once(":/").ok_or(INVALID_NAME)?
         };
         if !matches!(drive, "d" | "t" | "u" | "x" | "y" | "z")
             || tail.split('/').count() > 32
-            || !tail.split('/').all(valid_component)
+            || (!tail.is_empty() && !tail.split('/').all(valid_component))
         {
             return Err(INVALID_NAME);
         }
@@ -92,7 +108,7 @@ impl Storage {
 
     // Keep parent directories inside a frontend-selected root. Persist a whole
     // file via a new sibling and rename, so opening a file never truncates a link.
-    fn backing(&self, key: &str) -> Nt<Option<PathBuf>> {
+    fn backing(&self, key: &str, create: bool) -> Nt<Option<PathBuf>> {
         let Some(root) = &self.root else {
             return Ok(None);
         };
@@ -106,7 +122,11 @@ impl Storage {
             "z" => "Z",
             _ => return Err(DENIED),
         };
-        fs::create_dir_all(root).map_err(|_| DENIED)?;
+        if create {
+            fs::create_dir_all(root).map_err(|_| DENIED)?;
+        } else if !root.try_exists().map_err(|_| DENIED)? {
+            return Ok(None);
+        }
         let root = root.canonicalize().map_err(|_| DENIED)?;
         let mut parent = root.clone();
         let mut parts = path.split('/').collect::<Vec<_>>();
@@ -114,10 +134,14 @@ impl Storage {
         let title = (drive != "settings").then_some(self.title.as_str());
         for part in ["vektor", volume].into_iter().chain(title).chain(parts) {
             parent.push(part);
-            match fs::create_dir(&parent) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(_) => return Err(DENIED),
+            if create {
+                match fs::create_dir(&parent) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(_) => return Err(DENIED),
+                }
+            } else if !parent.try_exists().map_err(|_| DENIED)? {
+                return Ok(None);
             }
             if !regular_component(&parent).is_ok_and(|m| m.is_dir()) {
                 return Err(DENIED);
@@ -156,7 +180,7 @@ impl Storage {
         if !root.join("vektor/settings/console.dat").exists() {
             return None;
         }
-        let path = self.backing("settings/console.dat").ok()??;
+        let path = self.backing("settings/console.dat", false).ok()??;
         let mut data = [0; 84];
         let mut f = fs::File::open(path).ok()?;
         if f.metadata().ok()?.len() != data.len() as u64 {
@@ -169,7 +193,7 @@ impl Storage {
         self.persist("settings/console.dat", bytes)
     }
     fn persist(&self, key: &str, bytes: &[u8]) -> Nt<()> {
-        if let Some(dest) = self.backing(key)? {
+        if let Some(dest) = self.backing(key, true)? {
             let tmp = dest.with_file_name(format!(".vektor-{}-pending", std::process::id()));
             if tmp == dest {
                 return Err(INVALID_NAME);
@@ -190,7 +214,7 @@ impl Storage {
         } else {
             (args[4], 1, args[5])
         };
-        if options & 1 != 0 || options & 0x1000 != 0 || disp > 5 {
+        if options & 0x1000 != 0 || disp > 5 {
             return Err(NOT_SUPPORTED);
         }
         if create && args[4] != 0 && offset(mem, args[4])? != 0 {
@@ -207,7 +231,14 @@ impl Storage {
         {
             return Err(SHARING);
         }
-        let (data, info) = if let Some(path) = key.strip_prefix("d/") {
+        let (data, info) = if key.ends_with('/') {
+            if (key == "d/" && rights & 2 != 0) || !matches!(disp, 1 | 3) {
+                return Err(DENIED);
+            }
+            (Data::Volume, 1)
+        } else if options & 1 != 0 {
+            return Err(NOT_SUPPORTED);
+        } else if let Some(path) = key.strip_prefix("d/") {
             if rights & 2 != 0 || !matches!(disp, 1 | 3) {
                 return Err(DENIED);
             }
@@ -220,7 +251,7 @@ impl Storage {
             (Data::Disc(file), 1)
         } else {
             if !self.cache.contains_key(&key) {
-                if let Some(dest) = self.backing(&key)? {
+                if let Some(dest) = self.backing(&key, false)? {
                     match fs::read(dest) {
                         Ok(bytes) => {
                             if self.cache.len() >= 1024
@@ -273,6 +304,9 @@ impl Storage {
     }
     fn position(&self, mem: &XboxMemory, a: &[u32], write: bool) -> Nt<u64> {
         let file = self.files.get(&a[0]).ok_or(INVALID_HANDLE)?;
+        if matches!(file.data, Data::Volume) {
+            return Err(INVALID);
+        }
         if file.rights & (if write { 2 } else { 1 }) == 0 {
             return Err(DENIED);
         }
@@ -326,6 +360,7 @@ impl Storage {
                 return Err(INVALID);
             }
             let count = match &mut file.data {
+                Data::Volume => return Err(INVALID),
                 Data::Disc(asset) => asset.read_at(pos, &mut buf).map_err(|_| DENIED)?,
                 Data::Save => {
                     let bytes = self.cache.get(&file.key).ok_or(MISSING)?;
@@ -418,7 +453,7 @@ impl Storage {
             if !matches!(drive, "d" | "u" | "t" | "x" | "y" | "z")
                 || tail.split('/').count() > 32
                 || name.bytes().any(|b| b.is_ascii_uppercase())
-                || !tail.split('/').all(valid_component)
+                || (!tail.is_empty() && !tail.split('/').all(valid_component))
             {
                 return Err(Corrupt);
             }
@@ -442,7 +477,10 @@ impl Storage {
             let name = key(input)?;
             let bytes = input.blob(remaining.min(MAX_IO))?;
             remaining -= bytes.len();
-            if name.starts_with("d/") || candidate.cache.insert(name, bytes.to_vec()).is_some() {
+            if name.ends_with('/')
+                || name.starts_with("d/")
+                || candidate.cache.insert(name, bytes.to_vec()).is_some()
+            {
                 return Err(Corrupt);
             }
         }
@@ -461,7 +499,12 @@ impl Storage {
             {
                 return Err(Corrupt);
             }
-            let data = if let Some(tail) = name.strip_prefix("d/") {
+            let data = if name.ends_with('/') {
+                if cursor != 0 || (name == "d/" && rights & 2 != 0) {
+                    return Err(Corrupt);
+                }
+                Data::Volume
+            } else if let Some(tail) = name.strip_prefix("d/") {
                 if rights & 2 != 0 {
                     return Err(Corrupt);
                 }
@@ -563,6 +606,86 @@ mod tests {
                 Err(StateError::Corrupt)
             ));
         }
+    }
+
+    #[test]
+    fn volume_handles_survive_restore_and_cannot_be_truncated() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        let mut s = Storage::default();
+        let (io, buf) = (BASE + 256, BASE + 512);
+        for (i, path) in [r"\Device\CdRom0", r"U:\", r"\Device\Harddisk0\Partition4"]
+            .into_iter()
+            .enumerate()
+        {
+            object(&mut mem, path);
+            let h = 4 + i as u32 * 4;
+            let open = [BASE + 240, 0x80000000, BASE, io, 3, 0x21];
+            assert_eq!(s.call(202, &open, &mut mem, h), 0);
+            assert_eq!(s.information(211, &[h, io, buf, 24, 5], &mut mem), Ok(0));
+            assert_eq!(mem.read_word(buf + 20), Ok(0x100));
+            assert_eq!(
+                s.information(226, &[h, io, buf, 8, 20], &mut mem),
+                Ok(INVALID)
+            );
+            assert_eq!(
+                s.call(219, &[h, 0, 0, 0, io, buf, 4, 0], &mut mem, 0),
+                INVALID
+            );
+        }
+        let mut bytes = Vec::new();
+        s.save(&mut bytes);
+        let mut s = s
+            .restore(&mut vektor_common::snapshot::Decoder::new(&bytes))
+            .unwrap();
+        for (h, fs) in [(4, "XDVDFS"), (8, "FATX"), (12, "FATX")] {
+            assert_eq!(s.information(218, &[h, io, buf, 24, 5], &mut mem), Ok(0));
+            let mut name = vec![0; fs.len()];
+            mem.copy_from_guest(buf + 12, &mut name).unwrap();
+            assert_eq!(name, fs.as_bytes());
+        }
+        assert!(s.cache.is_empty());
+    }
+
+    #[test]
+    fn queries_never_create_files_and_rejected_sizes_preserve_the_save() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        let root = std::env::temp_dir().join(format!("vektor-query-{}", std::process::id()));
+        let mut s = Storage {
+            root: Some(root.clone()),
+            ..Default::default()
+        };
+        let (io, buf) = (BASE + 256, BASE + 512);
+        object(&mut mem, r"U:\missing\data");
+        assert_eq!(s.information(210, &[BASE, buf], &mut mem), Err(MISSING));
+        assert!(!root.exists());
+        s.root = None;
+        assert_eq!(
+            s.call(
+                190,
+                &[BASE + 240, 0xc0000000, BASE, io, 0, 0, 0, 3, 0x60],
+                &mut mem,
+                4
+            ),
+            0
+        );
+        mem.write_word(buf, MAX_IO as u32 + 1).unwrap();
+        assert_eq!(
+            s.information(226, &[4, io, buf, 8, 20], &mut mem),
+            Ok(INVALID)
+        );
+        assert_eq!(
+            s.information(226, &[4, io, 0xfffffff8, 8, 20], &mut mem),
+            Ok(ACCESS)
+        );
+        assert!(s.cache["u/missing/data"].is_empty());
+        assert_eq!(
+            s.information(211, &[4, io, buf, 23, 5], &mut mem),
+            Ok(0xc0000004)
+        );
+        assert_eq!(mem.read_word(buf), Ok(MAX_IO as u32 + 1));
+        assert_eq!(mem.read_word(io + 4), Ok(0));
+        assert_eq!(s.information(211, &[4, io, buf, 32, 9], &mut mem), Ok(0));
+        assert_eq!(mem.read_word(io + 4), Ok(17));
     }
 
     #[test]

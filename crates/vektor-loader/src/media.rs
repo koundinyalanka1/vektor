@@ -171,6 +171,9 @@ pub struct Asset {
     range: Extent,
 }
 impl Asset {
+    pub fn size(&self) -> u64 {
+        self.range.size
+    }
     pub fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
         let n = (out.len() as u64).min(self.range.size.saturating_sub(offset)) as usize;
         if n != 0 {
@@ -182,6 +185,12 @@ impl Asset {
     }
 }
 impl Media {
+    pub fn image_bytes(&self) -> Option<u64> {
+        match &self.0 {
+            Source::Folder(_) => None,
+            Source::Disc(_, volume) => Some(volume.total - volume.base),
+        }
+    }
     /// Restore streams only within a mount selected by the host.
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self(match &self.0 {

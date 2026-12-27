@@ -49,7 +49,8 @@ impl Storage {
         for _ in 0..d.count(MAX_PENDING)? {
             let r: Request = d.read()?;
             let file = self.files.get(&r.args[0]).ok_or(StateError::Corrupt)?;
-            if file.synchronous
+            if matches!(file.data, Data::Volume)
+                || file.synchronous
                 || file.rights & if r.write { 2 } else { 1 } == 0
                 || self.pending.back().is_some_and(|last| last.due > r.due)
             {

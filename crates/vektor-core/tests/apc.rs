@@ -209,3 +209,64 @@ fn timer_dpc_can_wake_the_only_waiter_across_two_checkpoints() {
     step(&mut c);
     assert!(c.save_state().unwrap() == done);
 }
+
+#[test]
+fn storage_calls_through_stdcall_publish_metadata_before_completion() {
+    let mut file = probe::xbe();
+    for (i, id) in [190u32, 226, 211, 210, 218, 198, 189, 196, 233, 49, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 0x1800 + 4 * i;
+        let import = if id == 0 { 0 } else { 0x80000000 | id };
+        file[at..at + 4].copy_from_slice(&import.to_le_bytes());
+    }
+    let name = br"U:\saved";
+    for (at, v) in [
+        (0x1404, 0x11410u32),
+        (0x1410, name.len() as u32 * 0x10001),
+        (0x1414, 0x11420),
+        (0x1430, 777),
+        (0x1438, 63),
+    ] {
+        file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    file[0x1420..0x1420 + name.len()].copy_from_slice(name);
+    let mut code = Vec::new();
+    let out = 0x80005200;
+    let io = out + 8;
+    call(
+        &mut code,
+        0,
+        &[out, 0xc0000000, 0x11400, io, 0, 0, 0, 3, 0x60],
+    );
+    call(&mut code, 1, &[4, io, 0x11430, 8, 20]);
+    call(&mut code, 1, &[4, io, 0x11438, 8, 14]);
+    call(&mut code, 2, &[4, io, out + 16, 8, 14]);
+    call(&mut code, 2, &[4, io, out + 24, 24, 5]);
+    call(&mut code, 3, &[0x11400, out + 48]);
+    call(&mut code, 4, &[4, io, out + 104, 24, 3]);
+    call(&mut code, 5, &[4, out + 128]);
+    call(&mut code, 6, &[out + 4, 0, 1, 0]);
+    call(
+        &mut code,
+        7,
+        &[4, 8, 0, 0, io, 0x70000, 0, 0, out + 136, 24],
+    );
+    call(&mut code, 8, &[8, 0, 0]);
+    call(&mut code, 9, &[0]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut core = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.state(), State::Halted);
+    let result = core.ram()[0x5200..0x52a0]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(&result[..12], &[4, 8, 0, 24, 63, 0, 16384, 0, 777, 0, 1, 0]);
+    assert_eq!(&result[20..26], &[16384, 0, 777, 0, 0x80, 0]);
+    assert_eq!(
+        &result[26..],
+        &[2048, 0, 2047, 0, 32, 512, 0, 0, 2048, 0, 12, 1, 32, 512]
+    );
+}
