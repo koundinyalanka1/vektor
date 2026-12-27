@@ -289,7 +289,7 @@ jobs:
         run: |
           export VEKTOR_386="$PWD/target/386ex/v1_ex_real_mode"
           files=("$VEKTOR_386"/*.MOO.gz)
-          test "${#files[@]}" -eq 18
+          test "${#files[@]}" -eq 20
           gzip -d -- "${files[@]}"
           cargo test --locked -p vektor-cpu --lib recorded_real_mode -- --ignored --nocapture
   arm64-profile:
