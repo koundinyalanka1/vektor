@@ -1,5 +1,7 @@
 //! Protected-mode privilege changes, interrupt stack selection and I/O checks.
 use super::*;
+mod task;
+use task::Transfer;
 
 pub(super) fn pair(bus: &impl Bus, address: u32) -> GuestResult<[u32; 2]> {
     let mut bytes = [0; 8];
@@ -109,6 +111,9 @@ impl X86Cpu {
             return Ok(());
         }
         let deny = Fault::Protection(0);
+        if self.system.short_task {
+            return Err(deny);
+        }
         let t = self.task(bus)?.filter(|t| t.limit >= 103).ok_or(deny)?;
         let mut raw = [0; 2];
         bus.read_system(t.base.wrapping_add(102), &mut raw)?;
@@ -140,6 +145,18 @@ impl X86Cpu {
         Ok(d)
     }
     fn task_stack(&self, bus: &impl Bus, level: u16) -> GuestResult<(u32, u16, Descriptor)> {
+        if self.system.short_task {
+            let at = 2 + u32::from(level) * 4;
+            let t = self
+                .task(bus)?
+                .filter(|t| t.limit >= at + 3)
+                .ok_or_else(|| fault(self.system.tr, 10))?;
+            let mut bytes = [0; 4];
+            bus.read_system(t.base.wrapping_add(at), &mut bytes)?;
+            let ss = u16::from_le_bytes([bytes[2], bytes[3]]);
+            let d = self.check_stack(bus, ss, level, true)?;
+            return Ok((u32::from(u16::from_le_bytes([bytes[0], bytes[1]])), ss, d));
+        }
         let at = 4 + u32::from(level) * 8;
         let t = self
             .task(bus)?
@@ -192,8 +209,10 @@ impl X86Cpu {
         sel: u16,
         pc: u32,
         width: Width,
-        ret: Option<u32>,
+        call: bool,
+        resume: u32,
     ) -> GuestResult<u32> {
+        let ret = call.then_some(resume);
         let table = if sel & 4 != 0 {
             Some(self.system.ldt)
         } else {
@@ -205,6 +224,26 @@ impl X86Cpu {
         {
             let [lo, hi] = pair(bus, addr)?;
             let gate = Descriptor::decode(lo, hi);
+            if matches!(gate.kind(), 1 | 3 | 5 | 9 | 11) {
+                if !gate.visible(self.effective_selector(sel)) {
+                    return Err(fault(sel, 13));
+                }
+                if !gate.present() {
+                    return Err(fault(sel, 11));
+                }
+                let task = if gate.kind() == 5 {
+                    (lo >> 16) as u16
+                } else {
+                    sel
+                };
+                return self.switch_task(
+                    bus,
+                    task,
+                    if call { Transfer::Call } else { Transfer::Jump },
+                    resume,
+                    None,
+                );
+            }
             if matches!(gate.kind(), 4 | 12) {
                 if !gate.visible(self.effective_selector(sel)) {
                     return Err(fault(sel, 13));
@@ -286,7 +325,9 @@ impl X86Cpu {
             .ok_or(bad)?;
         let [lo, hi] = pair(bus, p)?;
         let kind = (hi >> 8) & 31;
-        if !matches!(kind, 6 | 7 | 14 | 15) || software && u32::from(self.cpl()) > (hi >> 13) & 3 {
+        if !matches!(kind, 5 | 6 | 7 | 14 | 15)
+            || software && u32::from(self.cpl()) > (hi >> 13) & 3
+        {
             return Err(bad);
         }
         if hi & 0x8000 == 0 {
@@ -294,6 +335,9 @@ impl X86Cpu {
                 vector: 11,
                 code: idt_code,
             });
+        }
+        if kind == 5 {
+            return self.switch_task(bus, (lo >> 16) as u16, Transfer::Call, ret, error);
         }
         let w = if kind & 8 == 0 { Word } else { Dword };
         let cs = (lo >> 16) as u16;

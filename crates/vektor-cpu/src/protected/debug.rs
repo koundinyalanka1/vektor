@@ -163,7 +163,12 @@ impl X86Cpu {
             || self.flags.debug_bits() != 0
             || self.alignment_enabled()
     }
-    fn debug_gate(&mut self, bus: &mut impl Bus, reason: u32, fault: bool) -> GuestResult<()> {
+    pub(super) fn debug_gate(
+        &mut self,
+        bus: &mut impl Bus,
+        reason: u32,
+        fault: bool,
+    ) -> GuestResult<()> {
         let old = self.flags;
         self.flags.set_resume(fault);
         let pc = match self.interrupt(bus, 1, self.eip) {
@@ -226,7 +231,8 @@ impl X86Cpu {
         }
         // MOV/POP SS delays debugging until the following instruction.
         // Software interrupt stack writes are not guest data accesses.
-        if self.system.shadow == 4
+        if self.system.task_trap
+            || self.system.shadow == 4
             || matches!(i.op, Op::System(SysOp::Interrupt(..))) && self.eip != i.next
         {
             return Ok(trap);

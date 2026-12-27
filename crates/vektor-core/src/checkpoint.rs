@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 26;
+const VERSION: u32 = 27;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 

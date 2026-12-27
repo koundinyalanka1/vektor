@@ -71,6 +71,8 @@ pub(super) struct SystemState {
     dr: [u32; 8],
     sysenter: [u32; 3],
     halted: bool,
+    short_task: bool,
+    task_trap: bool,
     shadow: u8,
     tsc_offset: u64,
     counters: counters::Counters,
@@ -91,6 +93,8 @@ impl Default for SystemState {
             dr: [0, 0, 0, 0, 0, 0, 0xffff0ff0, 0x400],
             sysenter: [0; 3],
             halted: false,
+            short_task: false,
+            task_trap: false,
             shadow: 0,
             tsc_offset: 0,
             counters: Default::default(),
@@ -112,6 +116,8 @@ impl Snapshot for SystemState {
         self.dr.encode(out);
         self.sysenter.encode(out);
         self.halted.encode(out);
+        self.short_task.encode(out);
+        self.task_trap.encode(out);
         self.shadow.encode(out);
         self.tsc_offset.encode(out);
         self.counters.encode(out);
@@ -143,6 +149,8 @@ impl Snapshot for SystemState {
             dr: input.read()?,
             sysenter: input.read()?,
             halted: input.version() >= 10 && input.read()?,
+            short_task: input.version() >= 27 && input.read()?,
+            task_trap: input.version() >= 27 && input.read()?,
             shadow: if input.version() >= 10 {
                 input.read()?
             } else {
@@ -287,7 +295,7 @@ impl X86Cpu {
         self.set_access(bus, self.cpl());
     }
     pub fn interruptible(&self) -> bool {
-        self.system.shadow == 0 && self.flags.interrupts()
+        !self.system.task_trap && self.system.shadow == 0 && self.flags.interrupts()
     }
     pub(super) fn timestamp(&self) -> u64 {
         self.tsc.wrapping_add(self.system.tsc_offset)
@@ -344,6 +352,16 @@ impl X86Cpu {
         self.system.shadow == 0
     }
     pub(super) fn deliver_irq(&mut self, bus: &mut impl Bus) -> GuestResult<bool> {
+        // A task with the T bit set traps before the first instruction,
+        // even with IF clear. Defer delivery to avoid recursive task gates.
+        if self.system.task_trap {
+            self.system.task_trap = false;
+            if let Err(e) = self.debug_gate(bus, 1 << 15, false) {
+                self.system.task_trap = true;
+                return Err(e);
+            }
+            return Ok(true);
+        }
         if self.system.idt.is_none() || !self.interruptible() {
             return Ok(false);
         }
@@ -627,7 +645,10 @@ impl X86Cpu {
                 } else {
                     self.pointer(bus, memory(src, self, w.bytes() + 2, false)?, w)?
                 };
-                *next = self.far_transfer(bus, sel, pc, w, call.then_some(*next))?;
+                *next = self.far_transfer(bus, sel, pc, w, call, *next)?;
+            }
+            SysOp::Return { flags: true, .. } if self.flags.materialize() & 0x4000 != 0 => {
+                *next = self.return_task(bus, *next)?;
             }
             SysOp::Return { flags, pop } => *next = self.return_far(bus, w, flags, pop)?,
             SysOp::Enable(set) => {
@@ -715,7 +736,8 @@ impl X86Cpu {
                                 .ok_or(BAD_SEG)?;
                             bus.write_bytes(p.wrapping_add(5), &[((d.rights >> 8) as u8) | 2])?;
                             self.system.tr = sel;
-                            self.system.task = (d.kind() == 9).then_some(Table {
+                            self.system.short_task = d.kind() == 1;
+                            self.system.task = Some(Table {
                                 base: d.base,
                                 limit: d.limit,
                             });

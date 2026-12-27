@@ -1096,3 +1096,168 @@ fn failed_call_gate_stack_switch_restores_hidden_stack_before_retry() {
     assert_eq!((c.eip, c.gpr[ESP]), (39, 64));
     assert_eq!(c.stack_address(60, 4, true), Ok(428));
 }
+
+fn hardware_tasks(transfer: &[u8]) -> (X86Cpu, Flat, BlockCache) {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x15, 100, 0, 0, 0, // LGDT
+        0x0f, 0, 0xd8, // LTR AX
+        0x8e, 0xe1, // MOV FS,CX (null)
+    ]);
+    m.write_bytes(12, transfer).unwrap();
+    m.write_bytes(100, &[47, 0, 128, 0, 0, 0]).unwrap();
+    for (i, desc) in [
+        [255, 255, 0, 0, 0, 0x9b, 0xcf, 0], // CS
+        [255, 255, 0, 0, 0, 0x93, 0xcf, 0], // data and stack
+        [103, 0, 192, 0, 0, 0x89, 0, 0],    // task 1
+        [103, 0, 48, 1, 0, 0x89, 0, 0],     // task 2
+        [0, 0, 32, 0, 0, 0x85, 0, 0],       // task gate to task 2
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        m.write_bytes(136 + i as u32 * 8, &desc).unwrap();
+    }
+    for (at, val) in [
+        (32, 64),
+        (36, 0x202),
+        (40, 0x11223344),
+        (56, 448),
+        (72, 16),
+        (76, 8),
+        (80, 16),
+        (84, 16),
+    ] {
+        m.write32(304 + at, val).unwrap();
+    }
+    m.write_bytes(
+        64,
+        &[
+            0x9c, 0x5b, // PUSHFD, POP EBX
+            0x0f, 0x20, 0xc1, // MOV ECX,CR0
+            0x0f, 0, 0xca, // STR DX
+            0xcf, // IRETD
+        ],
+    )
+    .unwrap();
+    c.gpr[EAX] = 24;
+    c.gpr[EDX] = 0x55667788;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    (c, m, cache)
+}
+#[test]
+fn hardware_call_and_task_gate_save_dynamic_state_and_return_via_backlink() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    for selector in [32, 40] {
+        let (mut c, mut m, mut cache) = hardware_tasks(&[0x9a, 0, 0, 0, 0, selector, 0]);
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[EAX], c.gpr[ESP]), (64, 0x11223344, 448));
+        assert_eq!(m.read32(192 + 32), Ok(19));
+        assert_eq!(m.read32(192 + 48), Ok(0x55667788));
+        assert_eq!(m.read32(304), Ok(24));
+        assert_eq!((m.0[157], m.0[165]), (0x8b, 0x8b));
+        let mut state = vec![];
+        c.encode(&mut state);
+        let mut c = X86Cpu::decode(&mut Decoder::new(&state)).unwrap();
+        c.run(&mut m, &mut cache, 4).unwrap();
+        assert_eq!(
+            (c.eip, c.gpr[3], c.gpr[ECX] & 8, c.gpr[EDX]),
+            (72, 0x4202, 8, 32)
+        );
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!(
+            (c.eip, c.gpr[EAX], c.gpr[EDX], c.gpr[ESP]),
+            (19, 24, 0x55667788, 512)
+        );
+        assert_eq!((m.0[157], m.0[165]), (0x8b, 0x89));
+        assert_eq!(m.read32(304 + 32), Ok(73));
+        assert_eq!(m.read32(304 + 36).unwrap() & 0x4000, 0);
+    }
+}
+#[test]
+fn task_jump_releases_old_descriptor_without_nesting() {
+    let (mut c, mut m, mut cache) = hardware_tasks(&[0xea, 0, 0, 0, 0, 32, 0]);
+    m.write_bytes(64, &[0xea, 0, 0, 0, 0, 24, 0]).unwrap();
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(c.flags.materialize() & 0x4000, 0);
+    assert_eq!((m.0[157], m.0[165]), (0x89, 0x8b));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, m.0[157], m.0[165]), (19, 0x8b, 0x89));
+}
+#[test]
+fn invalid_incoming_ss_does_not_commit_a_switch() {
+    let (mut c, mut m, mut cache) = hardware_tasks(&[0x9a, 0, 0, 0, 0, 32, 0]);
+    m.write32(304 + 80, 8).unwrap();
+    let before = m.0.clone();
+    assert_eq!(
+        c.run(&mut m, &mut cache, 1),
+        Err(Fault::Segment {
+            vector: 10,
+            code: 8
+        })
+    );
+    assert_eq!(m.0, before);
+    assert_eq!((c.eip, c.gpr[EAX], c.gpr[ESP]), (12, 24, 512));
+}
+#[test]
+fn interrupt_task_gate_uses_the_next_pc_for_software_interrupts() {
+    let (mut c, mut m, mut cache) = hardware_tasks(&[0x0f, 1, 0x1d, 108, 0, 0, 0, 0xcc]);
+    m.write_bytes(108, &[31, 0, 192, 1, 0, 0]).unwrap();
+    m.write_bytes(472, &[0, 0, 32, 0, 0, 0x85, 0, 0]).unwrap();
+    m.0[64] = 0xcf;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!(c.eip, 64);
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(c.eip, 20);
+}
+
+#[test]
+fn incoming_task_debug_bit_traps_before_first_instruction_even_after_restore() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    let (mut c, mut m, mut cache) =
+        hardware_tasks(&[0x0f, 1, 0x1d, 108, 0, 0, 0, 0x9a, 0, 0, 0, 0, 32, 0]);
+    m.write_bytes(108, &[15, 0, 192, 1, 0, 0]).unwrap();
+    m.write_bytes(456, &[80, 0, 8, 0, 0, 0x8e, 0, 0]).unwrap();
+    m.write_bytes(80, &[0x0f, 0x21, 0xf1, 0xcf]).unwrap(); // MOV ECX,DR6; IRET
+    m.write32(304 + 36, 2).unwrap();
+    m.0[404] = 1;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (64, 448));
+    let mut state = vec![];
+    c.encode(&mut state);
+    let mut c = X86Cpu::decode(&mut Decoder::new(&state)).unwrap();
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (80, 436));
+    assert_eq!(m.read32(436), Ok(64));
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[ECX] & 0x8000), (64, 0x8000));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(c.eip, 65);
+}
+
+#[test]
+fn nested_286_task_uses_word_slots_without_overwriting_adjacent_data() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    let (mut c, mut m, mut cache) = hardware_tasks(&[0x9a, 0, 0, 0, 0, 32, 0]);
+    m.write_bytes(160, &[43, 0, 48, 1, 0, 0x81, 0, 0]).unwrap();
+    m.write_bytes(304, &[0; 44]).unwrap();
+    m.write_bytes(
+        318,
+        [
+            64u16, 0x202, 0x5678, 0, 1, 2, 448, 0, 0, 0, 16, 8, 16, 16, 0,
+        ]
+        .map(u16::to_le_bytes)
+        .as_flattened(),
+    )
+    .unwrap();
+    m.write_bytes(348, &[0x5a; 60]).unwrap();
+    m.write_bytes(64, &[0x66, 0x40, 0xcf]).unwrap();
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX], m.0[165]), (64, 0xffff5678, 0x83));
+    let mut state = vec![];
+    c.encode(&mut state);
+    let mut c = X86Cpu::decode(&mut Decoder::new(&state)).unwrap();
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[EAX], m.0[165]), (19, 24, 0x81));
+    assert_eq!(&m.0[318..324], &[67, 0, 2, 2, 0x79, 0x56]);
+    assert_eq!(&m.0[348..408], &[0x5a; 60]);
+}
