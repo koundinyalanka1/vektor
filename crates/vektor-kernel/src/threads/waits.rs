@@ -144,6 +144,7 @@ impl KernelState {
             };
             thread.cpu.gpr[EAX] = result;
             thread.wait = None;
+            thread.apc.alertable = false;
             thread.wake = 0;
         }
     }
@@ -307,9 +308,14 @@ impl KernelState {
             }
             _ => return Err(INVALID),
         };
-        if alert as u8 != 0 {
-            return Err(NOT_SUPPORTED);
-        }
+        let user_mode = match n {
+            230 => a[2],
+            233 => 1,
+            234 => a[1],
+            235 => a[3],
+            _ => 0,
+        } as u8
+            == 1;
         wait.validate(&self.objects)?;
         let wake = if timeout == 0 {
             u64::MAX
@@ -324,6 +330,9 @@ impl KernelState {
         }
         if let Some(result) = wait.acquire(&mut self.objects, t.id)? {
             return Ok(result);
+        }
+        if alert as u8 != 0 && user_mode && t.irql == 0 && t.apc.arm(wake, self.cycles) {
+            return Ok(apc::USER_APC);
         }
         if wake > self.cycles {
             t.wait = Some(wait);

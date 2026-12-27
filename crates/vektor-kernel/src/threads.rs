@@ -186,6 +186,7 @@ impl KernelState {
             wake: 0,
             wait: None,
             suspended: a[7] != 0,
+            apc: Default::default(),
         });
         Ok(0)
     }
@@ -302,7 +303,8 @@ vektor_common::state_fields!(Thread {
     cpu,
     wake,
     wait,
-    suspended
+    suspended,
+    apc
 });
 
 impl KernelState {

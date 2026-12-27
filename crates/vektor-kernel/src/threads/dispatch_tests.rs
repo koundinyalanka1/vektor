@@ -281,3 +281,68 @@ fn queued_dpcs_can_be_cancelled_and_requeued_without_duplicate_execution() {
     assert!(k.dpc(107, &mut mem, &[OUT, 0, 0]).is_err());
     assert!(k.dpc(107, &mut mem, &[BAD, 0, 0]).is_err());
 }
+
+#[test]
+fn user_apc_interrupts_another_threads_alertable_wait_after_restore() {
+    let (mut k, mut mem, mut main) = setup();
+    k.object_call(189, &[OUT, 0, 1, 0], &mut mem, &mut main)
+        .unwrap();
+    let h = mem.read_word(OUT).unwrap();
+    k.object_call(254, &[OUT + 4, 0, 0x11000, 0, 0], &mut mem, &mut main)
+        .unwrap();
+    let id = mem.read_word(OUT + 4).unwrap();
+    let mut child = k.scheduler.next(0).unwrap();
+    assert_eq!(
+        k.object_call(233, &[h, 1, 0], &mut mem, &mut child),
+        Ok(TIMEOUT)
+    );
+    k.scheduler.enqueue(child);
+    k.scheduler.enqueue(main);
+    let mut k = checkpoint(&k);
+    let mut main = k.scheduler.next(0).unwrap();
+    assert_eq!(
+        k.queue_apc(&mut main, &[h, 0x11100, 2, 3, 4]),
+        Err(INVALID_HANDLE)
+    );
+    k.queue_apc(&mut main, &[id, 0x11100, 2, 3, 4]).unwrap();
+    let mut child = k.scheduler.next(0).unwrap();
+    assert_eq!((child.id, child.cpu.gpr[EAX]), (id, apc::USER_APC));
+    let sp = child.cpu.gpr[ESP];
+    k.start_apc(&mut child, &mut mem).unwrap();
+    assert_eq!(child.cpu.eip, 0x11100);
+    assert_eq!(mem.read_word(sp - 4), Ok(4));
+    assert!(k.finish_callback(&mut child, &mut mem).is_err());
+    child.cpu.gpr[ESP] = sp;
+    k.finish_callback(&mut child, &mut mem).unwrap();
+    assert_eq!(child.cpu.eip, 0x11000);
+    assert_eq!(
+        k.object_call(233, &[h, 1, ZERO], &mut mem, &mut child),
+        Ok(TIMEOUT)
+    );
+}
+#[test]
+fn timed_out_wait_keeps_its_result_and_defers_the_apc() {
+    let (mut k, mut mem, mut t) = setup();
+    k.object_call(189, &[OUT, 0, 1, 0], &mut mem, &mut t)
+        .unwrap();
+    let h = mem.read_word(OUT).unwrap();
+    mem.copy_to_guest(OUT + 8, &(-1000i64).to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        k.object_call(234, &[h, 1, 1, OUT + 8], &mut mem, &mut t),
+        Ok(TIMEOUT)
+    );
+    k.cycles = t.wake;
+    t.cpu.gpr[EAX] = TIMEOUT;
+    k.queue_apc(&mut t, &[u32::MAX - 1, 0x11200, 0, 0, 0])
+        .unwrap();
+    assert_eq!(t.cpu.gpr[EAX], TIMEOUT);
+    assert_eq!(
+        k.object_call(234, &[h, 0, 1, ZERO], &mut mem, &mut t),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(
+        k.object_call(234, &[h, 1, 1, ZERO], &mut mem, &mut t),
+        Ok(apc::USER_APC)
+    );
+}

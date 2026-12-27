@@ -450,6 +450,7 @@ impl XboxCore {
             if t.cpu.interruptible() && !t.cpu.halted() {
                 self.kernel.start_dpc(&mut t, &mut self.memory)?;
             }
+            self.kernel.start_apc(&mut t, &mut self.memory)?;
             let mut bus = CpuBus {
                 memory: &mut self.memory,
                 devices: &mut self.devices,
@@ -471,7 +472,7 @@ impl XboxCore {
                     .advance(&mut self.memory, next - self.kernel.cycles)?;
             }
             if let Exit::CallbackReturn = exit {
-                self.kernel.finish_dpc(&mut t, &mut self.memory)?;
+                self.kernel.finish_callback(&mut t, &mut self.memory)?;
             }
             if let Exit::Device = exit {
                 self.service_gpu(profile.as_deref_mut())?;

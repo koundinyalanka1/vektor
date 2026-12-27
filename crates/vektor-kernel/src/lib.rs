@@ -1,5 +1,6 @@
 //! Native, ordinal-indexed Xbox kernel services. Device effects return to the core.
 #![forbid(unsafe_code)]
+mod apc;
 mod atomic;
 mod calendar;
 mod console;
@@ -144,6 +145,7 @@ exports! {
     202=>NtOpenFile(Stdcall,6),
     204=>NtProtectVirtualMemory(Stdcall,4),
     205=>NtPulseEvent(Stdcall,2),
+    206=>NtQueueApcThread(Stdcall,5),
     209=>NtQueryEvent(Stdcall,2),
     213=>NtQueryMutant(Stdcall,2),
     214=>NtQuerySemaphore(Stdcall,2),
@@ -297,6 +299,7 @@ pub struct Thread {
     pub wake: u64,
     pub wait: Option<Wait>,
     pub suspended: bool,
+    apc: apc::Apcs,
 }
 #[derive(Default)]
 pub struct ThreadScheduler {
@@ -326,6 +329,7 @@ impl ThreadScheduler {
         }
         let mut thread = self.queue.remove(best?)?;
         thread.wait = None;
+        thread.apc.alertable = false;
         Some(thread)
     }
     pub fn deadline(&self, now: u64) -> Option<u64> {
@@ -353,6 +357,7 @@ impl KernelState {
             wake: 0,
             wait: None,
             suspended: false,
+            apc: Default::default(),
         });
         Self {
             scheduler,
@@ -453,10 +458,18 @@ impl KernelState {
                 0
             }
             99 => {
-                if a[1] != 0 || t.irql > 1 {
+                if t.irql > 1 {
                     NOT_SUPPORTED
                 } else {
                     match self.delay(mem, a[2]) {
+                        Ok(deadline)
+                            if t.irql == 0
+                                && a[0] as u8 == 1
+                                && a[1] as u8 != 0
+                                && t.apc.arm(deadline, self.cycles) =>
+                        {
+                            apc::USER_APC
+                        }
                         Ok(deadline) => {
                             effect = Effect::SleepUntil(deadline);
                             0
@@ -515,6 +528,7 @@ impl KernelState {
                 .memory
                 .virtual_call(n, &a, mem)
                 .unwrap_or_else(|status| status),
+            206 => self.queue_apc(t, &a).unwrap_or_else(|e| e),
             185..=187
             | 189
             | 192..=194
@@ -681,6 +695,7 @@ mod tests {
                 wake,
                 wait: None,
                 suspended: false,
+                apc: Default::default(),
                 cpu: X86Cpu::default(),
                 irql: 0,
             });
