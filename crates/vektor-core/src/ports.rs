@@ -44,6 +44,14 @@ fn fixed(index: usize, reg: usize) -> u32 {
         (10, 32) => 0xff61,
         (11, 24) => 0x00010100,
         (11, 32) => 0xfe70fd00,
+        (12, 4) => 0x02b00000,
+        (12, 0x34) => 0x60,
+        (12, 0x44) => 0x00200002,
+        (12, 0x48) => 0x1f000017,
+        (12, 0x54) => 1,
+        (12, 0x58) => 0x0023d6ce,
+        (12, 0x5c) => 15,
+        (12, 0x60) => 0x00024401,
         (12, 16) => 0xfd000000,
         (12, 20) => 0xf0000008,
         (12, 24) => 8,
@@ -57,18 +65,39 @@ struct Pci {
     address: u32,
     command: [u16; 13],
     line: [u8; 13],
+    latency: u8,
+    agp: u32,
 }
-vektor_common::state_fields!(Pci {
-    address,
-    command,
-    line
-});
+impl Snapshot for Pci {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.address.encode(out);
+        self.command.encode(out);
+        self.line.encode(out);
+        self.latency.encode(out);
+        self.agp.encode(out);
+    }
+    fn decode(d: &mut Decoder<'_>) -> StateResult<Self> {
+        let mut pci = Self {
+            address: d.read()?,
+            command: d.read()?,
+            line: d.read()?,
+            ..Self::boot()
+        };
+        if d.version() >= 30 {
+            pci.latency = d.read()?;
+            pci.agp = d.read()?;
+        }
+        Ok(pci)
+    }
+}
 impl Pci {
     fn boot() -> Self {
         Self {
             address: 0,
             command: [6, 0, 15, 1, 6, 6, 7, 6, 7, 0, 5, 7, 7],
             line: IRQ.map(|v| v as u8),
+            latency: 0xf8,
+            agp: 0x1f000114,
         }
     }
     fn read(&self, key: u16, reg: usize) -> u8 {
@@ -77,6 +106,8 @@ impl Pci {
         };
         match reg {
             4 | 5 => self.command[i].to_le_bytes()[reg - 4],
+            13 if key == 256 => self.latency,
+            0x4c..=0x4f if key == 256 => self.agp.to_le_bytes()[reg - 0x4c],
             60 => self.line[i],
             _ => fixed(i, reg & !3).to_le_bytes()[reg & 3],
         }
@@ -90,6 +121,12 @@ impl Pci {
                 let mut b = self.command[i].to_le_bytes();
                 b[reg - 4] = value;
                 self.command[i] = u16::from_le_bytes(b) & 0x3ff;
+            }
+            13 if key == 256 => self.latency = value & 0xf8,
+            0x4c..=0x4f if key == 256 => {
+                let mut bytes = self.agp.to_le_bytes();
+                bytes[reg - 0x4c] = value;
+                self.agp = u32::from_le_bytes(bytes) & 0x1f000317;
             }
             60 => self.line[i] = value,
             _ => {}
@@ -204,7 +241,30 @@ impl Snapshot for Ports {
         })
     }
 }
+pub const GPU_START: u32 = 0xfd001800;
+pub const GPU_END: u32 = GPU_START + 255;
+
 impl Ports {
+    pub fn gpu_read(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        let reg = (va - GPU_START) as usize;
+        if !matches!(out.len(), 1 | 2 | 4) || reg + out.len() > 256 {
+            return Err(Fault::Mmio(va));
+        }
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = self.pci.read(256, reg + i);
+        }
+        Ok(())
+    }
+    pub fn gpu_write(&mut self, va: u32, bytes: &[u8]) -> GuestResult<()> {
+        let reg = (va - GPU_START) as usize;
+        if !matches!(bytes.len(), 1 | 2 | 4) || reg + bytes.len() > 256 {
+            return Err(Fault::Mmio(va));
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            self.pci.write(256, reg + i, b);
+        }
+        Ok(())
+    }
     pub(super) fn hal(&mut self, mem: &mut XboxMemory, args: [u32; 6]) -> GuestResult<()> {
         let [bus, slot, reg, buffer, count, write] = args;
         if bus > 255 || slot > 255 || reg > 256 || count > 256 - reg {
@@ -328,6 +388,22 @@ mod tests {
         assert_eq!(p.vector(8), None);
         p.write(0x20, 1, 0x20).unwrap();
         assert_eq!(p.vector(8), Some(0x43));
+    }
+    #[test]
+    fn gpu_config_aperture_and_x86_ports_share_command_and_agp_state() {
+        let mut p = Ports::default();
+        p.gpu_write(GPU_START + 4, &[3, 0]).unwrap();
+        p.write(0xcf8, 4, 0x80010004).unwrap();
+        assert_eq!(p.read(0xcfc, 4, 0), Ok(0x02b00003));
+        p.write(0xcf8, 4, 0x8001004c).unwrap();
+        p.write(0xcfc, 4, 0x04000201).unwrap();
+        let mut data = vec![];
+        p.encode(&mut data);
+        let restored = Ports::decode(&mut Decoder::new(&data)).unwrap();
+        let mut bytes = [0; 4];
+        restored.gpu_read(GPU_START + 0x4c, &mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes), 0x04000201);
+        assert!(p.gpu_write(GPU_END, &[0, 0]).is_err());
     }
     #[test]
     fn fsb_pll_exposes_retail_bus_ratio() {

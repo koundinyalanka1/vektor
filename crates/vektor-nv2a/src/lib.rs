@@ -10,6 +10,7 @@ mod dma;
 mod fragment;
 pub use fragment::FinalCombiner;
 mod graph;
+mod master;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod pipeline_tests;
@@ -106,6 +107,7 @@ pub struct Nv2aState {
     intr: u32,
     enable: u32,
     ramp: dac::Ramp,
+    master: master::Master,
 }
 vektor_common::state_fields!(
     PfifoCommandProcessor {
@@ -131,7 +133,8 @@ vektor_common::state_fields!(Nv2aState {
     pitch,
     intr,
     enable,
-    ramp
+    ramp,
+    master
 });
 
 impl Nv2aState {
@@ -183,7 +186,27 @@ impl Nv2aState {
         Ok(())
     }
     pub fn read(&self, va: u32) -> GuestResult<u32> {
+        let m = &self.master;
+        let t = &m.timer;
         match va {
+            0xfd00_0100 => Ok(self.interrupt_sources()),
+            0xfd00_0140 => Ok(m.irq_mode),
+            0xfd00_0200 => Ok(m.engines),
+            0xfd00_8100 => Ok(m.video_intr),
+            0xfd00_8140 => Ok(m.video_enable),
+            0xfd00_9100 => Ok(t.pending.into()),
+            0xfd00_9140 => Ok(t.enabled.into()),
+            0xfd00_9200 => Ok(t.num.into()),
+            0xfd00_9210 => Ok(t.den.into()),
+            0xfd00_9400 => Ok((t.time << 5) as u32),
+            0xfd00_9410 => Ok((t.time >> 27) as u32),
+            0xfd00_9420 => Ok(t.alarm),
+            0xfd10_0200 => Ok(m.framebuffer[0]),
+            0xfd10_0204 => Ok(m.framebuffer[1]),
+            0xfd40_0100 => Ok(m.graph_intr),
+            0xfd40_0140 => Ok(m.graph_enable),
+            0xfd40_0700 => Ok(u32::from(self.pending())),
+            0xfd68_0500 => Ok(0x0e01),
             START => Ok(self.start),
             INTR => Ok(self.intr),
             ENABLE => Ok(self.enable),
@@ -191,7 +214,27 @@ impl Nv2aState {
         }
     }
     pub fn write(&mut self, va: u32, v: u32) -> GuestResult<()> {
+        let m = &mut self.master;
+        let t = &mut m.timer;
         match va {
+            0xfd00_0140 => m.irq_mode = v & 3,
+            0xfd00_0200 => m.engines = v,
+            0xfd00_8100 => m.video_intr &= !v,
+            0xfd00_8140 => m.video_enable = v,
+            0xfd00_9100 => t.pending &= v & 1 == 0,
+            0xfd00_9140 => t.enabled = v & 1 != 0,
+            0xfd00_9200 => t.ratio(v as u16, t.den),
+            0xfd00_9210 => t.ratio(t.num, v as u16),
+            0xfd00_9400 => t.time = (t.time & !0x7ffffff) | u64::from(v >> 5),
+            0xfd00_9410 => t.time = (t.time & 0x7ffffff) | (u64::from(v & 0x1fffffff) << 27),
+            0xfd00_9420 => {
+                t.alarm = v & !31;
+                t.armed = true;
+            }
+            0xfd10_0200 => m.framebuffer[0] = v,
+            0xfd10_0204 => m.framebuffer[1] = v,
+            0xfd40_0100 => m.graph_intr &= !v,
+            0xfd40_0140 => m.graph_enable = v,
             START => {
                 self.start = v;
                 if self.pitch == 0 {
@@ -205,14 +248,14 @@ impl Nv2aState {
         Ok(())
     }
     pub fn irq(&self) -> bool {
-        self.enable & self.intr != 0
+        self.master.irq_mode & 1 != 0 && self.interrupt_sources() != 0
     }
     pub fn vblank(&mut self, elapsed: u64) -> bool {
         self.dma.vblank();
         self.graph.shaders.vblank();
         self.cycles += elapsed;
         self.intr |= 1;
-        self.enable & self.intr != 0
+        self.irq()
     }
     pub fn scanout(&self, mem: &XboxMemory, pixels: &mut [u32]) -> GuestResult<()> {
         if self.pitch == 0 {

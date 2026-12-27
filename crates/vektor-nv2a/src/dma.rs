@@ -113,6 +113,9 @@ impl Default for Dma {
     }
 }
 impl Dma {
+    pub fn irq(&self) -> bool {
+        self.intr & self.enables != 0
+    }
     pub fn vblank(&mut self) {
         self.frame_words = 0;
         self.pixels_left = FRAME_PIXELS;
@@ -292,7 +295,7 @@ impl Dma {
 
 impl Nv2aState {
     pub fn pending(&self) -> bool {
-        self.dma.pending()
+        self.master.engines & 0x1100 == 0x1100 && self.dma.pending()
     }
     pub fn dma_words(&self) -> u64 {
         self.dma.words

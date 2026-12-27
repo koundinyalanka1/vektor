@@ -67,6 +67,9 @@ impl Mmio for Devices {
     }
     fn read_bytes(&self, d: Device, va: u32, out: &mut [u8]) -> GuestResult<()> {
         match d {
+            Device::Nv2a if matches!(va, ports::GPU_START..=ports::GPU_END) => {
+                self.ports.gpu_read(va, out)
+            }
             Device::Nv2a => self.gpu.read_bytes(va, out),
             Device::Aci => self.aci.read(va, out),
             _ => Err(Fault::Mmio(va)),
@@ -74,6 +77,9 @@ impl Mmio for Devices {
     }
     fn write_bytes(&mut self, d: Device, va: u32, data: &[u8]) -> GuestResult<()> {
         match d {
+            Device::Nv2a if matches!(va, ports::GPU_START..=ports::GPU_END) => {
+                self.ports.gpu_write(va, data)
+            }
             Device::Nv2a => self.gpu.write_bytes(va, data),
             Device::Aci => self.aci.write(va, data),
             _ => Err(Fault::Mmio(va)),
@@ -82,6 +88,11 @@ impl Mmio for Devices {
     fn read(&mut self, d: Device, va: u32) -> GuestResult<u32> {
         match d {
             Device::Apu => self.apu.read(va),
+            Device::Nv2a if matches!(va, ports::GPU_START..=ports::GPU_END) => {
+                let mut out = [0; 4];
+                self.ports.gpu_read(va, &mut out)?;
+                Ok(u32::from_le_bytes(out))
+            }
             Device::Nv2a => self.gpu.read(va),
             Device::Ohci => self.usb.read(va),
             Device::Aci => {
@@ -94,6 +105,9 @@ impl Mmio for Devices {
     fn write(&mut self, d: Device, va: u32, value: u32) -> GuestResult<()> {
         match d {
             Device::Apu => self.apu.write(va, value),
+            Device::Nv2a if matches!(va, ports::GPU_START..=ports::GPU_END) => {
+                self.ports.gpu_write(va, &value.to_le_bytes())
+            }
             Device::Nv2a => self.gpu.write(va, value),
             Device::Ohci => self.usb.write(va, value),
             Device::Aci => self.aci.write(va, &value.to_le_bytes()),
@@ -383,6 +397,7 @@ impl XboxCore {
         self.service_audio(end)?;
         self.service_gpu(profile.as_deref_mut())?;
         let started = profile.as_ref().map(|_| Instant::now());
+        self.devices.gpu.advance_timer(end);
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
         if self.state == State::Monitor {
             monitor::render(
@@ -439,6 +454,7 @@ impl XboxCore {
     ) -> GuestResult<()> {
         while self.kernel.cycles < end {
             let now = self.kernel.cycles;
+            self.devices.gpu.advance_timer(now);
             self.kernel.service_io(&mut self.memory)?;
             self.devices
                 .usb
@@ -452,6 +468,7 @@ impl XboxCore {
                 .unwrap_or(end)
                 .min(self.kernel.timer_deadline().unwrap_or(end))
                 .min(self.kernel.io_deadline().unwrap_or(end))
+                .min(self.devices.gpu.timer_deadline().unwrap_or(end))
                 .min(usb)
                 .min(sound)
                 .min(end);

@@ -118,6 +118,7 @@ impl Nv2aState {
         };
         let ramp = &self.ramp;
         *value = match va {
+            0xfd00_8100 => self.master.video_intr as u8,
             MASK => ramp.mask,
             READ => {
                 if ramp.reading {
