@@ -32,6 +32,7 @@ jobs:
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
       - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
+      - run: cargo +stable run --locked --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5
       - name: Collect desktop core, runner and test disc
         shell: bash
         run: |

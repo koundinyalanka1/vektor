@@ -6,7 +6,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Guest sound, interrupt delivery, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. MCPX voice programming, interrupt delivery, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 
@@ -37,6 +37,14 @@ cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output targ
 ```
 
 The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
+
+### Test guest audio
+
+The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz.
+
+```sh
+cargo run --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5 --audio-output target/check.wav
+```
 
 ### Homebrew and saves
 

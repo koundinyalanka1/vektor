@@ -204,17 +204,27 @@ fn lookup(table: &[u32], va: u32) -> Option<u32> {
 pub enum Device {
     Nv2a,
     Apu,
+    Aci,
     Ohci,
 }
 fn device(va: u32) -> Option<Device> {
     match va {
         0xfd00_0000..=0xfdff_ffff => Some(Device::Nv2a),
         0xfe80_0000..=0xfe87_ffff => Some(Device::Apu),
+        0xfec0_0000..=0xfec0_0fff => Some(Device::Aci),
         0xfed0_0000..=0xfed0_0fff => Some(Device::Ohci),
         _ => None,
     }
 }
 pub trait Mmio {
+    // ACI packs independent 8- and 16-bit registers into each dword. Device
+    // writes must preserve untouched lanes, especially write-one-to-clear bits.
+    fn read_bytes(&self, _device: Device, va: u32, _out: &mut [u8]) -> GuestResult<()> {
+        Err(Fault::Mmio(va))
+    }
+    fn write_bytes(&mut self, _device: Device, va: u32, _data: &[u8]) -> GuestResult<()> {
+        Err(Fault::Mmio(va))
+    }
     fn read(&mut self, device: Device, va: u32) -> GuestResult<u32>;
     fn write(&mut self, device: Device, va: u32, value: u32) -> GuestResult<()>;
 }
@@ -236,9 +246,15 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         })
     }
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        if let Some(d) = device(va) {
+            return self.devices.read_bytes(d, va, out);
+        }
         self.memory.copy_from_guest(va, out)
     }
     fn write_bytes(&mut self, va: u32, data: &[u8]) -> GuestResult<()> {
+        if let Some(d) = device(va) {
+            return self.devices.write_bytes(d, va, data);
+        }
         self.memory.copy_to_guest(va, data)
     }
     fn read32(&mut self, va: u32) -> GuestResult<u32> {

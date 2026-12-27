@@ -80,3 +80,32 @@ pub fn xiso() -> Vec<u8> {
     disc[35 * sector..].copy_from_slice(&file);
     disc
 }
+
+/// A diagnostic guest that queues 1,000 stereo pairs through the AC'97
+/// bus master, sleeps, reads completion flags and acknowledges the IRQ.
+pub fn audio_xbe() -> Vec<u8> {
+    let mut file = xbe();
+    put(&mut file, 0x1808, 0x8000_0063); // KeDelayExecutionThread
+    let code = [
+        0xc7, 5, 0x10, 1, 0xc0, 0xfe, 0, 0x14, 1, 0, // BDBAR
+        0xc6, 5, 0x15, 1, 0xc0, 0xfe, 2, // LVI
+        0xc6, 5, 0x1b, 1, 0xc0, 0xfe, 0x1d, // CR
+        0x68, 0x20, 0x14, 1, 0, 0x6a, 0, 0x6a, 0, 0xff, 0x15, 8, 0x18, 1, 0, 0x0f, 0xb7, 5, 0x16,
+        1, 0xc0, 0xfe, // MOVZX EAX,SR
+        0xa3, 0, 0, 0x23, 0x80, 0x66, 0xc7, 5, 0x16, 1, 0xc0, 0xfe, 0x1c, 0, // W1C
+        0x0f, 0xb6, 5, 0x14, 1, 0xc0, 0xfe, // MOVZX EAX,CIV
+        0xa3, 4, 0, 0x23, 0x80, 0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0,
+    ];
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    for (i, samples) in [800, 800, 400].into_iter().enumerate() {
+        put(&mut file, 0x1400 + i * 8, 0x11900);
+        put(&mut file, 0x1404 + i * 8, 0x8000_0000 | samples);
+    }
+    file[0x1420..0x1428].copy_from_slice(&(-220000i64).to_le_bytes());
+    // Channel identification impulses of opposite polarity, with silence
+    // between pulses. Reusing a buffer exercises descriptor boundaries.
+    put(&mut file, 0x1900, 0x0000_1000);
+    put(&mut file, 0x1900 + 100 * 4, 0xe000_0000);
+    put(&mut file, 0x1900 + 399 * 4, 0x0800_f800);
+    file
+}

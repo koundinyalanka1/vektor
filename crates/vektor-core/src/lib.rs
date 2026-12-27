@@ -4,7 +4,7 @@ mod monitor;
 mod ohci;
 pub mod probe;
 use std::{collections::VecDeque, io, path::Path};
-use vektor_apu::Mixer;
+use vektor_apu::{Mixer, aci::Aci};
 use vektor_common::*;
 use vektor_cpu::{BlockCache, Exit, X86Cpu};
 use vektor_kernel::{Effect, KernelState};
@@ -28,14 +28,32 @@ pub enum State {
 struct Devices {
     gpu: Nv2aState,
     mixer: Mixer,
+    aci: Aci,
     xid: [[u8; 20]; 4],
     usb: ohci::Ohci,
 }
 impl Mmio for Devices {
+    fn read_bytes(&self, d: Device, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        match d {
+            Device::Aci => self.aci.read(va, out),
+            _ => Err(Fault::Mmio(va)),
+        }
+    }
+    fn write_bytes(&mut self, d: Device, va: u32, data: &[u8]) -> GuestResult<()> {
+        match d {
+            Device::Aci => self.aci.write(va, data),
+            _ => Err(Fault::Mmio(va)),
+        }
+    }
     fn read(&mut self, d: Device, va: u32) -> GuestResult<u32> {
         match d {
             Device::Nv2a => self.gpu.read(va),
             Device::Ohci => self.usb.read(va),
+            Device::Aci => {
+                let mut bytes = [0; 4];
+                self.aci.read(va, &mut bytes)?;
+                Ok(u32::from_le_bytes(bytes))
+            }
             _ => Err(Fault::Mmio(va)),
         }
     }
@@ -43,6 +61,7 @@ impl Mmio for Devices {
         match d {
             Device::Nv2a => self.gpu.write(va, value),
             Device::Ohci => self.usb.write(va, value),
+            Device::Aci => self.aci.write(va, &value.to_le_bytes()),
             _ => Err(Fault::Mmio(va)),
         }
     }
@@ -70,6 +89,7 @@ pub struct XboxCore {
     state: State,
     video: Vec<u32>,
     audio: [i16; AUDIO_FRAMES * 2],
+    audio_position: usize,
     frame: u64,
     last_eip: u32,
 }
@@ -160,6 +180,7 @@ impl XboxCore {
             gpu_clock: Clock::default(),
             video: vec![0; WIDTH * HEIGHT],
             audio: [0; AUDIO_FRAMES * 2],
+            audio_position: 0,
             frame: 0,
         })
     }
@@ -227,6 +248,9 @@ impl XboxCore {
     pub fn usb_irq(&self) -> bool {
         self.devices.usb.irq()
     }
+    pub fn aci_irq(&self) -> bool {
+        self.devices.aci.irq()
+    }
     pub fn run_frame(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
         if let State::Faulted(e) = self.state {
             return Err(e);
@@ -241,6 +265,8 @@ impl XboxCore {
     }
     fn step(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
         self.devices.xid = pads.map(Pad::xid);
+        self.devices.mixer.frame(&mut self.audio);
+        self.audio_position = 0;
         let end = self.kernel.cycles + self.cpu_clock.frame(CPU_HZ);
         if self.state == State::Running {
             self.execute_until(end)?
@@ -250,8 +276,8 @@ impl XboxCore {
         self.devices
             .usb
             .advance(end, &mut self.memory, &self.devices.xid);
+        self.service_audio(end);
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
-        self.devices.mixer.frame(&mut self.audio);
         if self.state == State::Monitor {
             monitor::render(
                 &mut self.video,
@@ -265,6 +291,25 @@ impl XboxCore {
         self.frame += 1;
         Ok(())
     }
+    // MCPX works in quanta of 32 stereo frames. Derive deadlines from the
+    // absolute sample index so rounding never accumulates across video frames.
+    fn service_audio(&mut self, now: u64) -> Option<u64> {
+        const QUANTUM: usize = 32;
+        while self.audio_position < AUDIO_FRAMES {
+            let next = self.audio_position + QUANTUM;
+            let samples = u128::from(self.frame) * AUDIO_FRAMES as u128 + next as u128;
+            let deadline = (samples * u128::from(CPU_HZ) / AUDIO_HZ as u128) as u64;
+            if now < deadline {
+                return self.devices.aci.running().then_some(deadline);
+            }
+            self.devices.aci.mix(
+                self.memory.ram(),
+                &mut self.audio[2 * self.audio_position..2 * next],
+            );
+            self.audio_position = next;
+        }
+        None
+    }
     fn execute_until(&mut self, end: u64) -> GuestResult<()> {
         while self.kernel.cycles < end {
             let now = self.kernel.cycles;
@@ -272,12 +317,14 @@ impl XboxCore {
                 .usb
                 .advance(now, &mut self.memory, &self.devices.xid);
             let usb = self.devices.usb.deadline().unwrap_or(end);
+            let sound = self.service_audio(now).unwrap_or(end);
             let next = self
                 .kernel
                 .scheduler
                 .deadline(now)
                 .unwrap_or(end)
                 .min(usb)
+                .min(sound)
                 .min(end);
             let budget = ((next - now) / OP_CYCLES).min(SLICE as u64) as u32;
             if budget == 0 {

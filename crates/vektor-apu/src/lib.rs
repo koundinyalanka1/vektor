@@ -1,5 +1,6 @@
 //! Deterministic mono/stereo PCM and Xbox ADPCM mixer. Guest MCPX register programming is pending.
 #![forbid(unsafe_code)]
+pub mod aci;
 mod adpcm;
 
 use std::ops::Range;

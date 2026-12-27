@@ -5,16 +5,41 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
-use vektor_common::{HEIGHT, Pad, RamSize, WIDTH};
+use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, HEIGHT, Pad, RamSize, WIDTH};
 use vektor_core::{XboxCore, probe};
 
-const HELP: &str = "vektor [PATH | --probe] [--frames N] [--ram 64|128] [--buttons HEX]
+const HELP: &str =
+    "vektor [PATH | --probe | --audio-probe] [--frames N] [--ram 64|128] [--buttons HEX]
        [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe PATH.xbe|PATH.xiso
 
 PATH may be an XBE, an Xbox disc image, or a directory containing default.xbe.
 Omit content for the RetroPad monitor. Default duration is one 60 Hz frame.";
 
+fn wave(path: PathBuf, frames: u64) -> io::Result<io::BufWriter<File>> {
+    let size = u32::try_from(frames)
+        .ok()
+        .and_then(|n| n.checked_mul(AUDIO_FRAMES as u32 * 4))
+        .filter(|n| *n <= u32::MAX - 36)
+        .ok_or_else(|| io::Error::other("audio exceeds RIFF size limit"))?;
+    let mut dest = io::BufWriter::new(File::create_new(path)?);
+    dest.write_all(b"RIFF")?;
+    dest.write_all(&(size + 36).to_le_bytes())?;
+    dest.write_all(b"WAVEfmt ")?;
+    for word in [
+        16u32,
+        0x0002_0001,
+        AUDIO_HZ as u32,
+        AUDIO_HZ as u32 * 4,
+        0x0010_0004,
+    ] {
+        dest.write_all(&word.to_le_bytes())?;
+    }
+    dest.write_all(b"data")?;
+    dest.write_all(&size.to_le_bytes())?;
+    Ok(dest)
+}
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -32,7 +57,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut save = None;
     let mut ram = RamSize::Retail;
     let mut pads = [Pad::default(); 4];
-    let mut builtin = false;
+    let mut builtin = None;
+    let mut audio_path = None;
+    let mut expected_audio = None;
     let mut trace = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
@@ -62,7 +89,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--expect-video" => {
                 expected = Some(u64::from_str_radix(value()?.trim_start_matches("0x"), 16)?)
             }
-            "--probe" if !builtin && path.is_none() => builtin = true,
+            "--audio-output" => audio_path = Some(PathBuf::from(value()?)),
+            "--expect-audio" => {
+                expected_audio = Some(u64::from_str_radix(value()?.trim_start_matches("0x"), 16)?)
+            }
+            "--probe" | "--audio-probe" if builtin.is_none() && path.is_none() => {
+                builtin = Some(if arg == "--probe" {
+                    probe::xbe()
+                } else {
+                    probe::audio_xbe()
+                });
+            }
             "--make-probe" => {
                 let dest = PathBuf::from(value()?);
                 let bytes = match dest.extension().and_then(|s| s.to_str()) {
@@ -73,21 +110,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 File::create_new(dest)?.write_all(&bytes)?;
                 return Ok(());
             }
-            s if !s.starts_with('-') && !builtin && path.is_none() => path = Some(PathBuf::from(s)),
+            s if !s.starts_with('-') && builtin.is_none() && path.is_none() => {
+                path = Some(PathBuf::from(s))
+            }
             _ => return Err(format!("unexpected argument {arg}\n{HELP}").into()),
         }
     }
     if frames == 0 {
         return Err("frames must be positive".into());
     }
-    let mut core = if builtin {
-        XboxCore::boot(Some(&probe::xbe()), ram)?
+    let mut core = if let Some(image) = builtin {
+        XboxCore::boot(Some(&image), ram)?
     } else {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
     if trace {
         core.enable_kernel_trace()
     }
+    let mut sound = audio_path.map(|p| wave(p, frames)).transpose()?;
+    let mut audio_hash = 0xcbf29ce484222325u64;
     for _ in 0..frames {
         let step = core.run_frame(pads);
         if trace {
@@ -110,6 +151,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(f) = step {
             return Err(format!("frame {} EIP={:08x}: {f}", core.frames(), core.eip()).into());
         }
+        let data: [[u8; 2]; AUDIO_FRAMES * 2] =
+            std::array::from_fn(|index| core.audio()[index].to_le_bytes());
+        for &b in data.as_flattened() {
+            audio_hash = (audio_hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        if let Some(dest) = sound.as_mut() {
+            dest.write_all(data.as_flattened())?;
+        }
+    }
+    if let Some(dest) = sound.as_mut() {
+        dest.flush()?;
     }
     let mut hash = 0xcbf29ce484222325u64;
     for pixel in core.video() {
@@ -118,7 +170,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "state={:?} frames={} cycles={} eip={:08x} decodes={} chains={} video={hash:016x}",
+        "state={:?} frames={} cycles={} eip={:08x} decodes={} chains={} video={hash:016x} audio={audio_hash:016x}",
         core.state(),
         core.frames(),
         core.cycles(),
@@ -133,6 +185,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             file.write_all(&p.to_be_bytes()[1..])?
         }
         file.flush()?;
+    }
+    if let Some(v) = expected_audio {
+        if v != audio_hash {
+            return Err(format!("expected audio {v:016x}").into());
+        }
     }
     if let Some(v) = expected {
         if v != hash {

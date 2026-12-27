@@ -11,6 +11,7 @@ use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, FPS, HEIGHT, Pad, RamSize, WIDTH};
 use vektor_core::{State, XboxCore};
 
 struct Session {
+    pending: Vec<i16>,
     machine: XboxCore,
     path: Option<PathBuf>,
     save: Option<PathBuf>,
@@ -118,6 +119,7 @@ impl Frontend {
         };
         self.stop_motors();
         self.session = Some(Session {
+            pending: Vec::new(),
             machine,
             path,
             ram,
@@ -189,7 +191,8 @@ impl Frontend {
             unsafe { poll() }
         }
         let pads = std::array::from_fn(|port| self.pad(port));
-        let m = &mut self.session.as_mut().unwrap().machine;
+        let session = self.session.as_mut().unwrap();
+        let m = &mut session.machine;
         for (port, unplugged) in self.unplugged.iter().enumerate() {
             m.connect_controller(port, !unplugged);
         }
@@ -198,8 +201,28 @@ impl Frontend {
         let eip = m.eip();
         unsafe {
             if let Some(cb) = self.batch {
-                cb(m.audio().as_ptr(), AUDIO_FRAMES);
+                // Keep up to three 60 Hz batches, retaining the newest samples if
+                // the frontend stalls. Guest DMA timing never waits on the host.
+                let pending = &mut session.pending;
+                if error.is_some() {
+                    pending.clear();
+                }
+                if pending.is_empty() {
+                    let frames = cb(m.audio().as_ptr(), AUDIO_FRAMES).min(AUDIO_FRAMES);
+                    pending.extend_from_slice(&m.audio()[2 * frames..]);
+                } else {
+                    pending.extend_from_slice(m.audio());
+                    let drop = pending.len().saturating_sub(6 * AUDIO_FRAMES);
+                    pending.drain(..drop);
+                    let frames = pending.len() / 2;
+                    let accepted = cb(pending.as_ptr(), frames).min(frames);
+                    pending.drain(..2 * accepted);
+                }
             } else if let Some(cb) = self.audio {
+                for sample in session.pending.chunks_exact(2) {
+                    cb(sample[0], sample[1]);
+                }
+                session.pending.clear();
                 for sample in m.audio().chunks_exact(2) {
                     cb(sample[0], sample[1])
                 }
@@ -360,6 +383,7 @@ extern "C" fn retro_reset() {
     guard(|f| {
         f.stop_motors();
         if let Some(session) = &mut f.session {
+            session.pending.clear();
             let result = XboxCore::load_with_saves(
                 session.path.as_deref(),
                 session.ram,
@@ -464,6 +488,42 @@ mod tests {
             let color = unsafe { *data.cast::<u32>().add(352 * 640 + 27) };
             BUTTON.store(color == 0x61f1bb, SeqCst);
         }
+    }
+    #[test]
+    fn guest_audio_survives_short_batch_writes() {
+        static CAPTURE: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn capture(samples: *const i16, n: usize) -> usize {
+            let Ok(mut dst) = CAPTURE.try_lock() else {
+                return 0;
+            };
+            let count = if dst.is_empty() { n / 2 } else { n };
+            // SAFETY: Only read pairs offered by this synchronous batch.
+            let src = unsafe { std::slice::from_raw_parts(samples, 2 * count) };
+            dst.extend_from_slice(src);
+            count
+        }
+        let machine =
+            XboxCore::boot(Some(&vektor_core::probe::audio_xbe()), RamSize::Retail).unwrap();
+        let mut f = Frontend {
+            batch: Some(capture),
+            session: Some(Session {
+                pending: Vec::new(),
+                machine,
+                path: None,
+                save: None,
+                ram: RamSize::Retail,
+            }),
+            ..Frontend::default()
+        };
+        f.run();
+        assert_eq!(CAPTURE.lock().unwrap().len(), 800);
+        f.run();
+        let dst = CAPTURE.lock().unwrap();
+        assert_eq!(dst.len(), 3200);
+        assert_eq!(dst[0], 4096);
+        assert_eq!(dst[800], 4096);
+        assert_eq!(dst[1801], -8192);
+        assert!(dst[2000..].iter().all(|&x| x == 0));
     }
     #[test]
     fn libretro_lifecycle() {
