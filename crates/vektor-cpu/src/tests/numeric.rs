@@ -63,11 +63,11 @@ fn x87_faulting_store_retries_without_losing_top() {
 #[test]
 fn x87_full_stack_and_mmx_transition() {
     let (mut cpu, mut bus, mut cache) = program(&[0xd9, 0xe8].repeat(9));
-    assert!(matches!(
-        cpu.run(&mut bus, &mut cache, 9),
-        Err(Fault::Unsupported(_))
-    ));
-    assert_eq!(cpu.eip, 16);
+    cpu.run(&mut bus, &mut cache, 9).unwrap();
+    assert_eq!(cpu.eip, 18);
+    assert_eq!(cpu.numeric.status_word() & 0x3a41, 0x3a41);
+    assert!(cpu.numeric.st(0).unwrap().is_nan());
+    assert_eq!(cpu.numeric.st(1), Some(1.));
     let (mut cpu, mut bus, mut cache) = program(&[
         0xd9, 0xe8, // FLD1 writes physical slot 7
         0x0f, 0x7f, 0x3b, // MOVQ [ebx], mm7
@@ -260,8 +260,9 @@ fn x87_control_word_precision_and_fast_mode_are_observable() {
 #[test]
 fn x87_masked_zero_divisor_sets_status_and_unmasked_stops_before_pop() {
     for masked in [true, false] {
-        let (mut cpu, mut bus, mut cache) =
-            program(&[0xd9, 0x2b, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9]);
+        let (mut cpu, mut bus, mut cache) = program(&[
+            0xd9, 0x2b, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xdf, 0xe0, 0x9b,
+        ]);
         bus.write32(256, if masked { 0x37f } else { 0x37b })
             .unwrap();
         let result = cpu.run(&mut bus, &mut cache, 4);
@@ -270,8 +271,11 @@ fn x87_masked_zero_divisor_sets_status_and_unmasked_stops_before_pop() {
             result.unwrap();
             assert_eq!(cpu.numeric.st(0), Some(f64::INFINITY));
         } else {
-            assert!(matches!(result, Err(Fault::Unsupported(_))));
-            assert_eq!(cpu.eip, 6);
+            result.unwrap();
+            cpu.run(&mut bus, &mut cache, 1).unwrap(); // FNSTSW does not wait
+            assert_eq!(cpu.gpr[EAX] & 0x8084, 0x8084);
+            assert_eq!(cpu.run(&mut bus, &mut cache, 1), Err(Fault::FloatingPoint));
+            assert_eq!(cpu.eip, 10);
             assert_eq!(cpu.numeric.st(0), Some(0.));
             assert_eq!(cpu.numeric.st(1), Some(1.));
         }
@@ -597,4 +601,59 @@ fn partial_remainder_converges_with_wide_input() {
     cpu.run(&mut bus, &mut cache, 2).unwrap();
     assert_eq!(cpu.numeric.status_word() & 0x400, 0);
     assert_eq!(cpu.numeric.st(0), Some(1.));
+}
+
+#[test]
+fn masked_x87_underflow_stores_indefinite_and_unmasked_keeps_memory() {
+    for masked in [true, false] {
+        let (mut cpu, mut bus, mut cache) = program(&[
+            0xd9, 0x2b, // fldcw [ebx]
+            0xdb, 0x5b, 4, // fistp dword [ebx+4]
+            0xdf, 0xe0, // fnstsw ax
+            0xdb, 0xe2, 0x9b, // fnclex; fwait
+        ]);
+        bus.write32(256, if masked { 0x37f } else { 0x37e })
+            .unwrap();
+        bus.write32(260, 123).unwrap();
+        cpu.run(&mut bus, &mut cache, 5).unwrap();
+        assert_eq!(cpu.gpr[EAX] & 0xbac1, if masked { 0x841 } else { 0x80c1 });
+        assert_eq!(bus.read32(260), Ok(if masked { 0x80000000 } else { 123 }));
+        assert_eq!(cpu.numeric.status_word() & 0x80ff, 0);
+    }
+}
+
+#[test]
+fn deferred_x87_trap_retries_fwait_after_guest_clears_exception() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x0f, 1, 0x1d, 96, 0, 0, 0, 0xd9, 0x2b, 0xd9, 0xe8, 0xd9, 0xee, 0xde,
+        0xf9, // unmasked 1/0
+        0x41, 0x9b, // inc ecx; fwait
+    ]);
+    cpu.gpr[4] = 512;
+    bus.write32(256, 0x37b).unwrap();
+    bus.write_bytes(96, &[135, 0, 112, 0, 0, 0]).unwrap();
+    bus.write32(240, 0x80040).unwrap();
+    bus.write32(244, 0x8e00).unwrap();
+    bus.write_bytes(64, &[0xdb, 0xe2, 0xcf]).unwrap();
+    cpu.run(&mut bus, &mut cache, 7).unwrap();
+    assert_eq!(cpu.gpr[ECX], 1);
+    assert_eq!((cpu.eip, bus.read32(500)), (64, Ok(16)));
+    assert_eq!(cpu.numeric.st(0), Some(0.));
+    assert_eq!(cpu.numeric.st(1), Some(1.));
+    cpu.run(&mut bus, &mut cache, 3).unwrap();
+    assert_eq!((cpu.eip, cpu.gpr[4]), (17, 512));
+}
+#[test]
+fn sse_division_trap_uses_vector_19_and_preserves_destination() {
+    let (mut cpu, mut bus, mut cache) = program(&[0x0f, 1, 0x1d, 96, 0, 0, 0, 0x0f, 0x5e, 0xc1]);
+    cpu.gpr[4] = 512;
+    cpu.numeric.mxcsr &= !(1 << 9);
+    cpu.numeric.xmm[0] = [1f32.to_bits(); 4];
+    bus.write_bytes(96, &[159, 0, 112, 0, 0, 0]).unwrap();
+    bus.write32(264, 0x80040).unwrap();
+    bus.write32(268, 0x8e00).unwrap();
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!((cpu.eip, bus.read32(500)), (64, Ok(7)));
+    assert_eq!(cpu.numeric.mxcsr & 63, 4);
+    assert_eq!(cpu.numeric.xmm[0], [1f32.to_bits(); 4]);
 }

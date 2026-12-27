@@ -17,7 +17,7 @@ const OVERFLOW: u16 = 8;
 const UNDERFLOW: u16 = 16;
 const INEXACT: u16 = 32;
 const ROUND_UP: u16 = 1 << 9;
-const INDEFINITE: Extended = Extended {
+pub(super) const INDEFINITE: Extended = Extended {
     sign_exp: 0xffff,
     significand: INT | QUIET,
 };

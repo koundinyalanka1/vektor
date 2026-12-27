@@ -78,6 +78,9 @@ impl Default for NumericState {
     }
 }
 impl NumericState {
+    pub(super) fn pending(&self) -> bool {
+        self.status & !self.control & 63 != 0
+    }
     pub fn status_word(&self) -> u16 {
         self.status | ((self.top as u16) << 11)
     }
@@ -115,6 +118,23 @@ impl X86Cpu {
         bus: &mut impl Bus,
         fast: bool,
     ) -> GuestResult<()> {
+        self.numeric_access(op)?;
+        if self.numeric.pending() {
+            match op {
+                NumericOp::X87 { opcode, modrm, .. } => {
+                    let no_wait = if modrm >= 192 {
+                        matches!((opcode, modrm), (0xdb, 0xe0..=0xe4) | (0xdf, 0xe0))
+                    } else {
+                        matches!(opcode, 0xd9 | 0xdd) && (modrm >> 3) & 7 >= 6
+                    };
+                    if !no_wait {
+                        return Err(Fault::FloatingPoint);
+                    }
+                }
+                NumericOp::Mmx { .. } | NumericOp::Emms => return Err(Fault::FloatingPoint),
+                _ => {}
+            }
+        }
         match op {
             NumericOp::X87 {
                 opcode,
@@ -126,7 +146,12 @@ impl X86Cpu {
                     Source::Mem(address) => Some(address.resolve(self)),
                     _ => None,
                 };
-                self.x87(opcode, ext, rm, bus, fast, short)?;
+                // Latch an unmasked exception on the generating operation.
+                // The next waiting operation takes #MF at its own EIP.
+                match self.x87(opcode, ext, rm, bus, fast, short) {
+                    Ok(()) | Err(Fault::FloatingPoint) => {}
+                    Err(e) => return Err(e),
+                }
                 let control = match data {
                     Some(_) => matches!(opcode, 0xd9 | 0xdd) && ext >= 4,
                     None => matches!((opcode, modrm), (0xdb, 0xe0..=0xe4) | (0xdf, 0xe0)),

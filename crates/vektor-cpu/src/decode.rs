@@ -232,7 +232,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 repeat,
             })
         }
-        0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
+        0x90 => Op::Nop,
+        0x9b => Op::System(SysOp::Wait),
         0x27 | 0x2f | 0x37 | 0x3f | 0xd4 | 0xd5 => {
             if opcode >= 0xd4 {
                 src = Imm(r.byte()? as u32);
@@ -582,6 +583,23 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     })
                 }
                 _ if repeat => return Err(bad),
+                6 => Op::System(SysOp::ClearTs),
+                8 | 9 => Op::Nop, // Coherent bus, no separate CPU data cache.
+                0x20..=0x23 => {
+                    let m = r.byte()?;
+                    let id = (m >> 3) & 7;
+                    if second & 1 == 0 && !matches!(id, 0 | 2..=4) {
+                        return Err(bad);
+                    }
+                    src = Reg(m & 7);
+                    Op::System(SysOp::Special {
+                        debug: second & 1 != 0,
+                        write: second & 2 != 0,
+                        id,
+                    })
+                }
+                0x30 | 0x32 => Op::System(SysOp::Msr(second == 0x30)),
+                0x34 | 0x35 => Op::System(SysOp::Sysenter(second == 0x34)),
                 0x31 => Op::Integer(IntOp::Timestamp),
                 0xa2 => Op::Integer(IntOp::CpuId),
                 0x77 if width == Dword => Op::Numeric(NumericOp::Emms),

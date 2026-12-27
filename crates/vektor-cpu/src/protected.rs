@@ -7,6 +7,15 @@ use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SysOp {
     Halt,
+    Wait,
+    ClearTs,
+    Special {
+        debug: bool,
+        write: bool,
+        id: u8,
+    },
+    Msr(bool),
+    Sysenter(bool),
     Port {
         input: bool,
         string: Option<super::AddressMode>,
@@ -245,7 +254,7 @@ impl X86Cpu {
         Ok(())
     }
     fn save_frame(&mut self, bus: &mut impl Bus, w: Width, values: &[u32]) -> GuestResult<()> {
-        let mut buf = [0u8; 12];
+        let mut buf = [0u8; 16];
         let n = w.bytes();
         for (slot, value) in buf.chunks_exact_mut(n).zip(values) {
             slot.copy_from_slice(&value.to_le_bytes()[..n]);
@@ -258,6 +267,18 @@ impl X86Cpu {
         Ok(())
     }
     fn interrupt(&mut self, bus: &mut impl Bus, vector: u8, ret: u32) -> GuestResult<u32> {
+        self.gate(bus, vector, ret, None)
+    }
+    fn gate(
+        &mut self,
+        bus: &mut impl Bus,
+        vector: u8,
+        ret: u32,
+        error: Option<u32>,
+    ) -> GuestResult<u32> {
+        if self.system.selectors[1] & 3 != 0 {
+            return Err(Fault::Unsupported("privilege-changing interrupt"));
+        }
         let p = self
             .system
             .idt
@@ -272,11 +293,13 @@ impl X86Cpu {
         let cs = (lo >> 16) as u16;
         let base = self.segment(bus, 1, cs)?;
         let flags = self.flags.materialize();
-        self.save_frame(
-            bus,
-            Dword,
-            &[ret, u32::from(self.system.selectors[1]), flags],
-        )?;
+        let frame = [
+            error.unwrap_or(0),
+            ret,
+            u32::from(self.system.selectors[1]),
+            flags,
+        ];
+        self.save_frame(bus, Dword, &frame[usize::from(error.is_none())..])?;
         self.flags.load_flags(
             flags & !(0x4100 | if kind == 0x8e { 512 } else { 0 }),
             Dword,
@@ -287,6 +310,46 @@ impl X86Cpu {
     }
     pub fn interruptible(&self) -> bool {
         self.system.shadow == 0 && self.flags.interrupts()
+    }
+    pub(super) fn timestamp(&self) -> u64 {
+        self.tsc.wrapping_add(self.system.tsc_offset)
+    }
+    pub(super) fn numeric_access(&self, op: super::NumericOp) -> GuestResult<()> {
+        use super::NumericOp::*;
+        let cr0 = self.system.cr[0];
+        let em = cr0 & 4 != 0;
+        let osfxsr = self.system.cr[4] & 512 != 0;
+        match op {
+            Sse { opcode: 0x18, .. }
+            | Sse {
+                opcode: 0xae,
+                reg: 7,
+                ..
+            } => return Ok(()),
+            Sse {
+                opcode: 0xae,
+                reg: 0 | 1,
+                ..
+            } => {}
+            X87 { .. } if em => return Err(Fault::DeviceUnavailable),
+            Sse { .. } if !osfxsr || em => {
+                return Err(Fault::Instruction {
+                    eip: self.eip,
+                    opcode: 15,
+                });
+            }
+            Mmx { .. } | Emms if em => {
+                return Err(Fault::Instruction {
+                    eip: self.eip,
+                    opcode: 15,
+                });
+            }
+            _ => {}
+        }
+        if cr0 & 8 != 0 {
+            return Err(Fault::DeviceUnavailable);
+        }
+        Ok(())
     }
     pub fn halted(&self) -> bool {
         self.system.halted
@@ -317,6 +380,19 @@ impl X86Cpu {
         let vector = match e {
             Fault::Instruction { .. } => 6,
             Fault::Divide { .. } => 0,
+            Fault::DeviceUnavailable => 7,
+            Fault::FloatingPoint => 16,
+            Fault::Simd => {
+                if self.system.cr[4] & 0x400 != 0 {
+                    19
+                } else {
+                    6
+                }
+            }
+            Fault::Protection(code) => {
+                self.eip = self.gate(bus, 13, self.eip, Some(code))?;
+                return Ok(());
+            }
             _ => return Err(e),
         };
         self.eip = self.interrupt(bus, vector, self.eip)?;
@@ -336,6 +412,23 @@ impl X86Cpu {
         bus: &mut impl Bus,
         next: &mut u32,
     ) -> GuestResult<()> {
+        if self.system.selectors[1] & 3 != 0
+            && matches!(
+                op,
+                SysOp::Halt
+                    | SysOp::ClearTs
+                    | SysOp::Special { .. }
+                    | SysOp::Msr(_)
+                    | SysOp::Sysenter(false)
+                    | SysOp::Group(2 | 3 | 10 | 11 | 14 | 15)
+                    | SysOp::Enable(_)
+                    | SysOp::Port { .. }
+                    | SysOp::Far(_)
+                    | SysOp::Return { .. }
+            )
+        {
+            return Err(Fault::Protection(0));
+        }
         let w = i.width;
         let n = w.bytes() as u32;
         let sp = self.gpr[ESP];
@@ -346,6 +439,101 @@ impl X86Cpu {
             w
         };
         match op {
+            SysOp::Wait => {
+                if self.system.cr[0] & 10 == 10 {
+                    return Err(Fault::DeviceUnavailable);
+                }
+                if self.numeric.pending() {
+                    return Err(Fault::FloatingPoint);
+                }
+            }
+            SysOp::ClearTs => self.system.cr[0] &= !8,
+            SysOp::Special { debug, write, id } => {
+                let slot = if debug {
+                    let mut n = id as usize;
+                    if matches!(n, 4 | 5) {
+                        if self.system.cr[4] & 8 != 0 {
+                            return Err(Fault::Instruction {
+                                eip: self.eip,
+                                opcode: 0x0f,
+                            });
+                        }
+                        n += 2;
+                    }
+                    &mut self.system.dr[n]
+                } else {
+                    &mut self.system.cr[id as usize]
+                };
+                if write {
+                    let Source::Reg(idx) = src else {
+                        unreachable!()
+                    };
+                    let value = self.gpr[idx as usize];
+                    *slot = match (debug, id) {
+                        (false, 0) => {
+                            if value & 0x80000001 != 0x80000001 {
+                                return Err(Fault::Unsupported("leaving paged protected mode"));
+                            }
+                            if value & 0x60000000 == 0x20000000 {
+                                return Err(Fault::Protection(0));
+                            }
+                            (value & 0xe005003f) | 16
+                        }
+                        (false, 3) => value & 0xfffff018,
+                        (false, 4) if value & !0x7ff != 0 => return Err(Fault::Protection(0)),
+                        (true, 4 | 6) => (value & 0xe00f) | 0xffff0ff0,
+                        (true, 5 | 7) => (value & 0xffff23ff) | 0x400,
+                        _ => value,
+                    }
+                } else {
+                    let value = *slot;
+                    src.write(value, self, bus, Dword)?;
+                }
+            }
+            SysOp::Msr(write) => {
+                let msr = self.gpr[1];
+                let v = u64::from(self.gpr[0]) | (u64::from(self.gpr[2]) << 32);
+                let result = match (msr, write) {
+                    (0x10, true) => {
+                        self.system.tsc_offset = v.wrapping_sub(self.tsc);
+                        0
+                    }
+                    (0x10, false) => self.timestamp(),
+                    (0x174..=0x176, _) => {
+                        let slot = &mut self.system.sysenter[(msr - 0x174) as usize];
+                        if write {
+                            *slot = if msr == 0x174 {
+                                v as u16 as u32
+                            } else {
+                                v as u32
+                            };
+                        }
+                        u64::from(*slot)
+                    }
+                    _ => return Err(Fault::Protection(0)),
+                };
+                if !write {
+                    self.gpr[0] = result as u32;
+                    self.gpr[2] = (result >> 32) as u32;
+                }
+            }
+            SysOp::Sysenter(enter) => {
+                let [cs, sp, pc] = self.system.sysenter;
+                let cs = cs as u16 & !3;
+                if cs == 0 {
+                    return Err(Fault::Protection(0));
+                }
+                let sel = if enter { cs } else { cs.wrapping_add(16) | 3 };
+                self.install(1, sel, 0);
+                self.install(2, sel.wrapping_add(8), 0);
+                self.system.shadow = 0;
+                self.gpr[ESP] = if enter { sp } else { self.gpr[1] };
+                *next = if enter { pc } else { self.gpr[2] };
+                if enter {
+                    let flags = self.flags.materialize();
+                    self.flags.load_flags(flags & !0x200, Dword);
+                }
+            }
             SysOp::Halt => self.system.halted = true,
             SysOp::Port {
                 input,

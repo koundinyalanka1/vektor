@@ -222,8 +222,9 @@ impl X86Cpu {
                 self.gpr[EAX] = (self.gpr[EAX] & !255) | u32::from(byte[0]);
             }
             Timestamp => {
-                self.gpr[EAX] = self.tsc as u32;
-                self.gpr[EDX] = (self.tsc >> 32) as u32;
+                let cycles = self.timestamp();
+                self.gpr[EAX] = cycles as u32;
+                self.gpr[EDX] = (cycles >> 32) as u32;
             }
             CpuId => {
                 // Fixed retail Coppermine identity. No host capabilities or SSE2.
@@ -234,7 +235,7 @@ impl X86Cpu {
                         u32::from_le_bytes(*b"ntel"),
                         u32::from_le_bytes(*b"ineI"),
                     ],
-                    1 => [0x68a, 0, 0, 0x0380_8111],
+                    1 => [0x68a, 0, 0, 0x0380_8931],
                     // L1 I/D caches, L2 128 KiB, instruction/data TLBs.
                     2 => [0x0302_0101, 0, 0, 0x410c_0804],
                     _ => [0; 4],

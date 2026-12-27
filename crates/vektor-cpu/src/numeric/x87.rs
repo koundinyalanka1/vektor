@@ -4,14 +4,12 @@ use super::{
 use std::cmp::Ordering;
 
 impl NumericState {
-    fn get(&self, index: u8) -> GuestResult<f64> {
-        self.st(index)
-            .ok_or(Fault::Unsupported("x87 empty or MMX register"))
-    }
-    fn raw(&self, index: u8) -> GuestResult<Extended> {
+    fn raw(&mut self, index: u8) -> GuestResult<Extended> {
         let slot = (self.top + index) & 7;
-        if self.mmx || self.valid & (1 << slot) == 0 {
-            return Err(Fault::Unsupported("x87 empty or MMX register"));
+        self.mmx = false;
+        if self.valid & (1 << slot) == 0 {
+            self.exceptions(0x41)?;
+            return Ok(super::wide::INDEFINITE);
         }
         Ok(self.slots[slot as usize])
     }
@@ -28,11 +26,15 @@ impl NumericState {
     }
     fn push_raw(&mut self, x: Extended) -> GuestResult<()> {
         let slot = (self.top + 7) & 7;
-        if self.valid & (1 << slot) != 0 {
-            return Err(Fault::Unsupported("x87 stack overflow"));
-        }
+        let value = if self.valid & (1 << slot) != 0 {
+            self.exceptions(0x241)?;
+            super::wide::INDEFINITE
+        } else {
+            x
+        };
         self.top = slot;
-        self.put(0, x);
+        self.mmx = false;
+        self.put(0, value);
         Ok(())
     }
     fn pop(&mut self) {
@@ -69,7 +71,7 @@ impl NumericState {
         self.status = (self.status & !0x200) | flags;
         if flags & !self.control & 0x3f != 0 {
             self.status |= 0x8080;
-            return Err(Fault::Unsupported("unmasked x87 exception"));
+            return Err(Fault::FloatingPoint);
         }
         Ok(())
     }
@@ -175,7 +177,10 @@ impl X86Cpu {
                             f.pop();
                         }
                     }
-                    (0xd9, 5) => f.control = u16::from_le_bytes(read(bus, va)?),
+                    (0xd9, 5) => {
+                        f.control = u16::from_le_bytes(read(bus, va)?);
+                        f.status = (f.status & !0x8080) | if f.pending() { 0x8080 } else { 0 }
+                    }
                     (0xd9, 7) => bus.write_bytes(va, &f.control.to_le_bytes())?,
                     (0xdd, 7) => bus.write_bytes(va, &f.status_word().to_le_bytes())?,
                     _ => return Err(bad),
@@ -184,12 +189,17 @@ impl X86Cpu {
             Source::Reg(i) => {
                 let f = &mut self.numeric;
                 match (op, ext, i) {
-                    (0xd8, _, _) => f.arithmetic(ext, f.raw(i)?, 0, false, fast)?,
+                    (0xd8, _, _) => {
+                        let x = f.raw(i)?;
+                        f.arithmetic(ext, x, 0, false, fast)?
+                    }
                     (0xdc | 0xde, 0 | 1 | 4..=7, _) => {
-                        f.arithmetic(ext, f.raw(i)?, i, op == 0xde, fast)?
+                        let x = f.raw(i)?;
+                        f.arithmetic(ext, x, i, op == 0xde, fast)?
                     }
                     (0xde, 3, 1) | (0xda, 5, 1) => {
-                        f.compare(f.raw(0)?, f.raw(1)?, op == 0xda)?;
+                        let (a, b) = (f.raw(0)?, f.raw(1)?);
+                        f.compare(a, b, op == 0xda)?;
                         f.pop();
                         f.pop();
                     }
@@ -202,7 +212,10 @@ impl X86Cpu {
                         }
                         f.status &= !0x200;
                     }
-                    (0xd9, 0, _) => f.push_raw(f.raw(i)?)?,
+                    (0xd9, 0, _) => {
+                        let x = f.raw(i)?;
+                        f.push_raw(x)?
+                    }
                     (0xd9, 1, _) => {
                         let (a, b) = (f.raw(0)?, f.raw(i)?);
                         f.put(0, b);
@@ -218,7 +231,10 @@ impl X86Cpu {
                         }
                         f.put(0, x);
                     }
-                    (0xd9, 4, 4) => f.compare(f.raw(0)?, Extended::default(), false)?,
+                    (0xd9, 4, 4) => {
+                        let x = f.raw(0)?;
+                        f.compare(x, Extended::default(), false)?
+                    }
                     (0xd9, 4, 5) => {
                         f.status = (f.status & !0x4700)
                             | f.slots[f.top as usize].examine(f.valid & (1 << f.top) == 0);
@@ -294,8 +310,14 @@ impl X86Cpu {
                         f.exceptions(flags)?;
                         f.put(0, value);
                     }
-                    (0xd9, 7, 2) => f.set(0, f.get(0)?.sqrt()),
-                    (0xd9, 7, 4) => f.set(0, rounded(f.get(0)?, (f.control >> 10) as u32)),
+                    (0xd9, 7, 2) => {
+                        let x = f.raw(0)?.to_f64();
+                        f.set(0, x.sqrt())
+                    }
+                    (0xd9, 7, 4) => {
+                        let x = f.raw(0)?.to_f64();
+                        f.set(0, rounded(x, (f.control >> 10) as u32))
+                    }
                     (0xdb, 4, 2) => f.status &= !0x80ff, // FNCLEX
                     (0xdb, 4, 0 | 1 | 4) => (),          // Legacy no-ops on P6
                     (0xdb, 4, 3) => f.init_x87(),
@@ -314,13 +336,15 @@ impl X86Cpu {
                         }
                     }
                     (0xdd, 2 | 3, _) => {
-                        f.put(i, f.raw(0)?);
+                        let x = f.raw(0)?;
+                        f.put(i, x);
                         if ext == 3 {
                             f.pop();
                         }
                     }
                     (0xdd, 4 | 5, _) => {
-                        f.compare(f.raw(0)?, f.raw(i)?, true)?;
+                        let (x, y) = (f.raw(0)?, f.raw(i)?);
+                        f.compare(x, y, true)?;
                         if ext == 5 {
                             f.pop();
                         }

@@ -112,7 +112,7 @@ impl super::NumericState {
     fn exceptions_sse(&mut self, flags: u32) -> GuestResult<()> {
         self.mxcsr |= flags;
         if flags & !(self.mxcsr >> 7) & 0x3f != 0 {
-            return Err(Fault::Unsupported("unmasked SIMD exception"));
+            return Err(Fault::Simd);
         }
         Ok(())
     }
@@ -120,7 +120,7 @@ impl super::NumericState {
 
 fn aligned(va: u32) -> GuestResult<u32> {
     if va & 15 != 0 {
-        Err(Fault::Unsupported("unaligned SSE memory operand"))
+        Err(Fault::Protection(0))
     } else {
         Ok(va)
     }
@@ -156,7 +156,7 @@ impl X86Cpu {
                     2 => {
                         let value = u32::from_le_bytes(read(bus, va)?);
                         if value & !0xffbf != 0 {
-                            return Err(Fault::Unsupported("reserved MXCSR bits"));
+                            return Err(Fault::Protection(0));
                         }
                         self.numeric.mxcsr = value;
                     }

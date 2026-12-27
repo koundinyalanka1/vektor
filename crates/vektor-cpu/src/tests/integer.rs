@@ -533,3 +533,69 @@ fn far_calls_save_both_return_words() {
         assert_eq!(m.read32(508), Ok(8));
     }
 }
+
+#[test]
+fn task_switched_trap_enters_guest_clts_and_retries() {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x1d, 100, 0, 0, 0, 0x0f, 0x20, 0xc0, 0x83, 0xc8, 8, 0x0f, 0x22,
+        0xc0, // CR0.TS
+        0xd9, 0xe8,
+    ]);
+    m.write_bytes(100, &[63, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(184, 0x80040).unwrap();
+    m.write32(188, 0x8e00).unwrap();
+    m.write_bytes(64, &[0x0f, 6, 0xcf]).unwrap();
+    c.run(&mut m, &mut cache, 5).unwrap();
+    assert_eq!((c.eip, m.read32(500)), (64, Ok(16)));
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.numeric.st(0)), (18, 512, Some(1.)));
+}
+#[test]
+fn debug_and_control_registers_apply_reserved_bit_masks() {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 0x22, 0xd8, 0x0f, 0x20, 0xda, // mov cr3,eax; mov edx,cr3
+        0x0f, 0x23, 0xc0, 0x0f, 0x21, 0xc1, // dr0
+        0x0f, 0x23, 0xe8, 0x0f, 0x21, 0xfb, // dr5 alias for dr7
+    ]);
+    c.gpr[EAX] = 0x12345678;
+    c.run(&mut m, &mut cache, 6).unwrap();
+    assert_eq!(&c.gpr[1..4], &[0x12345678, 0x12345018, 0x12340678]);
+}
+#[test]
+fn invalid_control_write_pushes_gp_error_code_before_pc() {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0, 0x0f, 0x22, 0xe0]);
+    m.write_bytes(100, &[111, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(232, 0x80040).unwrap();
+    m.write32(236, 0x8e00).unwrap();
+    c.gpr[EAX] = 1 << 31;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (64, 496));
+    assert_eq!((m.read32(496), m.read32(500)), (Ok(0), Ok(7)));
+}
+#[test]
+fn tsc_msr_offset_and_fast_system_call_pair() {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 0x30, 0x0f, 0x32, 0x0f, 0x31, 0x0f, 0x35]);
+    c.gpr[EAX] = u32::MAX - 1;
+    c.gpr[ECX] = 16;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.gpr[EDX], c.gpr[EAX]), (1, 2));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.gpr[EDX], c.gpr[EAX]), (1, 6));
+    for (reg, value) in [(0x174, 8), (0x175, 500), (0x176, 128)] {
+        c.eip = 0;
+        c.gpr[EAX] = value;
+        c.gpr[ECX] = reg;
+        c.run(&mut m, &mut cache, 1).unwrap();
+    }
+    m.write_bytes(64, &[0x8c, 0xc8, 0x0f, 0x34]).unwrap();
+    c.eip = 6;
+    c.gpr[ECX] = 400;
+    c.gpr[EDX] = 64;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP], c.gpr[EAX]), (66, 400, 27));
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!(
+        (c.eip, c.gpr[ESP], c.flags.materialize() & 512),
+        (128, 500, 0)
+    );
+}
