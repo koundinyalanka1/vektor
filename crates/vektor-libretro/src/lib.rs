@@ -108,6 +108,16 @@ impl Frontend {
             }
         };
         machine.set_fast_fpu(self.option_is(c"vektor_fast_fpu", c"enabled"));
+        if self.option_is(c"vektor_shader_cache", c"enabled") {
+            match save.as_deref() {
+                Some(root) => {
+                    if let Err(error) = machine.set_shader_cache(Some(root)) {
+                        self.message(2, &format!("SPIR-V cache disabled: {error}"));
+                    }
+                }
+                None => self.message(2, "SPIR-V cache requires a save directory"),
+            }
+        }
         let descriptor = Descriptor {
             flags: 4,
             ptr: machine.ram_ptr().cast(),
@@ -266,6 +276,10 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             Variable {
                 key: c"vektor_fast_fpu".as_ptr(),
                 value: c"Use fast f64 x87 arithmetic (restart); disabled|enabled".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_shader_cache".as_ptr(),
+                value: c"Cache SPIR-V shaders on disk (restart); disabled|enabled".as_ptr(),
             },
             Variable {
                 key: c"vektor_aspect".as_ptr(),

@@ -13,6 +13,7 @@ use vektor_kernel::{Effect, KernelState};
 use vektor_loader::{Media, Xbe};
 use vektor_mem::{CpuBus, Device, Mmio, PAGE, RW, XboxMemory};
 use vektor_nv2a::Nv2aState;
+pub use vektor_nv2a::ShaderStats;
 
 const SLICE: u32 = 4096;
 const HLE_CYCLES: u64 = 32;
@@ -195,6 +196,10 @@ impl XboxCore {
             return Err(io::Error::other("RAM size changed"));
         }
         replacement.cache.fast_fpu = self.cache.fast_fpu;
+        replacement
+            .devices
+            .gpu
+            .inherit_host_resources(&mut self.devices.gpu);
         std::mem::swap(&mut self.memory, &mut replacement.memory);
         // Reuse the original RAM address. The replacement has a fresh block cache.
         let old = std::mem::replace(self, replacement);
@@ -258,6 +263,12 @@ impl XboxCore {
     /// USB0 drives IRQ1. Guest interrupt dispatch is still pending.
     pub fn usb_irq(&self) -> bool {
         self.devices.usb.irq()
+    }
+    pub fn set_shader_cache(&mut self, root: Option<&Path>) -> io::Result<()> {
+        self.devices.gpu.set_shader_cache(root)
+    }
+    pub fn shader_stats(&self) -> ShaderStats {
+        self.devices.gpu.shader_stats()
     }
     pub fn gpu_work(&self) -> (u64, u64) {
         (self.devices.gpu.dma_words(), self.devices.gpu.triangles())

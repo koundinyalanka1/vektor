@@ -1,6 +1,8 @@
 //! Software scanout, PCRTC, PFIFO DMA and a scalar NV097 reference renderer.
 #![forbid(unsafe_code)]
 mod array;
+mod cache;
+pub use cache::ShaderStats;
 mod dma;
 mod fragment;
 pub use fragment::FinalCombiner;
@@ -124,6 +126,20 @@ vektor_common::state_fields!(Nv2aState {
 });
 
 impl Nv2aState {
+    pub fn set_shader_cache(&mut self, directory: Option<&std::path::Path>) -> std::io::Result<()> {
+        self.graph.shaders = directory
+            .map(cache::Shaders::open)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(())
+    }
+    pub fn shader_stats(&self) -> ShaderStats {
+        self.graph.shaders.stats
+    }
+    pub fn inherit_host_resources(&mut self, previous: &mut Self) {
+        self.graph.shaders = std::mem::take(&mut previous.graph.shaders);
+        self.graph.shaders.vblank();
+    }
     pub fn triangles(&self) -> u64 {
         self.graph.triangles
     }
@@ -162,6 +178,7 @@ impl Nv2aState {
     }
     pub fn vblank(&mut self, elapsed: u64) -> bool {
         self.dma.vblank();
+        self.graph.shaders.vblank();
         self.cycles += elapsed;
         self.intr |= 1;
         self.enable & self.intr != 0

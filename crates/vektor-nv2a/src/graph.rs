@@ -59,6 +59,7 @@ pub(super) struct Kelvin {
     vertices: Vec<Vertex>,
     pub triangles: u64,
     transform: super::vertex::Transform,
+    pub shaders: super::cache::Shaders,
 }
 vektor_common::state_fields!(
     Plane {
@@ -114,7 +115,8 @@ vektor_common::state_fields!(
         diffuse,
         vertices,
         triangles,
-        transform
+        transform,
+        shaders
     },
     |s| matches!(s.primitive, 0 | 1 | 5..=10)
         && s.point_size.is_none_or(|n| n <= 511)
@@ -360,6 +362,9 @@ impl Kelvin {
                     .all(|v| matches!(v, 0 | 1 | 0x300..=0x307)))
         {
             return Err(Fault::Unsupported("Kelvin blend state"));
+        }
+        if triangles != 0 {
+            self.shaders.prepare(&self.transform, self.final_words);
         }
         for n in 0..triangles {
             if self.primitive == 1 {

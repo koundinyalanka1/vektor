@@ -77,7 +77,7 @@ The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API 
 | `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. Reading the AV aspect flag remains planned. |
 | `vektor_fast_fpu` | disabled, enabled | Default to software extended arithmetic. Enabling the option selects binary64 for basic x87 arithmetic at the next content load. |
 | `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
-| `vektor_shader_cache` | enabled, disabled | Planned M4–M5. Enable persistent shader and pipeline storage independently of in-memory reuse. |
+| `vektor_shader_cache` | enabled, disabled | Implemented for SPIR-V modules. Opt in on content reload. Driver pipeline storage is pending. |
 | `vektor_dsp` | disabled, enabled | Planned M5. Select DSP path on reset. |
 
 Only working options are advertised. Unsupported hardware requests must be reported, never silently changed into successful guest work.
@@ -276,6 +276,12 @@ The [SPIR-V writer](../crates/vektor-nv2a/src/spirv.rs) emits Vulkan 1.0 modules
 
 [Validation](../crates/vektor-nv2a/tests/shaders.rs) checks deterministic output, stage and capability. With Khronos SPIRV-Tools on PATH run `cargo test -p vektor-nv2a --test shaders -- --include-ignored` to validate Orbit, 112 MAC/ILU combinations and four final combiners. Binary validation alone cannot establish driver output. The default renderer still executes the scalar reference.
 
+### Persistent shader modules
+
+Enable `vektor_shader_cache` or pass `--shader-cache DIR`. The [cache](../crates/vektor-nv2a/src/cache.rs) records translated modules from submitted draw calls under `vektor/spirv-v1` in the selected host root, outside every guest mount. Vertex keys contain the program words through FINAL. A zero-length key selects the screen-space program. Two-word keys select final combiners. Uniforms and sampler objects stay dynamic. The complete key is stored in the record. A slot collision causes a miss. A version header and FNV checksum detect accidental damage. Use trusted local cache directories only.
+
+The in-memory table keeps 64 modules. Up to 32 misses per frame trigger disk lookup or translation. A deferred request leaves scalar rendering unchanged. The 256 disk slots each hold up to 256 KiB. Writes use unique temporary files followed by rename. Restoring a state retains host configuration and modules. No path, module or usage counters enter guest checkpoints. Driver pipelines still need native device keys and compatible pipeline cache blobs.
+
 ### Stage 2 · remaining pipeline work
 
 1. **PFIFO.** Model DMA object base, limit, GET, PUT, channel, subroutine return, error status and CACHE1 occupancy. Snapshot PUT at a service boundary. Validate alignment and bounds before reading a little-endian word from physical RAM. Set a per-service word budget, charge GPU cycles and retain partial packets across slices. Jump/call targets are DMA offsets. Reject recursion without an available return slot. Detect nonprogressing chains and publish the error with channel and GET. Never execute an unbounded host loop.
@@ -365,7 +371,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
 | M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, USB0 control and periodic transfers, XID input, dual rumble, guest AC’97 output and standalone PCM/ADPCM mixing available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Orbit and Prism run on the scalar renderer, including programmable vertex projection in Orbit. Orbit passes with both Rust and NXDK packaging. Stock SDK startup, complete shaders and hardware rendering remain open. |
-| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. The kernel has 50 callable ordinals including dispatcher waits and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. Broader kernel coverage, persistent pipelines, DSP, title traces and sustained device performance are pending. |
+| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. SPIR-V modules persist across sessions. The kernel has 50 callable ordinals including dispatcher waits and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. Broader kernel coverage, persistent pipelines, DSP, title traces and sustained device performance are pending. |
 
 ## 12. Verification and debugging
 

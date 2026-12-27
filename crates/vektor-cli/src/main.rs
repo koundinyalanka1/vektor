@@ -12,7 +12,7 @@ use vektor_core::{XboxCore, prism, probe};
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
        [--fast-fpu] [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
-       [--load-state PATH] [--save-state PATH]
+       [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
 
@@ -66,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut expected_audio = None;
     let mut trace = false;
     let mut profile = false;
+    let mut shader_dir = None;
     let mut fast_fpu = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
@@ -80,6 +81,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--trace-kernel" => trace = true,
             "--fast-fpu" => fast_fpu = true,
+            "--shader-cache" => shader_dir = Some(PathBuf::from(value()?)),
             "--profile" => profile = true,
             "--frames" => frames = value()?.parse()?,
             "--ram" => {
@@ -139,6 +141,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
     core.set_fast_fpu(fast_fpu);
+    core.set_shader_cache(shader_dir.as_deref())?;
     if let Some(path) = load_state {
         let mut data = Vec::new();
         File::open(path)?
@@ -210,6 +213,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     if profile {
         report_timings(&mut timings);
+    }
+    if shader_dir.is_some() {
+        let stats = core.shader_stats();
+        println!(
+            "spirv_compiled={} memory_hits={} disk_hits={} cache_errors={} deferred={}",
+            stats.compiled, stats.memory_hits, stats.disk_hits, stats.failures, stats.deferred
+        );
     }
     let (words, triangles) = core.gpu_work();
     if words != 0 {

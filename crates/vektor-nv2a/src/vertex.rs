@@ -165,6 +165,16 @@ pub struct VertexProgram {
     ops: Vec<Operation>,
 }
 impl VertexProgram {
+    /// Pass screen-space input vertices to the shared shader epilogue.
+    pub fn screen() -> Self {
+        Self::decode(&[
+            [0, 0x0020001b, 0x0836106c, 0x2070f800],
+            [0, 0x0020061b, 0x0836106c, 0x2070f818],
+            [0, 0x0020121b, 0x0836106c, 0x2070f849],
+        ])
+        .expect("static screen transform")
+    }
+
     /// Stop at the first FINAL bit. There is no guest branch or host code generation.
     pub fn decode(words: &[[u32; 4]]) -> GuestResult<Self> {
         let mut ops = Vec::new();
@@ -400,6 +410,16 @@ impl Transform {
         Ok(())
     }
 
+    pub fn current_program(&self) -> Option<(&[[u32; 4]], &VertexProgram)> {
+        if !self.enabled() {
+            return None;
+        }
+        let decoded = self.decoded.as_ref()?;
+        Some((
+            &self.state.words[self.state.start..][..decoded.ops.len()],
+            decoded,
+        ))
+    }
     pub fn inputs(&mut self) -> &mut Inputs {
         &mut self.state.current
     }

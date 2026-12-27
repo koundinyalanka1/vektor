@@ -94,7 +94,9 @@ retroarch -L target/release/libvektor_libretro.so
 retroarch -L target/release/libvektor_libretro.so target/probe.xbe
 ```
 
-The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. RAM size and **Use fast f64 x87 arithmetic** take effect on content reload. Aspect selection is live. The CLI equivalent of fast arithmetic is `--fast-fpu`. It can lose precision and change guest results.
+The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. RAM size, **Cache SPIR-V shaders on disk** and **Use fast f64 x87 arithmetic** take effect on content reload. Aspect selection is live. The CLI equivalent of fast arithmetic is `--fast-fpu`. It can lose precision and change guest results.
+
+The optional `--shader-cache DIR` switch translates shaders used by actual draws and caches Vulkan SPIR-V modules under `DIR/vektor/spirv-v1`. The RetroArch option uses the frontend save root. It defaults to disabled. The CLI reports compilation, memory reuse, disk hits, errors and deferred requests. This prepares shader modules while the scalar renderer draws the frame. Driver-specific pipeline caching and hardware rendering are still in progress.
 
 ![Vektor running the RetroPad monitor in RetroArch](docs/monitor.png)
 
