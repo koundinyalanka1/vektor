@@ -1,4 +1,5 @@
 //! One guest CPU, FIFO ordering among equal-priority waiters, no host threads.
+mod control;
 #[cfg(test)]
 mod dispatch_tests;
 mod guest;
@@ -46,6 +47,8 @@ pub(super) struct Objects {
     guest_owners: BTreeMap<u32, u32>,
     next: u32,
     pub(super) allocations: BTreeMap<u32, (u32, u32)>,
+    pub(super) references: BTreeMap<u32, u32>,
+    pub(super) retired: BTreeMap<u32, u32>,
     template: Vec<u8>,
     tls_bytes: u32,
 }
@@ -133,6 +136,15 @@ impl KernelState {
             (fs + 0x1c, fs),
             (fs + 0x20, fs + 0x28),
             (fs + 0x28, thread),
+            (thread, 6), // ThreadObject dispatcher type
+            (thread + 4, 0),
+            (thread + 8, thread + 8),
+            (thread + 12, thread + 8),
+            (thread + 0x10, thread + 0x10),
+            (thread + 0x14, thread + 0x10),
+            (thread + 0x30, 8 << 16),
+            (thread + 0x70, 8),
+            (thread + 0x74, 0),
             (thread + 0x1c, high),
             (thread + 0x20, low),
             (thread + 0x24, sp),
@@ -177,6 +189,9 @@ impl KernelState {
                 return Err(NO_MEMORY);
             }
         };
+        let suspend_count = u8::from(a[7] as u8 != 0);
+        mem.copy_to_guest(fs + 0x175, &[suspend_count])
+            .map_err(|_| ACCESS)?;
         self.objects.allocations.insert(handle, (stack, fs));
         let (entry, first) = if a[9] == 0 {
             (a[5], a[6])
@@ -210,7 +225,7 @@ impl KernelState {
             cpu,
             wake: 0,
             wait: None,
-            suspended: a[7] != 0,
+            suspend_count,
             apc: Default::default(),
         });
         Ok(0)
@@ -218,7 +233,11 @@ impl KernelState {
     pub(super) fn terminate(&mut self, id: u32) {
         if let Some((stack, fs)) = self.objects.allocations.remove(&id) {
             self.memory.free_private(stack);
-            self.memory.free_private(fs);
+            if self.objects.entries.contains_key(&id) || self.objects.references.contains_key(&id) {
+                self.objects.retired.insert(id, fs);
+            } else {
+                self.memory.free_private(fs);
+            }
         }
         let mut released = Vec::new();
         for (&h, obj) in &mut self.objects.entries {
@@ -270,6 +289,7 @@ impl KernelState {
                 }
                 if !self.storage.close(h) {
                     let obj = self.objects.entries.remove(&h).ok_or(INVALID_HANDLE)?;
+                    self.release_retired(h);
                     if let Object::Timer { due: Some(d), .. } = obj {
                         self.objects.timers.remove(&(d, h));
                     }
@@ -279,22 +299,10 @@ impl KernelState {
             186 | 205 | 221 | 222 | 225 => return self.signal_sync(n, a, mem, t.id),
             209 | 213 | 214 => return self.query_sync(n, a, mem, t.id),
             185 | 216 | 229 => return self.timer_call(n, a, mem),
-            224 => {
-                let Some(Object::Thread { id, .. }) = self.objects.entries.get(&h) else {
-                    return Err(INVALID_HANDLE);
-                };
-                let v = self
-                    .scheduler
-                    .queue
-                    .iter_mut()
-                    .find(|v| v.id == *id)
-                    .ok_or(INVALID_HANDLE)?;
-                if a[1] != 0 {
-                    mem.write_word(a[1], u32::from(v.suspended))
-                        .map_err(|_| ACCESS)?
-                }
-                v.suspended = false;
+            124 | 140 | 143 | 144 | 148 | 152 | 224 | 231 => {
+                return self.thread_control(n, a, mem, t);
             }
+            246 | 248 | 250 | 251 => return self.thread_reference(n, a, mem, t),
             230 | 233..=235 => return self.wait_sync(n, a, mem, t),
             254 | 255 => {
                 let args = if n == 255 {
@@ -332,7 +340,7 @@ vektor_common::state_fields!(Thread {
     cpu,
     wake,
     wait,
-    suspended,
+    suspend_count,
     apc
 });
 
@@ -411,6 +419,13 @@ impl KernelState {
         self.storage.save(out);
         self.console.encode(out);
         self.sections.save(out);
+        for table in [&self.objects.references, &self.objects.retired] {
+            (table.len() as u32).encode(out);
+            for (id, value) in table {
+                id.encode(out);
+                value.encode(out);
+            }
+        }
     }
     pub fn restore(
         &self,
@@ -528,8 +543,10 @@ impl KernelState {
             let fs = t.cpu.fs_base;
             if t.irql > 31
                 || t.priority > 31
+                || t.suspend_count > 127
+                || (input.version() < 35 && t.suspend_count > 1)
                 || (t.irql >= 2
-                    && (t.suspended
+                    && (t.suspend_count != 0
                         || t.wait.is_some()
                         || t.wake > cycles
                         || scheduler.queue.iter().any(|q| q.irql >= 2)))
@@ -544,7 +561,7 @@ impl KernelState {
                 return Err(Corrupt);
             }
             if t.id == 1 {
-                if fs != 0 && (!memory.private_at(fs) || private.contains(&fs)) {
+                if fs != 0 && (!memory.private_at(fs) || !private.insert(fs)) {
                     return Err(Corrupt);
                 }
             } else if !objects.allocations.get(&t.id).is_some_and(|a| a.1 == fs) {
@@ -603,6 +620,41 @@ impl KernelState {
         {
             return Err(Corrupt);
         }
+        let sections = self.sections.restore(input)?;
+        if input.version() >= 35 {
+            for _ in 0..input.count(32768)? {
+                let id = input.read()?;
+                let count = input.read()?;
+                if count == 0 || objects.references.insert(id, count).is_some() {
+                    return Err(Corrupt);
+                }
+            }
+            for _ in 0..input.count(32768)? {
+                let id = input.read()?;
+                let fs = input.read()?;
+                if (id != 1 && !valid(id))
+                    || live.contains(&id)
+                    || !memory.private_at(fs)
+                    || !private.insert(fs)
+                    || storage.handles().any(|h| h == id)
+                    || !match objects.entries.get(&id) {
+                        None => objects.references.contains_key(&id),
+                        Some(Object::Thread { done: true, .. }) => true,
+                        _ => false,
+                    }
+                    || objects.retired.insert(id, fs).is_some()
+                {
+                    return Err(Corrupt);
+                }
+            }
+            if objects
+                .references
+                .keys()
+                .any(|id| !live.contains(id) && !objects.retired.contains_key(id))
+            {
+                return Err(Corrupt);
+            }
+        }
         Ok(Self {
             scheduler,
             deferred,
@@ -610,7 +662,7 @@ impl KernelState {
             storage,
             console,
             debug_log: Vec::new(),
-            sections: self.sections.restore(input)?,
+            sections,
             objects,
             memory,
         })
@@ -642,7 +694,7 @@ mod tests {
         let mut restored = k.restore(&mut Decoder::new(&bytes)).unwrap();
         assert!(restored.scheduler.next(0).is_none());
         let w = restored.scheduler.queue.pop_front().unwrap();
-        assert!(w.suspended);
+        assert_eq!(w.suspend_count, 1);
         assert_eq!(w.cpu.eip, 0x2345);
         restored.terminate(worker);
         assert_eq!(restored.scheduler.next(0).unwrap().id, 1);

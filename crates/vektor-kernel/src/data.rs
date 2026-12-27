@@ -43,7 +43,7 @@ pub(super) fn lookup(ordinal: u16) -> Option<(&'static str, Data)> {
             "ObSymbolicLinkObjectType",
             Object(SYMLINK_TYPE - KERNEL, b"Symb"),
         ),
-        259 => ("PsThreadObjectType", Object(0x900, b"Thre")),
+        259 => ("PsThreadObjectType", Object(THREAD_TYPE - KERNEL, b"Thre")),
         321 => ("XboxEEPROMKey", Missing),
         // A clear flags bit 0 selects direct USB0 ports.
         322 => ("XboxHardwareInfo", Bytes(0x810, &[0; 8])),

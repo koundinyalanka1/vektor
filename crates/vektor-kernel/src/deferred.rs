@@ -58,7 +58,9 @@ impl Deferred {
         let parked: BTreeSet<_> = scheduler
             .queue
             .iter()
-            .filter(|t| t.wake == u64::MAX && t.wait.is_none() && !t.suspended && t.irql < 2)
+            .filter(|t| {
+                t.wake == u64::MAX && t.wait.is_none() && t.suspend_count == 0 && t.irql < 2
+            })
             .map(|t| t.id)
             .collect();
         for _ in 0..input.count(parked.len())? {
@@ -91,7 +93,7 @@ impl Deferred {
         if let Some(t) = &state.idle {
             if state.active.is_none()
                 || t.wait.is_some()
-                || t.suspended
+                || t.suspend_count != 0
                 || t.wake != 0
                 || !(2..=31).contains(&t.irql)
                 || !scheduler
@@ -162,7 +164,7 @@ impl KernelState {
             .find(|t| t.irql < 2 && t.cpu.interruptible() && !t.cpu.halted())?
             .clone();
         t.wake = 0;
-        t.suspended = false;
+        t.suspend_count = 0;
         t.wait = None;
         t.apc = Default::default();
         Some((t, true))

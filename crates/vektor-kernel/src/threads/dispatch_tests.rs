@@ -465,3 +465,113 @@ fn guest_timer_preserves_phase_across_restore_and_cancels_by_address() {
     assert_eq!(k.timer_deadline(), None);
     assert_eq!(mem.read_word(OUT + 4), Ok(1));
 }
+
+fn control_setup() -> (KernelState, XboxMemory, Thread, u32, u32) {
+    let mut mem = XboxMemory::new(RamSize::Retail);
+    let mut k = KernelState::boot(X86Cpu::new(0, KERNEL + 0x9000), 0x10000, 0x40000);
+    k.prepare_main(&mut mem, None, KERNEL + 0x6000, KERNEL + 0x9000)
+        .unwrap();
+    let mut main = k.scheduler.next(0).unwrap();
+    k.spawn(&mut mem, &[OUT, 0, 0, 0, 0, 0x15000, 0, 0, 0, 0])
+        .unwrap();
+    let h = mem.read_word(OUT).unwrap();
+    assert_eq!(
+        k.object_call(246, &[h, SYMLINK_TYPE, OUT], &mut mem, &mut main),
+        Err(0xc0000024)
+    );
+    assert_eq!(
+        k.object_call(246, &[h, THREAD_TYPE, BAD], &mut mem, &mut main),
+        Err(ACCESS)
+    );
+    assert!(k.objects.references.is_empty());
+    k.object_call(246, &[h, THREAD_TYPE, OUT], &mut mem, &mut main)
+        .unwrap();
+    let p = mem.read_word(OUT).unwrap();
+    assert_eq!(p, k.scheduler.queue[0].cpu.fs_base + 0x100);
+    (k, mem, main, h, p)
+}
+
+#[test]
+fn nested_suspend_survives_checkpoint_and_priority_controls_scheduling() {
+    let (mut k, mut mem, mut main, h, p) = control_setup();
+    assert_eq!(
+        k.object_call(231, &[h, BAD], &mut mem, &mut main),
+        Err(ACCESS)
+    );
+    k.object_call(231, &[h, OUT], &mut mem, &mut main).unwrap();
+    assert_eq!(mem.read_word(OUT), Ok(0));
+    assert_eq!(k.object_call(152, &[p], &mut mem, &mut main), Ok(1));
+    assert_eq!(mem.read_word(p + 0x74).unwrap() >> 8 & 255, 2);
+    k.scheduler.enqueue(main);
+    let mut k = checkpoint(&k);
+    let mut main = k.scheduler.next(0).unwrap();
+    assert_eq!(main.id, 1);
+    assert_eq!(k.object_call(224, &[h, OUT], &mut mem, &mut main), Ok(0));
+    assert_eq!(mem.read_word(OUT), Ok(2));
+    assert!(k.scheduler.next(0).is_none());
+    assert_eq!(k.object_call(140, &[p], &mut mem, &mut main), Ok(1));
+    assert_eq!(k.object_call(140, &[p], &mut mem, &mut main), Ok(0));
+    assert_eq!(k.object_call(143, &[p, 3], &mut mem, &mut main), Ok(0));
+    assert_eq!(k.object_call(148, &[p, 6], &mut mem, &mut main), Ok(11));
+    assert_eq!(k.object_call(124, &[p], &mut mem, &mut main), Ok(3));
+    assert_eq!(k.object_call(144, &[p, 1], &mut mem, &mut main), Ok(0));
+    assert_eq!(k.object_call(144, &[p, 0], &mut mem, &mut main), Ok(1));
+    k.scheduler.enqueue(main);
+    let mut main = k.scheduler.next(0).unwrap();
+    assert_eq!(main.id, 1);
+    assert_eq!(k.object_call(143, &[p, 20], &mut mem, &mut main), Ok(3));
+    assert_eq!(mem.read_word(p + 0x30).unwrap() >> 16 & 255, 15);
+    k.scheduler.enqueue(main);
+    assert_eq!(k.scheduler.next(0).unwrap().id, h);
+}
+
+#[test]
+fn thread_reference_outlives_close_exit_and_save_without_pinning_the_stack() {
+    let (mut k, mut mem, mut main, h, p) = control_setup();
+    let (stack, fs) = k.objects.allocations[&h];
+    k.object_call(248, &[p, THREAD_TYPE], &mut mem, &mut main)
+        .unwrap();
+    k.object_call(187, &[h], &mut mem, &mut main).unwrap();
+    assert_eq!(
+        k.object_call(246, &[h, 0, OUT], &mut mem, &mut main),
+        Err(INVALID_HANDLE)
+    );
+    k.scheduler.enqueue(main);
+    let mut worker = k.scheduler.next(0).unwrap();
+    assert_eq!(worker.id, h);
+    assert_eq!(
+        k.dispatch(258, &mut worker, &mut mem),
+        Ok(Effect::Terminate)
+    );
+    assert_eq!(mem.read_word(p + 4), Ok(1));
+    assert!(!k.memory.private_at(stack));
+    assert!(k.memory.private_at(fs));
+    let mut k = checkpoint(&k);
+    let mut main = k.scheduler.next(0).unwrap();
+    k.object_call(250, &[p], &mut mem, &mut main).unwrap();
+    assert!(k.memory.private_at(fs));
+    k.object_call(250, &[p], &mut mem, &mut main).unwrap();
+    assert!(!k.memory.private_at(fs));
+    assert!(k.objects.references.is_empty() && k.objects.retired.is_empty());
+    assert_eq!(
+        k.object_call(250, &[p], &mut mem, &mut main),
+        Err(INVALID_HANDLE)
+    );
+}
+
+#[test]
+fn suspended_current_thread_stops_at_127_without_wrapping() {
+    let (mut k, mut mem, mut main, _, _) = control_setup();
+    let h = u32::MAX - 1;
+    for expected in 0..127 {
+        k.object_call(231, &[h, OUT], &mut mem, &mut main).unwrap();
+        assert_eq!(mem.read_word(OUT), Ok(expected));
+    }
+    assert_eq!(
+        k.object_call(231, &[h, OUT], &mut mem, &mut main),
+        Err(0xc000004a)
+    );
+    assert_eq!(main.suspend_count, 127);
+    k.object_call(224, &[h, OUT], &mut mem, &mut main).unwrap();
+    assert_eq!(mem.read_word(OUT), Ok(127));
+}

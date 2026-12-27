@@ -25,6 +25,7 @@ use vektor_common::{CPU_HZ, Fault, GuestResult};
 use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
+const THREAD_TYPE: u32 = KERNEL + 0x900;
 const SYMLINK_TYPE: u32 = KERNEL + 0x920;
 const TICK_PA: u32 = 0x800;
 const INTERRUPT_PA: u32 = 0x820;
@@ -138,6 +139,7 @@ exports! {
     121=>KeIsExecutingDpc(Stdcall,0),
     122=>KeLeaveCriticalRegion(Stdcall,0),
     123=>KePulseEvent(Stdcall,3),
+    124=>KeQueryBasePriorityThread(Stdcall,1),
     125=>KeQueryInterruptTime(Stdcall,0),
     126=>KeQueryPerformanceCounter(Stdcall,0),
     127=>KeQueryPerformanceFrequency(Stdcall,0),
@@ -147,9 +149,14 @@ exports! {
     132=>KeReleaseSemaphore(Stdcall,4),
     137=>KeRemoveQueueDpc(Stdcall,1),
     138=>KeResetEvent(Stdcall,1),
+    140=>KeResumeThread(Stdcall,1),
+    143=>KeSetBasePriorityThread(Stdcall,2),
+    144=>KeSetDisableBoostThread(Stdcall,2),
     145=>KeSetEvent(Stdcall,3),
+    148=>KeSetPriorityThread(Stdcall,2),
     149=>KeSetTimer(Stdcall,4),
     150=>KeSetTimerEx(Stdcall,5),
+    152=>KeSuspendThread(Stdcall,1),
     158=>KeWaitForMultipleObjects(Stdcall,8),
     159=>KeWaitForSingleObject(Stdcall,5),
     160=>KfRaiseIrql(Fastcall,1),
@@ -204,11 +211,16 @@ exports! {
     226=>NtSetInformationFile(Stdcall,5),
     229=>NtSetTimerEx(Stdcall,8),
     230=>NtSignalAndWaitForSingleObjectEx(Stdcall,5),
+    231=>NtSuspendThread(Stdcall,2),
     233=>NtWaitForSingleObject(Stdcall,3),
     234=>NtWaitForSingleObjectEx(Stdcall,4),
     235=>NtWaitForMultipleObjectsEx(Stdcall,6),
     236=>NtWriteFile(Stdcall,8),
     238=>NtYieldExecution(Stdcall,0),
+    246=>ObReferenceObjectByHandle(Stdcall,3),
+    248=>ObReferenceObjectByPointer(Stdcall,2),
+    250=>ObfDereferenceObject(Fastcall,1),
+    251=>ObfReferenceObject(Fastcall,1),
     254=>PsCreateSystemThread(Stdcall,5),
     255=>PsCreateSystemThreadEx(Stdcall,10),
     256=>PsQueryStatistics(Stdcall,1),
@@ -303,7 +315,7 @@ pub struct Thread {
     pub cpu: X86Cpu,
     pub wake: u64,
     pub wait: Option<Wait>,
-    pub suspended: bool,
+    pub suspend_count: u8,
     apc: apc::Apcs,
 }
 #[derive(Default)]
@@ -318,7 +330,7 @@ impl ThreadScheduler {
         let mut best = None;
         let mut priority = 0;
         for (i, t) in self.queue.iter().enumerate() {
-            if t.suspended || t.wake > now {
+            if t.suspend_count != 0 || t.wake > now {
                 continue;
             }
             // A guest at DISPATCH_LEVEL retains the single processor across
@@ -363,7 +375,7 @@ impl KernelState {
             cpu,
             wake: 0,
             wait: None,
-            suspended: false,
+            suspend_count: 0,
             apc: Default::default(),
         });
         Self {
@@ -410,6 +422,20 @@ impl KernelState {
                 return Err(Fault::Unsupported("thread exit in raised callback"));
             }
             self.abandon_guest_mutants(t, mem)?;
+            let fs = if t.id == 1 {
+                self.memory
+                    .private_at(t.cpu.fs_base)
+                    .then_some(t.cpu.fs_base)
+            } else {
+                self.objects.allocations.get(&t.id).map(|&(_, fs)| fs)
+            };
+            if let Some(fs) = fs {
+                mem.write_word(fs + 0x104, 1)?;
+                mem.copy_to_guest(fs + 0x177, &[1])?;
+                if t.id == 1 && self.objects.references.contains_key(&1) {
+                    self.objects.retired.insert(1, fs);
+                }
+            }
             self.terminate(t.id);
             return Ok(Effect::Terminate);
         }
@@ -608,7 +634,18 @@ impl KernelState {
             | 216
             | 221
             | 222
+            | 124
+            | 140
+            | 143
+            | 144
+            | 148
+            | 152
             | 224
+            | 231
+            | 246
+            | 248
+            | 250
+            | 251
             | 225
             | 229
             | 230
@@ -773,7 +810,7 @@ mod tests {
                 priority,
                 wake,
                 wait: None,
-                suspended: false,
+                suspend_count: 0,
                 apc: Default::default(),
                 cpu: X86Cpu::default(),
                 irql: 0,
