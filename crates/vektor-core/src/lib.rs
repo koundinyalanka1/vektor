@@ -259,9 +259,25 @@ impl XboxCore {
             frame: 0,
         })
     }
-    pub fn reset(&mut self, mut replacement: Self) -> io::Result<()> {
+    pub fn quick_reboot_requested(&self) -> bool {
+        self.state == State::Halted && self.kernel.quick_reboot_requested()
+    }
+    pub fn reset(&mut self, replacement: Self) -> io::Result<()> {
+        self.replace_machine(replacement, true)
+    }
+    fn replace_machine(&mut self, mut replacement: Self, reset: bool) -> io::Result<()> {
         if self.memory.ram().len() != replacement.memory.ram().len() {
             return Err(io::Error::other("RAM size changed"));
+        }
+        if reset
+            && self.quick_reboot_requested()
+            && self.executable.is_some()
+            && self.executable == replacement.executable
+        {
+            replacement
+                .kernel
+                .inherit_persistent(&self.kernel, &mut replacement.memory, &self.memory)
+                .map_err(io::Error::other)?;
         }
         replacement.cache.fast_fpu = self.cache.fast_fpu;
         replacement.devices.apu.dsp_enabled = self.devices.apu.dsp_enabled;
@@ -587,6 +603,9 @@ impl XboxCore {
                         continue;
                     }
                     Effect::Halt => {
+                        // A halted worker can still own a handle or reference in
+                        // the checkpoint. No thread executes while halted.
+                        self.kernel.end_slice(t, borrowed);
                         self.state = State::Halted;
                         break;
                     }

@@ -118,7 +118,6 @@ fn missing_function(ordinal: u16) -> Option<&'static str> {
         175 => "MmLockUnlockBufferPages",
         176 => "MmLockUnlockPhysicalPage",
         177 => "MmMapIoSpace",
-        178 => "MmPersistContiguousMemory",
         182 => "MmSetAddressProtect",
         183 => "MmUnmapIoSpace",
         188 => "NtCreateDirectoryObject",

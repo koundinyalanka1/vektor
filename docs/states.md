@@ -1,6 +1,8 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 35 stores a suspension count in the old one-byte suspension field and records thread references and retained contexts. Earlier states have zero or one suspension and no retained thread references. Guest priority and boost fields live in the captured KTHREAD.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 36 preserves contiguous page marks and pending quick reboots. Reject marks outside contiguous allocations and pending reboot requests on running machines. Older states start without marks or pending reboots.
+
+Version 35 stores a suspension count in the old one-byte suspension field and records thread references and retained contexts. Earlier states have zero or one suspension and no retained thread references. Guest priority and boost fields live in the captured KTHREAD.
 
 Version 34 adds sampler registers for stages 1–3. Older states initialize these banks at reset. Decoded textures and physical generation stamps are discarded on restore.
 
@@ -19,7 +21,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 35 |
+| 8 | 4 | Version 36 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |

@@ -19,7 +19,7 @@ const GAME: u32 = 1;
 #[derive(Clone)]
 pub(super) struct Console {
     user: [u32; 19],
-    saved: u32,
+    pub(super) saved: u32,
     blank: bool,
     flicker: u8,
     soften: bool,

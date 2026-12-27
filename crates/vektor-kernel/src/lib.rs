@@ -25,6 +25,7 @@ use vektor_common::{CPU_HZ, Fault, GuestResult};
 use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
+const LAUNCH_PA: u32 = 0x804;
 const THREAD_TYPE: u32 = KERNEL + 0x900;
 const SYMLINK_TYPE: u32 = KERNEL + 0x920;
 const TICK_PA: u32 = 0x800;
@@ -171,6 +172,7 @@ exports! {
     172=>MmFreeSystemMemory(Stdcall,2),
     173=>MmGetPhysicalAddress(Stdcall,1),
     174=>MmIsAddressValid(Stdcall,1),
+    178=>MmPersistContiguousMemory(Stdcall,3),
     179=>MmQueryAddressProtect(Stdcall,1),
     180=>MmQueryAllocationSize(Stdcall,1),
     181=>MmQueryStatistics(Stdcall,1),
@@ -510,6 +512,7 @@ impl KernelState {
                 if self.deferred.shutdown.enter(cpu, mem)? {
                     return Ok(Effect::Continue);
                 }
+                self.memory.request_reboot(a[0] == 2);
                 effect = Effect::Halt;
                 0
             }
@@ -603,6 +606,10 @@ impl KernelState {
             }
             172 => self.memory.release_system(a[0], a[1], false),
             174 => u32::from(mem.protection(a[0]) != 0),
+            178 => {
+                self.memory.persist(a[0], a[1], a[2] as u8 != 0)?;
+                0
+            }
             179 => match self.memory.query(a[0], false) {
                 0 => mem.protection(a[0]),
                 p => p,

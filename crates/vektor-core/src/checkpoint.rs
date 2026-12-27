@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 35;
+const VERSION: u32 = 36;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -152,6 +152,7 @@ impl XboxCore {
             || !devices.usb.aligned_with(kernel.cycles)
             || audio_position > AUDIO_FRAMES
             || (state == State::Running && !kernel.has_threads())
+            || (state != State::Halted && kernel.quick_reboot_requested())
         {
             return Err(Corrupt);
         }
@@ -171,7 +172,8 @@ impl XboxCore {
             frame,
             last_eip,
         };
-        self.reset(replacement).map_err(|_| Configuration)
+        self.replace_machine(replacement, false)
+            .map_err(|_| Configuration)
     }
 }
 

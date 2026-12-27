@@ -36,7 +36,7 @@ pub(super) fn lookup(ordinal: u16) -> Option<(&'static str, Data)> {
         157 => ("KeTimeIncrement", Word(0xb64, 10_000)),
         162 => ("KiBugCheckData", Bytes(0xb70, &[0; 20])),
         // The export holds the pointer, which is null on a cold boot.
-        164 => ("LaunchDataPage", Word(0x804, 0)),
+        164 => ("LaunchDataPage", Word(LAUNCH_PA, 0)),
         240 => ("ObDirectoryObjectType", Object(0xae0, b"Dire")),
         245 => ("ObpObjectHandleTable", Missing),
         249 => (

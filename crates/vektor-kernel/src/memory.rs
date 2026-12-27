@@ -1,6 +1,7 @@
 //! One physical inventory for contiguous regions, private thread data and
 //! identity-mapped user reservations. Endpoints in the free map are exclusive.
 mod information;
+mod persistent;
 use super::{ACCESS, INVALID, NO_MEMORY, NOT_SUPPORTED};
 use std::collections::{BTreeMap, BTreeSet};
 use vektor_mem::{KERNEL, PAGE, Permissions, XboxMemory};
@@ -27,6 +28,7 @@ pub(super) struct MemoryManager {
     free: BTreeMap<u32, u32>,
     used: BTreeMap<u32, Region>,
     available: BTreeSet<(u32, u32)>,
+    persistence: persistent::Persistence,
 }
 fn permissions(protect: u32) -> Result<Option<Permissions>, u32> {
     if protect & !0x6ff != 0 {
@@ -55,6 +57,7 @@ impl MemoryManager {
             free,
             used: BTreeMap::new(),
             available: BTreeSet::new(),
+            persistence: Default::default(),
         }
     }
     fn claim(&mut self, n: u32, low: u32, high: u32, alignment: u32, kind: Kind) -> Option<u32> {
@@ -180,7 +183,14 @@ impl MemoryManager {
     }
     pub fn free_contiguous(&mut self, ptr: u32) {
         if let Some(pa) = ptr.checked_sub(KERNEL) {
-            if matches!(self.used.get(&pa).map(|r| &r.kind), Some(Kind::Physical(_))) {
+            if let Some(Region {
+                size,
+                kind: Kind::Physical(_),
+            }) = self.used.get(&pa)
+            {
+                for p in (pa..pa + *size).step_by(PAGE) {
+                    self.persistence.pages.remove(&p);
+                }
                 self.release(pa)
             }
         }
@@ -345,6 +355,7 @@ impl MemoryManager {
                 }
             }
         }
+        self.save_persistence(out);
     }
     pub(super) fn private_at(&self, addr: u32) -> bool {
         addr.checked_sub(KERNEL)
@@ -427,6 +438,7 @@ impl MemoryManager {
                 return Err(Corrupt);
             }
         }
+        result.restore_persistence(input)?;
         Ok(result)
     }
 }
