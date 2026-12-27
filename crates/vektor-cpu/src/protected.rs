@@ -215,7 +215,6 @@ fn memory(src: Source, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32
         Err(Fault::Unsupported("expected memory operand"))
     }
 }
-const BAD_SEG: Fault = Fault::Unsupported("invalid protected-mode segment");
 const BAD_GATE: Fault = Fault::Unsupported("missing or unsupported IDT gate");
 
 impl X86Cpu {
@@ -377,10 +376,7 @@ impl X86Cpu {
         self.system.halted = false;
         Ok(true)
     }
-    pub(super) fn handle_fault(&mut self, e: Fault, bus: &mut impl Bus) -> GuestResult<()> {
-        if self.system.idt.is_none() {
-            return Err(e);
-        }
+    fn exception(&mut self, e: Fault, bus: &impl Bus) -> GuestResult<(u8, Option<u32>)> {
         let mut error = None;
         let vector = match e {
             Fault::Instruction { .. } => 6,
@@ -418,20 +414,46 @@ impl X86Cpu {
             }
             _ => return Err(e),
         };
+        Ok((vector, error))
+    }
+
+    /// Intel's exception-pair matrix is asymmetric. A page fault while
+    /// delivering #GP can be handled normally, but #GP during #PF is #DF.
+    /// No recursive instruction execution occurs while looking up the gate.
+    pub(super) fn handle_fault(&mut self, e: Fault, bus: &mut impl Bus) -> GuestResult<()> {
+        if self.system.idt.is_none() {
+            return Err(e);
+        }
+        let (mut vector, mut error) = self.exception(e, bus)?;
         let saved = self.flags;
-        self.flags.set_resume(true);
-        match self.gate(bus, vector, self.eip, error, false) {
-            Ok(handler) => {
-                self.eip = handler;
-                Ok(())
-            }
-            Err(fault) => {
-                self.flags = saved;
-                Err(if fault == BAD_GATE && vector == 14 {
-                    e
-                } else {
+        loop {
+            self.flags.set_resume(true);
+            let fault = match self.gate(bus, vector, self.eip, error, false) {
+                Ok(handler) => {
+                    self.eip = handler;
+                    return Ok(());
+                }
+                Err(fault) => {
+                    self.flags = saved;
                     fault
-                })
+                }
+            };
+            let (second, code) = self.exception(fault, bus)?;
+            if vector == 8 {
+                return Err(Fault::TripleFault { eip: self.eip });
+            }
+            let contributory = |v| matches!(v, 0 | 10..=13);
+            if (contributory(vector) && contributory(second))
+                || (vector == 14 && (contributory(second) || second == 14))
+            {
+                (vector, error) = (8, Some(0));
+            } else {
+                // EXT marks a selector exception during delivery of another
+                // exception. Page-fault error codes use their own bit layout.
+                (vector, error) = (
+                    second,
+                    code.map(|c| if matches!(second, 10..=13) { c | 1 } else { c }),
+                );
             }
         }
     }
@@ -732,8 +754,9 @@ impl X86Cpu {
                 )?,
                 2 | 3 => {
                     let sel = src.read(self, bus, Word)? as u16;
+                    let bad = privilege::fault(sel, 13);
                     if sel & 4 != 0 {
-                        return Err(BAD_SEG);
+                        return Err(bad);
                     }
                     if sel & !3 == 0 && g == 2 {
                         self.system.ldt = Table::default();
@@ -741,20 +764,22 @@ impl X86Cpu {
                     } else {
                         let d = self
                             .descriptor(bus, sel)?
-                            .filter(|d| d.rights & 0x8000 != 0)
-                            .ok_or(BAD_SEG)?;
-                        if g == 2 && d.kind() == 2 {
+                            .filter(|d| match g {
+                                2 => d.kind() == 2,
+                                _ => matches!(d.kind(), 1 | 9),
+                            })
+                            .ok_or(bad)?;
+                        if d.rights & 0x8000 == 0 {
+                            return Err(privilege::fault(sel, 11));
+                        }
+                        if g == 2 {
                             self.system.ldt = Table {
                                 base: d.base,
                                 limit: d.limit,
                             };
                             self.system.ldtr = sel;
-                        } else if g == 3 && matches!(d.kind(), 1 | 9) {
-                            let p = self
-                                .system
-                                .gdt
-                                .and_then(|t| t.entry(sel >> 3))
-                                .ok_or(BAD_SEG)?;
+                        } else {
+                            let p = self.system.gdt.and_then(|t| t.entry(sel >> 3)).ok_or(bad)?;
                             bus.write_bytes(p.wrapping_add(5), &[((d.rights >> 8) as u8) | 2])?;
                             self.system.tr = sel;
                             self.system.short_task = d.kind() == 1;
@@ -762,8 +787,6 @@ impl X86Cpu {
                                 base: d.base,
                                 limit: d.limit,
                             });
-                        } else {
-                            return Err(BAD_SEG);
                         }
                     }
                 }

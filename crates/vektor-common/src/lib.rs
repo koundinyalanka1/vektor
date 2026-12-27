@@ -37,6 +37,7 @@ pub enum Fault {
     Port(u16),
     Instruction { eip: u32, opcode: u8 },
     DeviceUnavailable,
+    TripleFault { eip: u32 },
     FloatingPoint,
     Simd,
     Protection(u32),

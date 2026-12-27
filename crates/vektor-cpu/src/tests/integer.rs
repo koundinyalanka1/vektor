@@ -477,7 +477,12 @@ fn interrupt_and_trap_gates_save_return_eip_and_restore_if() {
         m.write32(156, attr).unwrap();
         m.0[64] = 0xcf;
         c.gpr[ESP] = 8;
-        assert_eq!(c.run(&mut m, &mut cache, 2), Err(Fault::Write(0xffff_fffc)));
+        // The first push fails and the deliberately short IDT has neither
+        // a #PF nor a #DF entry. No selector or stack update may leak.
+        assert_eq!(
+            c.run(&mut m, &mut cache, 2),
+            Err(Fault::TripleFault { eip: 7 })
+        );
         assert_eq!((c.eip, c.gpr[ESP], c.flags.materialize()), (7, 8, 0x202));
         c.gpr[ESP] = 512;
         c.run(&mut m, &mut cache, 1).unwrap();
@@ -1362,4 +1367,77 @@ fn task_jump_accepts_virtual_segments_outside_the_gdt() {
         (c.eip, c.gpr[EAX], c.gpr[ESP], c.fs_base),
         (6, 0x11223345, 448, 160)
     );
+}
+
+#[test]
+fn nested_fault_delivery_distinguishes_benign_and_contributory_events() {
+    for (code, handler, error) in [
+        (&[0x0f, 0x0b][..], 64, 6 * 8 + 3), // #UD with a missing IDT entry becomes #GP(EXT|IDT|6<<3)
+        (&[0xf7, 0xf1], 80, 0),             // #DE then #GP
+        (&[0xa1, 0, 2, 0, 0], 80, 0),       // #PF then #GP
+    ] {
+        let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0]);
+        m.write_bytes(7, code).unwrap();
+        m.write_bytes(100, &[119, 0, 128, 0, 0, 0]).unwrap();
+        for (vector, entry) in [(13, 64), (8, 80)] {
+            m.write32(128 + vector * 8, 0x80000 + entry).unwrap();
+            m.write32(132 + vector * 8, 0x8e00).unwrap();
+        }
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (handler, 496));
+        assert_eq!((m.read32(496), m.read32(500)), (Ok(error), Ok(7)));
+    }
+}
+
+#[test]
+fn page_fault_in_gp_descriptor_lookup_is_recoverable() {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x1d, 100, 0, 0, 0, // LIDT
+        0x0f, 1, 0x15, 108, 0, 0, 0, // LGDT
+        0x0f, 0, 0xd8, // LTR with a null selector
+    ]);
+    m.write_bytes(100, &[119, 0, 128, 0, 0, 0]).unwrap();
+    m.write_bytes(108, &[63, 0, 224, 1, 0, 0]).unwrap();
+    m.write_bytes(488, &[255, 255, 0, 0, 0, 0x9b, 0xcf, 0])
+        .unwrap();
+    m.write32(232, 0x280050).unwrap(); // descriptor at 520, beyond the mapped memory
+    m.write32(236, 0x8e00).unwrap();
+    m.write32(240, 0x80040).unwrap();
+    m.write32(244, 0x8e00).unwrap();
+    m.write_bytes(64, &[0x0f, 0x20, 0xd2]).unwrap(); // read CR2
+    c.gpr[ESP] = 448;
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!((c.eip, c.gpr[EDX], m.read32(436)), (67, 520, Ok(14)));
+}
+
+#[test]
+fn invalid_system_selectors_report_precise_guest_exceptions() {
+    for (access, code, expected) in [
+        (
+            0x09,
+            0xd8,
+            Fault::Segment {
+                vector: 11,
+                code: 8,
+            },
+        ),
+        (
+            0x02,
+            0xd0,
+            Fault::Segment {
+                vector: 11,
+                code: 8,
+            },
+        ),
+        (0x8b, 0xd8, Fault::Protection(8)),
+        (0x89, 0xd0, Fault::Protection(8)),
+    ] {
+        let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x15, 100, 0, 0, 0, 0x0f, 0, code]);
+        m.write_bytes(100, &[15, 0, 128, 0, 0, 0]).unwrap();
+        m.write_bytes(136, &[103, 0, 192, 0, 0, access, 0, 0])
+            .unwrap();
+        c.gpr[EAX] = 11;
+        assert_eq!(c.run(&mut m, &mut cache, 2), Err(expected));
+        assert_eq!((c.eip, m.0[141]), (7, access));
+    }
 }

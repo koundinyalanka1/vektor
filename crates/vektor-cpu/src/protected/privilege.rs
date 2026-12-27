@@ -12,7 +12,7 @@ pub(super) fn pair(bus: &impl Bus, address: u32) -> GuestResult<[u32; 2]> {
         u32::from_le_bytes(bytes[4..].try_into().unwrap()),
     ])
 }
-fn fault(selector: u16, vector: u8) -> Fault {
+pub(super) fn fault(selector: u16, vector: u8) -> Fault {
     let code = u32::from(selector & !3);
     if vector == 13 {
         Fault::Protection(code)
@@ -328,7 +328,7 @@ impl X86Cpu {
         software: bool,
     ) -> GuestResult<u32> {
         let idt_code = u32::from(vector) * 8 + 2;
-        let bad = if software && self.system.idt.is_some() {
+        let bad = if self.system.idt.is_some() {
             Fault::Protection(idt_code)
         } else {
             BAD_GATE
