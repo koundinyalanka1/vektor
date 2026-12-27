@@ -251,6 +251,13 @@ impl Dma {
             limit: self.ramin[at + 1],
         })
     }
+    pub fn copy_instance(&self, handle: u32) -> GuestResult<u16> {
+        let at = self.object(handle)?;
+        if !matches!(self.ramin[at] & 255, 0x42 | 0x62) {
+            return Err(Fault::InvalidPacket(handle));
+        }
+        Ok((at / 4) as u16)
+    }
     pub fn context(&self, handle: u32) -> GuestResult<Region> {
         self.region(self.object(handle)?)
     }
@@ -341,8 +348,14 @@ impl Nv2aState {
                     0 => {
                         let at = dma.object(method.data)?;
                         dma.classes[index] = (dma.ramin[at] & 0xff) as u8;
+                        self.copies.bind(index, (at / 4) as u16, dma.classes[index]);
                     }
                     0x50 => dma.reference = method.data,
+                    _ if matches!(dma.classes[index], 0x39 | 0x42 | 0x62 | 0x5f | 0x9f) => {
+                        let mut pixels = dma.pixels_left;
+                        self.copies.method(method, dma, mem, &mut pixels)?;
+                        dma.pixels_left = pixels;
+                    }
                     _ if dma.classes[index] == 0x97 => {
                         let mut pixels = dma.pixels_left;
                         self.graph.method(method, dma, mem, &mut pixels)?;

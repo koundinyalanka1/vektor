@@ -516,3 +516,129 @@ fn reject_invalid_stage_before_writing_the_surface() {
     assert!(send(&mut gpu, &mut mem, &stream).is_err());
     assert_eq!(&mem.ram()[0x2000..0x2004], &[0, 0, 0, 255]);
 }
+
+fn copy_fixture() -> (Nv2aState, XboxMemory) {
+    let (mut gpu, mem) = fixture();
+    for (handle, class) in [(3, 0x39), (4, 0x62), (5, 0x9f), (6, 0x42), (7, 0x5f)] {
+        gpu.write(0xfd700000 + 16 * handle, class).unwrap();
+        gpu.write(0xfd701000 + 8 * handle, handle).unwrap();
+        gpu.write(0xfd701004 + 8 * handle, 0x80010000 | handle)
+            .unwrap();
+    }
+    (gpu, mem)
+}
+#[test]
+fn memory_to_memory_negative_pitch_overlap_and_generation() {
+    let (mut gpu, mut mem) = copy_fixture();
+    let start = 0x2400;
+    let pixels: Vec<u8> = (0..24).collect();
+    mem.write_phys(start, &pixels).unwrap();
+    let version = mem.physical_versions(start, 24).unwrap()[0];
+    send(
+        &mut gpu,
+        &mut mem,
+        &[
+            method(0, 1),
+            3,
+            method(0x184, 2),
+            2,
+            2,
+            method(0x30c, 8),
+            start + 16,
+            start,
+            (-8i32) as u32,
+            8,
+            6,
+            3,
+            0x101,
+            0,
+        ],
+    )
+    .unwrap();
+    let out = &mem.ram()[0x2400..0x2418];
+    assert_eq!(&out[..6], &pixels[16..22]);
+    assert_eq!(&out[6..16], &pixels[6..16]);
+    assert_eq!(&out[16..22], &pixels[..6]);
+    assert_ne!(mem.physical_versions(start, 24).unwrap()[0], version);
+}
+#[test]
+fn invalid_final_row_fails_before_first_write() {
+    let (mut gpu, mut mem) = copy_fixture();
+    mem.write_phys(0x200, &[0xcc; 16]).unwrap();
+    let version = mem.physical_versions(0xfff8, 8).unwrap()[0];
+    let result = send(
+        &mut gpu,
+        &mut mem,
+        &[
+            method(0, 1),
+            3,
+            method(0x184, 2),
+            2,
+            2,
+            method(0x30c, 8),
+            0x200,
+            0xfff8,
+            8,
+            8,
+            8,
+            2,
+            0x101,
+            0,
+        ],
+    );
+    assert_eq!(result, Err(Fault::InvalidPacket(0x10000)));
+    assert_eq!(&mem.ram()[0xfff8..0x10000], &[0; 8]);
+    assert_eq!(mem.physical_versions(0xfff8, 8).unwrap()[0], version);
+    assert_eq!(gpu.read(GET), Ok(52));
+}
+#[test]
+fn blit_survives_object_rebind_and_mid_packet_snapshot() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    for (surface, blit, size, format) in [(4u32, 5u32, 4usize, 0x10a), (6, 7, 2, 4), (4, 5, 1, 1)] {
+        let (mut gpu, mut mem) = copy_fixture();
+        let input: Vec<u8> = (1..=128).collect();
+        mem.write_phys(0x2000, &input).unwrap();
+        // Configure a surface on subchannel 1, then bind a blit over it.
+        let packet = |off: u32, count| method(0x2000 | off, count);
+        send(
+            &mut gpu,
+            &mut mem,
+            &[
+                packet(0, 1),
+                surface,
+                packet(0x184, 2),
+                2,
+                2,
+                packet(0x300, 4),
+                format,
+                0x00300020,
+                0x2000,
+                0x3000,
+                packet(0, 1),
+                blit,
+                packet(0x19c, 1),
+                surface,
+                packet(0x2fc, 4),
+                3,
+                0x10001,
+                0x20002,
+            ],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        gpu.encode(&mut bytes);
+        let mut decoder = Decoder::new(&bytes);
+        let mut restored = Nv2aState::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        send(&mut restored, &mut mem, &[0x20003]).unwrap();
+        for row in 0..2 {
+            let start = 0x3000 + 48 * (2 + row) + 2 * size;
+            let src = 32 * (row + 1) + size;
+            assert_eq!(
+                &mem.ram()[start..start + 3 * size],
+                &input[src..src + 3 * size]
+            );
+            assert_eq!((mem.ram()[start - 1], mem.ram()[start + 3 * size]), (0, 0));
+        }
+    }
+}

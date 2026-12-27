@@ -1,6 +1,7 @@
 //! Software scanout, PCRTC, PFIFO DMA and a scalar NV097 reference renderer.
 #![forbid(unsafe_code)]
 mod array;
+mod blit;
 mod cache;
 pub use cache::ShaderStats;
 mod dma;
@@ -94,6 +95,7 @@ pub fn expand_quads(input: &[u32]) -> GuestResult<Vec<u32>> {
 pub struct Nv2aState {
     pub fifo: PfifoCommandProcessor,
     dma: dma::Dma,
+    copies: blit::Engines,
     graph: graph::Kelvin,
     pub cycles: u64,
     start: u32,
@@ -118,6 +120,7 @@ vektor_common::state_fields!(
 vektor_common::state_fields!(Nv2aState {
     fifo,
     dma,
+    copies,
     graph,
     cycles,
     start,
