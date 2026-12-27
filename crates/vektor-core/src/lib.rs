@@ -1,6 +1,7 @@
 //! Single-owner machine shared by RetroArch and the headless runner.
 #![forbid(unsafe_code)]
 mod monitor;
+mod ohci;
 pub mod probe;
 use std::{collections::VecDeque, io, path::Path};
 use vektor_apu::Mixer;
@@ -28,17 +29,20 @@ struct Devices {
     gpu: Nv2aState,
     mixer: Mixer,
     xid: [[u8; 20]; 4],
+    usb: ohci::Ohci,
 }
 impl Mmio for Devices {
     fn read(&mut self, d: Device, va: u32) -> GuestResult<u32> {
         match d {
             Device::Nv2a => self.gpu.read(va),
+            Device::Ohci => self.usb.read(va),
             _ => Err(Fault::Mmio(va)),
         }
     }
     fn write(&mut self, d: Device, va: u32, value: u32) -> GuestResult<()> {
         match d {
             Device::Nv2a => self.gpu.write(va, value),
+            Device::Ohci => self.usb.write(va, value),
             _ => Err(Fault::Mmio(va)),
         }
     }
@@ -208,6 +212,21 @@ impl XboxCore {
     pub fn controller(&self, port: usize) -> Option<&[u8; 20]> {
         self.devices.xid.get(port)
     }
+    pub fn connect_controller(&mut self, port: usize, connected: bool) {
+        self.devices.usb.connect(port, connected);
+    }
+    /// Motor strengths by front-panel port, left then right.
+    pub fn rumble(&self) -> [[u16; 2]; 4] {
+        if matches!(self.state, State::Running) {
+            self.devices.usb.motors()
+        } else {
+            [[0; 2]; 4]
+        }
+    }
+    /// USB0 drives IRQ1. Guest interrupt dispatch is still pending.
+    pub fn usb_irq(&self) -> bool {
+        self.devices.usb.irq()
+    }
     pub fn run_frame(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
         if let State::Faulted(e) = self.state {
             return Err(e);
@@ -228,6 +247,9 @@ impl XboxCore {
         }
         self.kernel
             .advance(&mut self.memory, end - self.kernel.cycles)?;
+        self.devices
+            .usb
+            .advance(end, &mut self.memory, &self.devices.xid);
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
         self.devices.mixer.frame(&mut self.audio);
         if self.state == State::Monitor {
@@ -246,7 +268,17 @@ impl XboxCore {
     fn execute_until(&mut self, end: u64) -> GuestResult<()> {
         while self.kernel.cycles < end {
             let now = self.kernel.cycles;
-            let next = self.kernel.scheduler.deadline(now).unwrap_or(end).min(end);
+            self.devices
+                .usb
+                .advance(now, &mut self.memory, &self.devices.xid);
+            let usb = self.devices.usb.deadline().unwrap_or(end);
+            let next = self
+                .kernel
+                .scheduler
+                .deadline(now)
+                .unwrap_or(end)
+                .min(usb)
+                .min(end);
             let budget = ((next - now) / OP_CYCLES).min(SLICE as u64) as u32;
             if budget == 0 {
                 self.kernel.advance(&mut self.memory, next - now)?;

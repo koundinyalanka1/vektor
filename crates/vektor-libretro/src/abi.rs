@@ -4,6 +4,12 @@ pub type Environment = unsafe extern "C" fn(u32, *mut c_void) -> bool;
 pub type Video = unsafe extern "C" fn(*const c_void, u32, u32, usize);
 pub type Audio = unsafe extern "C" fn(i16, i16);
 pub type Batch = unsafe extern "C" fn(*const i16, usize) -> usize;
+pub type Rumble = unsafe extern "C" fn(u32, u32, u16) -> bool;
+#[repr(C)]
+#[derive(Default)]
+pub struct RumbleInterface {
+    pub set_rumble_state: Option<Rumble>,
+}
 pub type Poll = unsafe extern "C" fn();
 pub type Input = unsafe extern "C" fn(u32, u32, u32, u32) -> i16;
 pub type Log = unsafe extern "C" fn(i32, *const c_char, ...);
@@ -14,6 +20,7 @@ pub const SET_VARIABLES: u32 = 16;
 pub const GET_VARIABLE_UPDATE: u32 = 17;
 pub const SET_SUPPORT_NO_GAME: u32 = 18;
 pub const GET_SAVE_DIRECTORY: u32 = 31;
+pub const GET_RUMBLE_INTERFACE: u32 = 23;
 pub const GET_LOG_INTERFACE: u32 = 27;
 pub const SET_MEMORY_MAPS: u32 = 36 | 0x10000;
 pub const SET_GEOMETRY: u32 = 37;

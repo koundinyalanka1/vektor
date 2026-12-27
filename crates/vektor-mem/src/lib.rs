@@ -210,7 +210,7 @@ fn device(va: u32) -> Option<Device> {
     match va {
         0xfd00_0000..=0xfdff_ffff => Some(Device::Nv2a),
         0xfe80_0000..=0xfe87_ffff => Some(Device::Apu),
-        0xfec0_0000..=0xfec0_0fff => Some(Device::Ohci),
+        0xfed0_0000..=0xfed0_0fff => Some(Device::Ohci),
         _ => None,
     }
 }
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(b.read32(0x1fff), Ok(0x12345678));
         assert!(b.fetch8(0x2000).is_err());
         assert!(b.read32(0).is_err());
-        assert_eq!(b.read32(0xfec00000), Ok(42));
+        assert_eq!(b.read32(0xfed00000), Ok(42));
         assert_eq!(b.write32(0xfd000008, 0), Err(Fault::Mmio(0xfd000008)));
     }
 }

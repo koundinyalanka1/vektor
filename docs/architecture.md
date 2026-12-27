@@ -103,7 +103,8 @@ pub trait Bus {
 | `0x8000_0000 + pa` | Kernel RAM alias over installed physical memory. Data accesses use RAM. Control transfers to reserved ordinal addresses trap before fetch. |
 | `0xFD00_0000..0xFDFF_FFFF` | NV2A. PCRTC start, interrupt and interrupt-enable implemented. |
 | `0xFE80_0000..0xFE87_FFFF` | APU aperture, routed and currently faults. |
-| `0xFEC0_0000..0xFEC0_0FFF` | First OHCI register page, routed and currently faults. |
+| `0xFEC0_0000..0xFEC0_0FFF` | ACI (AC’97 audio), reserved. |
+| `0xFED0_0000..0xFED0_0FFF` | USB0 OHCI. The [Xbox hardware map](https://xboxdevwiki.net/Memory) places this controller one MiB above ACI. |
 
 A crossing write validates both fragments before changing RAM. CPU stores, loader copies, kernel data writes and future DMA writes go through the same physical write path. The block stamp is `(mapping epoch, physical page, generation)`. An alias store invalidates code fetched through the original VA. A changed mapping invalidates translations even when physical bytes are identical. Future DMA must validate the entire transfer and split by page. Readback of host-rendered data also bumps the affected generations. Frontend RAM inspection is read-only under the descriptor contract.
 
@@ -274,7 +275,9 @@ For format 0x0069 each block has a four-byte predictor/index header per channel 
 | L2, R2 | Analog trigger pressure, digital full-scale fallback |
 | Left and right analog pairs | LX, LY, RX, RY |
 
-**Planned.** Feed the same immutable report to HLE controller reads and OHCI interrupt IN transfers. Walk OHCI HCCA, endpoint and transfer descriptors through physical RAM with bounds, visited-node limits and frame deadlines. Complete descriptor, enumeration and configuration requests, update condition codes, queue the done list and raise the host-controller interrupt. Decode XID OUT motor amplitudes into `GET_RUMBLE_INTERFACE` strong and weak levels. Clear motors on disconnect, reset or unload.
+**Guest USB0.** [OHCI](../crates/vektor-core/src/ohci/mod.rs) runs on a 1 ms guest clock. The scheduler splits sleeping and running slices at the next active USB frame deadline. Root port reset takes ten USB frames. USB ports 3, 4, 1 and 2 correspond to front ports 1–4. `XboxHardwareInfo` bit 0 is clear for a directly wired root hub. The controller walks control and periodic lists in physical RAM. Each list has a bounded descriptor budget. Transfer buffers can straddle two noncontiguous pages. Invalid DMA sets UE and suspends the controller. A failed endpoint request sets the condition code and halts its endpoint. Completed descriptors form a reverse done list that honors interrupt delay and write-one-to-clear status.
+
+**Gamepad.** Endpoint zero implements enumeration, XID descriptors, capability queries and report transfers. Interrupt endpoint 2 returns a pending NAK on unchanged input. Output reports control both motors through the Libretro rumble interface. Disconnect, reset, unload and guest failure stop vibration. A [guest-driven test](../crates/vektor-core/tests/usb.rs) configures the controller via IA-32 MMIO and validates split input DMA, report changes and output amplitudes. The CPU can poll the IRQ1 source. Interrupt injection, precise USB bandwidth arbitration, hubs, accessories, USB1, bulk and isochronous schedules remain open.
 
 ## 9. One frame at 60 Hz
 
@@ -283,7 +286,7 @@ The [machine](../crates/vektor-core/src/lib.rs) has four states. No-content load
 | Order | Current behavior | Extension point |
 |---|---|---|
 | 1 | Check frontend variables, call input poll once, sample pads and freeze XID bytes. | Deliver scheduled input changes at the next USB polling boundary. |
-| 2 | Advance fractional clocks with integer division. First frame budgets 12,216,666 CPU and 3,883,333 GPU ticks. Carry both remainders. | Add fixed-ratio USB, timer, GP and EP clocks to the event queue. |
+| 2 | Advance fractional clocks with integer division. First frame budgets 12,216,666 CPU and 3,883,333 GPU ticks. Carry both remainders. | Add fixed-ratio timer, GP and EP clocks to the event queue. |
 | 3 | Select the highest-priority ready thread. Cap a slice at 4,096 instructions and the next wake or frame deadline. If idle, jump to the next event. | Bound slices by DMA visibility, interrupts, quantum and debugger stops too. |
 | 4 | Execute cached blocks. Charge four synthetic cycles per instruction and up to 32 per kernel transition, bounded by the frame edge. Update tick memory, handle kernel effects and requeue runnable threads. | Calibrate costs per instruction class. At safe points deliver eligible ISR, DPC and APC work, then preempt or resume. |
 | 5 | Advance remaining time, latch PCRTC vblank and update its interrupt line. | Before vblank, drain due PFIFO words, submit PGRAPH draws and resolve scanout dependencies. Flush earlier on GET polling, semaphores and resource hazards. Queue vblank ISR for the next eligible CPU boundary. |
@@ -313,7 +316,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | M0 | Ten-crate build, both library forms, headless execution, RetroArch no-content monitor at 640×480 with input and audio callbacks. | Linux RetroArch smoke and Rust lifecycle tests pass. Device runs on other operating systems remain open. |
 | M1 | 64/128 MiB bus, XBE and XISO, ordinal linker, decoded integer blocks. Require matching loose, directory and disc boot fingerprints, precise unsupported-op errors and page invalidation. | Both the probe and compiler-generated Dusk run. Dynamic section loading and broader ISA coverage remain. |
 | M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
-| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, XID report packing and standalone PCM/ADPCM mixing available. |
+| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, USB0 control and periodic transfers, XID input, dual rumble and standalone PCM/ADPCM mixing available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Packet parser, quad expansion and backend interface only. |
 | M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | Future. Gate on reproducible per-title traces, save/load replay and performance reports on actual devices. |
 
@@ -352,5 +355,6 @@ Clean-room work uses public format descriptions, hardware observations and ABI s
 
 - [PE/COFF format](https://learn.microsoft.com/windows/win32/debug/pe-format), [XboxDevWiki XBE format](https://xboxdevwiki.net/Xbe), [XDVDFS](https://xboxdevwiki.net/XDVDFS), [kernel ordinals](https://xboxdevwiki.net/Kernel), [NV2A](https://xboxdevwiki.net/NV2A).
 - [Libretro API header](https://github.com/libretro/libretro-common/blob/master/include/libretro.h) and [Vulkan integration interface](https://github.com/libretro/RetroArch/blob/master/libretro-common/include/libretro_vulkan.h).
+- [USB0 wiring and root hub](https://xboxdevwiki.net/USB), [XID control and interrupt captures](https://xboxdevwiki.net/Xbox_Input_Devices), OpenHCI release 1.0a sections 4–7.
 - [Xbox ADPCM block format](https://xboxdevwiki.net/Xbox_ADPCM) and [IMA ADPCM step tables](https://wiki.multimedia.cx/index.php/IMA_ADPCM).
 - [Intel architecture manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), [SingleStepTests](https://github.com/SingleStepTests), [NXDK](https://github.com/XboxDev/nxdk).

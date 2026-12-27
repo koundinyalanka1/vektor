@@ -23,6 +23,8 @@ struct Frontend {
     audio: Option<Audio>,
     batch: Option<Batch>,
     poll: Option<Poll>,
+    rumble: Option<Rumble>,
+    motors: [[u16; 2]; 4],
     input: Option<Input>,
     log: Option<Log>,
     session: Option<Session>,
@@ -39,6 +41,7 @@ fn guard<T: Default>(action: impl FnOnce(&mut Frontend) -> T) -> T {
         Err(payload) => {
             // Even a panic payload may have a panicking destructor.
             std::mem::forget(payload);
+            state.stop_motors();
             state.session = None;
             T::default()
         }
@@ -113,6 +116,7 @@ impl Frontend {
             len: machine.ram().len(),
             addrspace: null(),
         };
+        self.stop_motors();
         self.session = Some(Session {
             machine,
             path,
@@ -128,6 +132,25 @@ impl Frontend {
         );
         self.message(1, "loaded, 640x480 XRGB8888, 60 Hz");
         true
+    }
+    fn set_motors(&mut self, target: [[u16; 2]; 4]) {
+        let Some(set) = self.rumble else {
+            return;
+        };
+        for (port, pair) in target.into_iter().enumerate() {
+            for (motor, strength) in pair.into_iter().enumerate() {
+                if self.motors[port][motor] != strength {
+                    // SAFETY: The frontend supplies the callback at initialization.
+                    // 0 and 1 are RETRO_RUMBLE_STRONG and RETRO_RUMBLE_WEAK.
+                    if unsafe { set(port as u32, motor as u32, strength) } {
+                        self.motors[port][motor] = strength;
+                    }
+                }
+            }
+        }
+    }
+    fn stop_motors(&mut self) {
+        self.set_motors([[0; 2]; 4]);
     }
     fn pad(&self, port: usize) -> Pad {
         let Some(input) = self.input else {
@@ -167,6 +190,9 @@ impl Frontend {
         }
         let pads = std::array::from_fn(|port| self.pad(port));
         let m = &mut self.session.as_mut().unwrap().machine;
+        for (port, unplugged) in self.unplugged.iter().enumerate() {
+            m.connect_controller(port, !unplugged);
+        }
         let first = !matches!(m.state(), State::Faulted(_));
         let error = m.run_frame(pads).err();
         let eip = m.eip();
@@ -187,6 +213,8 @@ impl Frontend {
                 )
             }
         }
+        let motors = m.rumble();
+        self.set_motors(motors);
         if let (true, Some(e)) = (first, error) {
             self.message(3, &format!("guest stopped at {eip:08x}: {e}"))
         }
@@ -230,12 +258,19 @@ extern "C" fn retro_init() {
         if f.environment(GET_LOG_INTERFACE, &mut log) {
             f.log = log
         }
+        let mut interface = RumbleInterface::default();
+        if f.environment(GET_RUMBLE_INTERFACE, &mut interface) {
+            f.rumble = interface.set_rumble_state;
+        }
         f.message(1, "initialized Rust interpreter");
     })
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_deinit() {
-    guard(|f| *f = Frontend::default())
+    guard(|f| {
+        f.stop_motors();
+        *f = Frontend::default();
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_system_info(out: *mut SystemInfo) {
@@ -284,7 +319,15 @@ setter!(retro_set_input_state, input, Input);
 extern "C" fn retro_set_controller_port_device(port: u32, device: u32) {
     guard(|f| {
         if let Some(p) = f.unplugged.get_mut(port as usize) {
-            *p = device == 0
+            *p = device == 0;
+            if let Some(s) = &mut f.session {
+                s.machine.connect_controller(port as usize, device != 0);
+            }
+            if device == 0 {
+                let mut motors = f.motors;
+                motors[port as usize] = [0; 2];
+                f.set_motors(motors);
+            }
         }
     })
 }
@@ -307,11 +350,15 @@ extern "C" fn retro_load_game(game: *const Game) -> bool {
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_unload_game() {
-    guard(|f| f.session = None)
+    guard(|f| {
+        f.stop_motors();
+        f.session = None;
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn retro_reset() {
     guard(|f| {
+        f.stop_motors();
         if let Some(session) = &mut f.session {
             let result = XboxCore::load_with_saves(
                 session.path.as_deref(),
@@ -372,10 +419,25 @@ mod tests {
     static MAP: AtomicUsize = AtomicUsize::new(0);
     static POLLS: AtomicUsize = AtomicUsize::new(0);
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static MOTORS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    unsafe extern "C" fn rumble(port: u32, motor: u32, value: u16) -> bool {
+        if port != 0 || motor >= 2 {
+            return false;
+        }
+        MOTORS[motor as usize].store(value.into(), SeqCst);
+        true
+    }
     static BUTTON: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
         match cmd {
             SET_PIXEL_FORMAT => unsafe { *data.cast::<u32>() == 1 },
+            GET_RUMBLE_INTERFACE => {
+                // SAFETY: The interface is the exact repr(C) type requested in retro_init.
+                unsafe {
+                    (*data.cast::<RumbleInterface>()).set_rumble_state = Some(rumble);
+                }
+                true
+            }
             SET_MEMORY_MAPS => {
                 // SAFETY: Test receives the exact descriptor sent by Frontend::load.
                 let d = unsafe { &*(*data.cast::<MemoryMap>()).descriptors };
@@ -418,14 +480,23 @@ mod tests {
         assert_eq!(retro_get_memory_size(SYSTEM_RAM), 64 << 20);
         retro_run();
         assert!(BUTTON.load(SeqCst));
+        let vibrate = || guard(|f| f.set_motors([[456, 123], [0; 2], [0; 2], [0; 2]]));
+        let levels = || MOTORS.each_ref().map(|m| m.load(SeqCst));
+        vibrate();
+        assert_eq!(levels(), [456, 123]);
         retro_reset();
+        assert_eq!(levels(), [0; 2]);
         assert_eq!(retro_get_memory_data(SYSTEM_RAM), ptr);
+        vibrate();
         retro_set_controller_port_device(0, 0);
+        assert_eq!(levels(), [0; 2]);
         retro_run();
         assert!(!BUTTON.load(SeqCst));
         assert_eq!(SAMPLES.load(SeqCst), 1600);
         assert_eq!(POLLS.load(SeqCst), 2);
+        vibrate();
         retro_unload_game();
+        assert_eq!(levels(), [0; 2]);
         assert_eq!(retro_get_memory_size(SYSTEM_RAM), 0);
         assert!(retro_get_memory_data(SYSTEM_RAM).is_null());
         retro_deinit();

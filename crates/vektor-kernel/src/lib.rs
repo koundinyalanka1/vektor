@@ -15,6 +15,7 @@ use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
 use vektor_mem::{KERNEL, XboxMemory};
 
 const TICK_PA: u32 = 0x800;
+const HARDWARE_PA: u32 = 0x810;
 const COUNTER_HZ: u64 = 3_375_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +88,11 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
         let address = match n {
             156 => KERNEL + TICK_PA,
+            // XboxHardwareInfo. A clear bit 0 selects direct USB0 ports.
+            322 => {
+                mem.write_phys(HARDWARE_PA, &[0; 8])?;
+                KERNEL + HARDWARE_PA
+            }
             // Do not make data imports point at function sentinels.
             16
             | 22
@@ -108,7 +114,8 @@ pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
             | 245
             | 249
             | 259
-            | 321..=326
+            | 321
+            | 323..=326
             | 353..=357 => return Err(Fault::Ordinal(n)),
             1..=0x176 => KERNEL | n as u32,
             _ => return Err(Fault::Ordinal(n)),
