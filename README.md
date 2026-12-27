@@ -65,12 +65,13 @@ Use `--profile-csv frames.csv` for per-frame wall times, interpreter and kernel 
 
 ### Test guest audio
 
-The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz. The second probe programs a looping stereo ADPCM voice in guest RAM, reads its playback cursor and pauses after 22 ms. The third uploads a nine-word DSP program to halve both front bins. Enable **Experimental MCPX DSP interpreter** on reload in RetroArch or use `--dsp`. Unsupported DSP programs can stop the guest, so this option defaults to disabled.
+The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz. The second probe programs a looping stereo ADPCM voice in guest RAM, reads its playback cursor and pauses after 22 ms. The third uploads a nine-word DSP program to halve both front bins. The fourth sends the same samples through GP scratch, the encode processor, a stereo FIFO and the AC’97 master. Both DSP routes should produce the same audio fingerprint. Enable **Experimental MCPX DSP interpreter** on reload in RetroArch or use `--dsp`. Unsupported DSP programs can stop the guest, so this option defaults to disabled.
 
 ```sh
 cargo run --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5 --audio-output target/check.wav
 cargo run --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
 cargo run --release -p vektor-cli -- --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
+cargo run --release -p vektor-cli -- --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
 ```
 
 ### Homebrew and saves

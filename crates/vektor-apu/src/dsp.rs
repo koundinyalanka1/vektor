@@ -2,6 +2,7 @@
 //! Encodings follow DSP56300 Family Manual rev. 5, chapters 12 and 13.
 //! P, X and Y addresses are word indices. Only the host MMIO aperture
 //! uses four-byte spacing. Data words carry 24 bits and A/B carry 56.
+pub(crate) mod dma;
 use crate::voice::MixBuffer;
 use vektor_common::{Fault, GuestResult};
 const MASK: u32 = 0x00ff_ffff;
@@ -79,6 +80,7 @@ pub(super) struct Dsp {
     x: Vec<u32>,
     y: Vec<u32>,
     p: Vec<u32>,
+    dma: dma::Dma,
 }
 vektor_common::state_fields!(
     Dsp {
@@ -86,7 +88,8 @@ vektor_common::state_fields!(
         core,
         x,
         y,
-        p
+        p,
+        dma
     },
     |d| d.p.len() == 4096 && d.x.iter().chain(&d.y).chain(&d.p).all(|&v| v <= MASK)
 );
@@ -104,6 +107,7 @@ impl Dsp {
             x: vec![0; if ep { 3072 } else { 4096 }],
             y: vec![0; if ep { 256 } else { 2048 }],
             p: vec![0; 4096],
+            dma: Default::default(),
         }
     }
     pub fn valid(&self, ep: bool) -> bool {
@@ -132,6 +136,7 @@ impl Dsp {
             self.reset = value;
             if value & 3 != 3 {
                 self.core = Core::default();
+                self.dma.reset();
             }
             return Some(());
         }
@@ -154,6 +159,9 @@ impl Dsp {
         Ok(op)
     }
     fn load(&self, y: bool, addr: u32, mix: &Option<&mut MixBuffer>) -> GuestResult<u32> {
+        if !y && addr >= 0xffffc0 {
+            return self.dma.peripheral(addr);
+        }
         if !y && (0x1400..0x1800).contains(&addr) {
             let i = (addr - 0x1400) as usize;
             let bins = mix.as_ref().ok_or(Fault::Unsupported("EP has no MIXBUF"))?;
@@ -347,7 +355,11 @@ impl Dsp {
 
     /// Execute until WAIT, STOP or a bounded instruction budget. For this
     /// first effects path a new 32-sample block wakes a waiting processor.
-    pub fn process(&mut self, mut mix: Option<&mut MixBuffer>) -> GuestResult<()> {
+    pub fn process(
+        &mut self,
+        mut mix: Option<&mut MixBuffer>,
+        bus: &mut dma::Bus<'_>,
+    ) -> GuestResult<()> {
         if !self.running() {
             return Ok(());
         }
@@ -368,6 +380,31 @@ impl Dsp {
                         .calls
                         .pop()
                         .ok_or(Fault::Unsupported("DSP return stack empty"))?
+                }
+                // MOVEP to/from the top 64 words of X peripheral space.
+                _ if op & 0xffc0c0 == 0x08c000 || op & 0xffc0c0 == 0x084000 => {
+                    let reg = ((op >> 8) & 63) as usize;
+                    let port = 0xffffc0 | (op & 63);
+                    if op & 0x8000 != 0 {
+                        self.peripheral_write(port, self.get(reg)?, &mut mix, bus)?;
+                    } else {
+                        self.set(reg, self.dma.peripheral(port)?)?;
+                    }
+                }
+                _ if op & 0xffff80 == 0x08f480 => {
+                    let v = self.fetch()?;
+                    self.peripheral_write(0xffffc0 | (op & 63), v, &mut mix, bus)?;
+                }
+                // JCLR / JSET #bit,X:pp,target
+                _ if op & 0xffc0c0 == 0x0a8080 && op & 31 < 24 => {
+                    let target = self.fetch()?;
+                    let value = self.dma.peripheral(0xffffc0 | ((op >> 8) & 63))?;
+                    if (value & (1 << (op & 31)) != 0) == (op & 32 != 0) {
+                        if target >= 4096 {
+                            return Err(Fault::Unsupported("DSP bit jump target"));
+                        }
+                        self.core.pc = target;
+                    }
                 }
                 0x0c0000..=0x0c0fff => self.core.pc = op & 4095,
                 0x0d0000..=0x0d0fff => {
@@ -414,6 +451,9 @@ impl Dsp {
                     match mv {
                         Transfer::None => (),
                         Transfer::Register(i, v) => self.set(i, v)?,
+                        Transfer::Store(false, addr, v) if addr >= 0xffffc0 => {
+                            self.peripheral_write(addr, v, &mut mix, bus)?
+                        }
                         Transfer::Store(y, addr, v) => self.store(y, addr, v, &mut mix)?,
                     }
                 }
@@ -450,7 +490,7 @@ mod tests {
             dsp.write(0xa000 + i as u32 * 4, word).unwrap();
         }
         dsp.write(0xfffc, 3).unwrap();
-        dsp.process(None).unwrap();
+        dsp.process(None, &mut dma::Bus::new(&[])).unwrap();
         dsp
     }
     #[test]
@@ -480,7 +520,7 @@ mod tests {
         input.finish().unwrap();
         assert_eq!(d.core.loops[0].left, 3);
         for _ in 0..3 {
-            d.process(None).unwrap();
+            d.process(None, &mut dma::Bus::new(&[])).unwrap();
         }
         assert_eq!(d.read(0), Some(0x080000));
         assert!(d.core.loops.is_empty());
@@ -505,10 +545,10 @@ mod tests {
         d.write(0xa000, 0xff0c0000);
         assert_eq!(d.read(0xa000), Some(0x0c0000));
         d.write(0xfffc, 3);
-        d.process(None).unwrap();
+        d.process(None, &mut dma::Bus::new(&[])).unwrap();
         assert_eq!(d.core.pc, 0);
         d.write(0xa000, 0x56f000);
         d.write(0xa004, 0x1400);
-        assert!(d.process(None).is_err());
+        assert!(d.process(None, &mut dma::Bus::new(&[])).is_err());
     }
 }

@@ -10,7 +10,7 @@ use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, HEIGHT, Pad, RamSize, WIDTH};
 use vektor_core::{FrameProfile, XboxCore, prism, probe};
 
 const HELP: &str =
-    "vektor [PATH | --probe | --audio-probe | --voice-probe | --dsp-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
+    "vektor [PATH | --probe | --audio-probe | --voice-probe | --dsp-probe | --dma-audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
        [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
@@ -113,6 +113,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 expected_audio = Some(u64::from_str_radix(value()?.trim_start_matches("0x"), 16)?)
             }
             "--probe" | "--prism" | "--audio-probe" | "--voice-probe" | "--dsp-probe"
+            | "--dma-audio-probe"
                 if builtin.is_none() && path.is_none() =>
             {
                 builtin = Some(if arg == "--prism" {
@@ -123,6 +124,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     probe::voice_xbe()
                 } else if arg == "--dsp-probe" {
                     probe::dsp_xbe()
+                } else if arg == "--dma-audio-probe" {
+                    probe::dma_audio_xbe()
                 } else {
                     probe::audio_xbe()
                 });

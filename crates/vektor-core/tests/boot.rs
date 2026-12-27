@@ -137,3 +137,27 @@ fn guest_uploaded_dsp_program_halves_front_bins_and_resumes() {
     }
     assert_eq!(dsp.state(), State::Halted);
 }
+
+#[test]
+fn gp_scratch_to_ep_fifo_matches_each_half_volume_sample_and_replays() {
+    let mut reference = XboxCore::boot(Some(&probe::dsp_xbe()), RamSize::Retail).unwrap();
+    let mut dma = XboxCore::boot(Some(&probe::dma_audio_xbe()), RamSize::Retail).unwrap();
+    reference.set_dsp(true);
+    dma.set_dsp(true);
+    for i in 0..2 {
+        reference.run_frame([Pad::default(); 4]).unwrap();
+        let checkpoint = dma.save_state().unwrap();
+        for replay in [false, true] {
+            if replay {
+                dma.load_state(&checkpoint).unwrap();
+            }
+            dma.run_frame([Pad::default(); 4]).unwrap();
+            assert_eq!(dma.audio(), reference.audio());
+            let pos = 0x260000 + 3200 * i;
+            let bytes: Vec<_> = dma.audio().iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(&dma.ram()[pos..pos + 3200], bytes);
+            assert_eq!(dma.aci_irq(), i == 1);
+        }
+    }
+    assert_eq!(dma.state(), State::Halted);
+}

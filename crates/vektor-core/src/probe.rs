@@ -188,3 +188,52 @@ pub fn dsp_xbe() -> Vec<u8> {
     file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
     file
 }
+
+/// Exercise the physical DMA route from MIXBUF through GP scratch, EP
+/// attenuation and an interleaved FIFO ring shared with the AC'97 master.
+pub fn dma_audio_xbe() -> Vec<u8> {
+    let mut file = voice_xbe();
+    let mut code = Vec::new();
+    for (offset, word) in [
+        (0x1540, 0x250000), // scratch page
+        (0x1550, 0x260000),
+        (0x1558, 0x261000), // FIFO pages
+        (0x1560, 0x260000),
+        (0x1564, 0x80000000 | 3200), // AC'97 descriptor
+    ] {
+        put(&mut file, offset, word);
+    }
+    let mut upload = |p: u32, words: &[u32]| {
+        for (i, word) in words.iter().enumerate() {
+            code.extend([0xc7, 5]);
+            code.extend((p + i as u32 * 4).to_le_bytes());
+            code.extend(word.to_le_bytes());
+        }
+    };
+    upload(0xfe802040, &[0x11540, 0, 0x11540, 0x11550]);
+    upload(0xfe8020e0, &[1]);
+    upload(0xfe804024, &[0, 6400, 0]);
+    upload(0xfe830400, &[0x4000, 0x59e2, 64, 0x1400, 0, 0, 0]); // GP to scratch, 24-bit LSB
+    upload(0xfe850400, &[0x4000, 0x59e0, 64, 0x200, 0, 0, 0]); // EP from scratch
+    upload(0xfe850420, &[0x4000, 0x80403, 0x201, 0x200, 0, 0, 0]); // stereo PCM16
+    // MOVEP #head,X:$ffffd4 and MOVEP #start,X:$ffffd6.
+    // Poll EOL and clear it before starting the next transfer.
+    let transfer = |head| [0x08f494, head, 0x08f496, 1, 0x0a8587, 4, 0x08f485, 128];
+    let mut gp = transfer(0x100).to_vec();
+    gp.extend([0x86, 0x0c0000]);
+    upload(0xfe83a000, &gp);
+    let mut ep = transfer(0x100).to_vec();
+    ep.extend([0x60f400, 0x200, 0x064080, 14, 0x56e000, 0x200022, 0x565800]);
+    let mut output = transfer(0x108);
+    output[5] += ep.len() as u32;
+    ep.extend(output);
+    ep.extend([0x86, 0x0c0000]);
+    upload(0xfe85a000, &ep);
+    upload(0xfe83fffc, &[3]);
+    upload(0xfe85fffc, &[3]);
+    upload(0xfec00110, &[0x11560]);
+    code.extend([0xc6, 5, 0x1b, 1, 0xc0, 0xfe, 0x1d]);
+    file.copy_within(0x1000..0x1100, 0x1000 + code.len());
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    file
+}

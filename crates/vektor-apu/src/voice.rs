@@ -1,7 +1,10 @@
 //! MCPX voice table and scatter-gather reader. Register field names and
 //! addresses follow the XboxDev hardware inspection tables. Advance voices
 //! in 32-frame groups. All source reads finish before cursor writeback.
-use crate::{adpcm, dsp::Dsp};
+use crate::{
+    adpcm,
+    dsp::{Dsp, dma::Bus},
+};
 use vektor_common::{
     Fault, GuestResult,
     snapshot::{Decoder, Snapshot, StateError, StateResult},
@@ -221,7 +224,20 @@ impl Apu {
         self.control != 0 && self.lists != [END; 3]
             || self.dsp_enabled && (self.gp.running() || self.ep.running())
     }
+    fn dma_port(offset: u32) -> Option<(bool, u32)> {
+        match offset {
+            0x2040 | 0x2044 | 0x20d4 | 0x20d8 | 0x3024..=0x307c => Some((false, offset)),
+            0x2048 | 0x204c | 0x20dc | 0x20e0 => Some((true, offset - 8)),
+            0x4024..=0x407c => Some((true, offset - 0x1000)),
+            _ => None,
+        }
+    }
     pub fn read(&self, va: u32) -> GuestResult<u32> {
+        if let Some((ep, r)) = Self::dma_port(va.wrapping_sub(BASE)) {
+            return (if ep { &self.ep } else { &self.gp })
+                .dma_read(r)
+                .ok_or(Fault::Mmio(va));
+        }
         Ok(match va.wrapping_sub(BASE) {
             0x2000 => self.control,
             0x202c => self.voices,
@@ -239,6 +255,11 @@ impl Apu {
         })
     }
     pub fn write(&mut self, va: u32, value: u32) -> GuestResult<()> {
+        if let Some((ep, r)) = Self::dma_port(va.wrapping_sub(BASE)) {
+            return (if ep { &mut self.ep } else { &mut self.gp })
+                .dma_write(r, value)
+                .ok_or(Fault::Mmio(va));
+        }
         match va.wrapping_sub(BASE) {
             0x2000 => self.control = value,
             0x202c => {
@@ -382,8 +403,14 @@ impl Apu {
             }
         }
         if self.dsp_enabled {
-            self.gp.process(Some(&mut self.mix))?;
-            self.ep.process(None)?;
+            let mut bus = Bus::new(ram);
+            self.gp.process(Some(&mut self.mix), &mut bus)?;
+            self.ep.process(None, &mut bus)?;
+            // FIFO 0 carries PCM to guest RAM. AC'97 fetches it after
+            // committing the DMA writes. Do not also mix the raw bins.
+            if bus.finish(&mut self.updates) {
+                return Ok(&self.updates);
+            }
         }
         for (i, pair) in out.chunks_exact_mut(2).enumerate() {
             for (side, sample) in pair.iter_mut().enumerate() {
