@@ -1,5 +1,6 @@
 //! Decode NV2A vertex-program words to paired MAC and ILU operations. The
 //! interpreter and shader emitter share this typed, host-independent form.
+mod emit;
 use std::array::from_fn;
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 use vektor_common::{Fault, GuestResult};

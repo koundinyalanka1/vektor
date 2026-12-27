@@ -3,11 +3,13 @@
 mod array;
 mod dma;
 mod fragment;
+pub use fragment::FinalCombiner;
 mod graph;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod pipeline_tests;
 mod raster;
+mod spirv;
 mod texture;
 pub mod vertex;
 use vektor_common::{Fault, GuestResult, HEIGHT, WIDTH};
