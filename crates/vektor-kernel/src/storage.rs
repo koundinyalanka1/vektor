@@ -22,6 +22,56 @@ const MAX_IO: usize = 8 * 1024 * 1024;
 const MAX_CACHE: usize = 32 * 1024 * 1024;
 type Nt<T> = Result<T, u32>;
 
+/// Translate the statuses returned by HLE. Customer codes pass through,
+/// including application-defined values with bit 29 set.
+pub(super) fn dos_error(status: u32) -> u32 {
+    if status & 0x20000000 != 0 {
+        return status;
+    }
+    let code = if status >> 28 == 0xd {
+        status & !0x10000000
+    } else {
+        status
+    };
+    match code {
+        0 => 0,
+        0x80 => 735,
+        0xc0 => 0xc0,
+        0x102 => 1460,
+        0x103 => 997,
+        0x80000005 => 234,
+        0x80000006 => 18,
+        0x80000011 => 170,
+        0x8000001a => 259,
+        0xc0000001 => 31,
+        0xc0000002 => 1,
+        0xc0000003 | INVALID => 87,
+        0xc0000004 => 24,
+        ACCESS => 998,
+        INVALID_HANDLE => 6,
+        0xc000000f | MISSING => 2,
+        0xc0000010 => 1,
+        EOF => 38,
+        NO_MEMORY => 8,
+        0xc0000018 => 487,
+        0xc000001c => 1,
+        DENIED | 0xc00000ba => 5,
+        0xc0000023 => 122,
+        0xc0000024 => 6,
+        INVALID_NAME => 123,
+        COLLISION => 183,
+        0xc0000039..=0xc000003b => 3,
+        SHARING => 32,
+        0xc000007f => 112,
+        0xc000009a => 1450,
+        0xc00000a2 => 19,
+        NOT_SUPPORTED => 50,
+        0xc0000103 => 267,
+        0xc0000120 => 995,
+        0xc0010000..=0xc001ffff | 0x80070000..=0x8007ffff => code & 0xffff,
+        _ => 317,
+    }
+}
 enum Data {
     Volume,
     Disc(Asset),
@@ -38,6 +88,7 @@ struct OpenFile {
 #[derive(Default)]
 pub(super) struct Storage {
     media: Option<Media>,
+    pub(super) system: Option<Media>,
     root: Option<PathBuf>,
     title: String,
     files: BTreeMap<u32, OpenFile>,
@@ -46,7 +97,24 @@ pub(super) struct Storage {
     pending: std::collections::VecDeque<requests::Request>,
     cache: BTreeMap<String, Vec<u8>>,
 }
+fn readonly(key: &str) -> bool {
+    key.starts_with("d/") || key.starts_with("c/")
+}
 impl Storage {
+    fn source(&mut self, key: &str) -> Nt<&mut Media> {
+        match key.as_bytes().first() {
+            Some(b'd') => self.media.as_mut(),
+            Some(b'c') => self.system.as_mut(),
+            _ => None,
+        }
+        .ok_or(MISSING)
+    }
+    fn asset(&mut self, key: &str) -> Nt<Asset> {
+        let (_, path) = key.split_once('/').ok_or(INVALID_NAME)?;
+        self.source(key)?
+            .open(&path.split('/').collect::<Vec<_>>())
+            .map_err(|_| MISSING)
+    }
     pub fn mount(&mut self, media: Option<Media>, save: Option<PathBuf>, title: String) {
         self.media = media;
         self.root = save;
@@ -206,21 +274,15 @@ impl Storage {
             return Err(SHARING);
         }
         let (data, info) = if key.ends_with('/') {
-            if key.starts_with("d/") && rights & 2 != 0 {
+            if readonly(&key) && rights & 2 != 0 {
                 return Err(DENIED);
             }
             (Data::Volume, self.open_directory(&key, disp)?)
-        } else if let Some(path) = key.strip_prefix("d/") {
+        } else if readonly(&key) {
             if rights & 2 != 0 || !matches!(disp, 1 | 3) {
                 return Err(DENIED);
             }
-            let file = self
-                .media
-                .as_mut()
-                .ok_or(MISSING)?
-                .open(&path.split('/').collect::<Vec<_>>())
-                .map_err(|_| MISSING)?;
-            (Data::Disc(file), 1)
+            (Data::Disc(self.asset(&key)?), 1)
         } else {
             if !self.cache.contains_key(&key) {
                 if let Some(dest) = self.backing(&key, false)? {
@@ -439,6 +501,12 @@ impl Storage {
                 .map(|m| m.try_clone())
                 .transpose()
                 .map_err(|_| Media)?,
+            system: self
+                .system
+                .as_ref()
+                .map(|m| m.try_clone())
+                .transpose()
+                .map_err(|_| Media)?,
             root: self.root.clone(),
             title: self.title.clone(),
             ..Self::default()
@@ -449,7 +517,7 @@ impl Storage {
             let bytes = input.blob(remaining.min(MAX_IO))?;
             remaining -= bytes.len();
             if name.ends_with('/')
-                || name.starts_with("d/")
+                || readonly(&name)
                 || candidate.cache.insert(name, bytes.to_vec()).is_some()
             {
                 return Err(Corrupt);
@@ -471,22 +539,15 @@ impl Storage {
                 return Err(Corrupt);
             }
             let data = if name.ends_with('/') {
-                if cursor != 0 || (name.starts_with("d/") && rights & 2 != 0) {
+                if cursor != 0 || (readonly(&name) && rights & 2 != 0) {
                     return Err(Corrupt);
                 }
                 Data::Volume
-            } else if let Some(tail) = name.strip_prefix("d/") {
+            } else if readonly(&name) {
                 if rights & 2 != 0 {
                     return Err(Corrupt);
                 }
-                Data::Disc(
-                    candidate
-                        .media
-                        .as_mut()
-                        .ok_or(Media)?
-                        .open(&tail.split('/').collect::<Vec<_>>())
-                        .map_err(|_| Media)?,
-                )
+                Data::Disc(candidate.asset(&name).map_err(|_| Media)?)
             } else {
                 if !candidate.cache.contains_key(&name) || cursor > MAX_IO as u64 {
                     return Err(Corrupt);
@@ -539,6 +600,71 @@ mod tests {
         m.write_word(BASE + 20, BASE + 32).unwrap();
         m.copy_to_guest(BASE + 32, name.as_bytes()).unwrap();
     }
+    #[test]
+    fn system_partition_is_derived_read_only_and_reopened_on_restore() {
+        let root = std::env::temp_dir().join(format!("vektor-system-{}", std::process::id()));
+        assert!(Media::system_partition(&root).unwrap().is_none());
+        let c = root.join("vektor/C");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("Demo.dat"), b"DATA").unwrap();
+        fs::write(root.join("outside.dat"), b"private").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside.dat"), c.join("escape")).unwrap();
+        let mut m = XboxMemory::new(RamSize::Retail);
+        let mut s = Storage {
+            system: Media::system_partition(&root).unwrap(),
+            ..Storage::default()
+        };
+        let io = BASE + 256;
+        let buf = BASE + 320;
+        assert_eq!(s.system.as_mut().unwrap().list(&[]).unwrap().len(), 1);
+        object(&mut m, r"\Device\Harddisk0\Partition2\demo.DAT");
+        assert_eq!(
+            s.call(202, &[BASE + 224, 3, BASE, io, 3, 0x60], &mut m, 4),
+            DENIED
+        );
+        let args = [BASE + 224, 1, BASE, io, 3, 0x60];
+        assert_eq!(s.call(202, &args, &mut m, 4), 0);
+        assert_eq!(s.information(210, &[BASE, buf], &mut m), Ok(0));
+        assert_eq!(m.read_word(buf + 48), Ok(1));
+        let mut saved = vec![];
+        s.save(&mut saved);
+        let mut restored = s
+            .restore(&mut vektor_common::snapshot::Decoder::new(&saved))
+            .unwrap();
+        assert!(
+            Storage::default()
+                .restore(&mut vektor_common::snapshot::Decoder::new(&saved))
+                .is_err()
+        );
+        let read = [4, 0, 0, 0, io, buf, 4, 0];
+        assert_eq!(restored.call(219, &read, &mut m, 0), 0);
+        assert_eq!(m.read_word(buf), Ok(u32::from_le_bytes(*b"DATA")));
+        for file in ["outside.dat", "escape"] {
+            object(&mut m, &format!(r"\Device\Harddisk0\Partition2\{file}"));
+            assert_eq!(restored.call(202, &args, &mut m, 8), MISSING);
+        }
+        drop((s, restored));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ntstatus_to_win32_handles_end_of_search_and_wrapped_codes() {
+        for (nt, dos) in [
+            (0, 0),
+            (0x80000006, 18),
+            (MISSING, 2),
+            (DENIED, 5),
+            (0xd0000022, 5),
+            (0x80070057, 87),
+            (0xc0010042, 66),
+            (0xe000ffff, 0xe000ffff),
+            (0xc0fffffe, 317),
+        ] {
+            assert_eq!(dos_error(nt), dos);
+        }
+    }
+
     #[test]
     fn no_parent_devices_or_streams() {
         let mut m = XboxMemory::new(RamSize::Retail);

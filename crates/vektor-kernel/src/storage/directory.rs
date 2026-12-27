@@ -76,14 +76,13 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 impl Storage {
     fn entries(&mut self, dir: &str) -> Nt<Vec<DirectoryEntry>> {
-        if let Some(path) = dir.strip_prefix("d/") {
+        if readonly(dir) {
+            if dir == "c/" && self.system.is_none() {
+                return Ok(Vec::new());
+            }
+            let (_, path) = dir.split_once('/').ok_or(INVALID_NAME)?;
             let parts: Vec<_> = path.split_terminator('/').collect();
-            return self
-                .media
-                .as_mut()
-                .ok_or(MISSING)?
-                .list(&parts)
-                .map_err(|_| MISSING);
+            return self.source(dir)?.list(&parts).map_err(|_| MISSING);
         }
         let mut rows = BTreeMap::new();
         if let Some(path) = self.parent(dir, false)? {
@@ -140,7 +139,7 @@ impl Storage {
         if !valid_folder(dir) {
             return Err(INVALID_NAME);
         }
-        if dir.starts_with("d/") {
+        if readonly(dir) {
             return Ok(self.entries(dir).is_ok());
         }
         Ok(self.known_directory(dir) || self.parent(dir, false)?.is_some())
@@ -156,7 +155,7 @@ impl Storage {
         if disp == 1 {
             return Err(MISSING);
         }
-        if dir.starts_with("d/") {
+        if readonly(dir) {
             return Err(DENIED);
         }
         if self.directories.created.len() >= MAX_FOLDERS {
@@ -243,7 +242,7 @@ impl Storage {
             record[48..56].copy_from_slice(&allocated.to_le_bytes());
             record[56] = if entry.directory {
                 16
-            } else if disc {
+            } else if readonly(&dir) {
                 1
             } else {
                 128
@@ -319,7 +318,7 @@ impl Storage {
         for _ in 0..d.count(MAX_FOLDERS)? {
             let key = text(d, 1024)?;
             if !valid_folder(&key)
-                || key.starts_with("d/")
+                || readonly(&key)
                 || self.file_ancestor(&key)
                 || !self.directories.created.insert(key)
             {

@@ -76,6 +76,8 @@ cargo run --release -p vektor-cli -- --dma-audio-probe --dsp --frames 2 --expect
 
 ### Homebrew and saves
 
+The optional system partition uses only the `vektor/C` folder inside RetroArch’s system directory or the CLI’s `--system-dir PATH`. Guests can mount it as read-only `C:`. Keep only files you intend to share with the guest there. The stock NXDK File Find test enumerates an example folder and file and reaches its completion message without a dashboard image.
+
 [Build Dusk](homebrew/dusk/README.md) separately to test a compiler-generated guest. The CLI option `--trace-kernel` reports calls by frame, cycle, thread and ordinal. Pass `--save-dir PATH` for persistent guest files. RetroArch supplies its save directory automatically. Without a save root, writable files last for the current session. The guest sees the directory containing a loose XBE as its read-only D drive. Use a dedicated folder with trusted content.
 
 ```sh

@@ -11,7 +11,7 @@ use vektor_core::{FrameProfile, XboxCore, prism, probe};
 
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --voice-probe | --dsp-probe | --dma-audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--system-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
@@ -57,6 +57,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut frames = 1u64;
     let mut output = None;
     let mut save = None;
+    let mut system = None;
     let mut load_state = None;
     let mut save_state = None;
     let mut ram = RamSize::Retail;
@@ -100,6 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--save-state" => save_state = Some(PathBuf::from(value()?)),
             "--load-state" => load_state = Some(PathBuf::from(value()?)),
+            "--system-dir" => system = Some(PathBuf::from(value()?)),
             "--save-dir" => save = Some(PathBuf::from(value()?)),
             "--output" => output = Some(PathBuf::from(value()?)),
             "--buttons" => {
@@ -156,6 +158,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
+    core.set_system_directory(system.as_deref())?;
     core.set_fast_fpu(fast_fpu);
     core.set_dsp(dsp);
     core.set_shader_cache(shader_dir.as_deref())?;

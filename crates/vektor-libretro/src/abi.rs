@@ -14,6 +14,7 @@ pub type Poll = unsafe extern "C" fn();
 pub type Input = unsafe extern "C" fn(u32, u32, u32, u32) -> i16;
 pub type Log = unsafe extern "C" fn(i32, *const c_char, ...);
 
+pub const GET_SYSTEM_DIRECTORY: u32 = 9;
 pub const SET_PIXEL_FORMAT: u32 = 10;
 pub const GET_VARIABLE: u32 = 15;
 pub const SET_VARIABLES: u32 = 16;

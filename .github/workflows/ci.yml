@@ -179,6 +179,7 @@ jobs:
             tools/vp20compiler
             samples/triangle
             samples/hello
+            samples/winapi_filefind
             lib
       - name: Compare an independent NXDK link and package
         run: |
@@ -214,6 +215,14 @@ jobs:
           "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/hello-runtime/default.xbe \
             -TITLE:NxdkHello target/hello-runtime/main.exe
           cargo run --release --locked -p vektor-cli -- target/hello-runtime/default.xbe --frames 15 --expect-video 4ab2677fbaa25355
+          mkdir -p target/filefind-runtime target/system/vektor/C/Fonts
+          printf 'Vektor\n' > target/system/vektor/C/Test.txt
+          nxdk-cc -c -o target/filefind-runtime/main.obj "$NXDK_DIR/samples/winapi_filefind/main.c"
+          nxdk-link -include:_automount_d_drive -out:target/filefind-runtime/main.exe \
+            target/filefind-runtime/main.obj "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/filefind-runtime/default.xbe \
+            -TITLE:NxdkFileFind target/filefind-runtime/main.exe
+          target/release/vektor target/filefind-runtime/default.xbe --frames 12 --system-dir target/system --expect-video 7f484a214df92605
           mkdir -p target/triangle-runtime
           make -C "$NXDK_DIR/samples/triangle" -j4 ps.inl vs.inl "$NXDK_DIR/lib/pbkit.lib"
           nxdk-cc -c -o target/triangle-runtime/main.obj "$NXDK_DIR/samples/triangle/main.c"

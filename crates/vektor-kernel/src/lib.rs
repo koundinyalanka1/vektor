@@ -250,6 +250,7 @@ exports! {
     298=>RtlMoveMemory(Stdcall,3),
     299=>RtlMultiByteToUnicodeN(Stdcall,5),
     300=>RtlMultiByteToUnicodeSize(Stdcall,3),
+    301=>RtlNtStatusToDosError(Stdcall,1),
     304=>RtlTimeFieldsToTime(Stdcall,2),
     305=>RtlTimeToTimeFields(Stdcall,2),
     306=>RtlTryEnterCriticalSection(Stdcall,1),
@@ -439,6 +440,10 @@ impl KernelState {
             memory: memory::MemoryManager::new(start, limit),
         }
     }
+    pub fn set_system_directory(&mut self, root: Option<&std::path::Path>) -> std::io::Result<()> {
+        self.storage.system = root.map(Media::system_partition).transpose()?.flatten();
+        Ok(())
+    }
     pub fn mount(&mut self, media: Option<Media>, save: Option<PathBuf>, title: u32) {
         self.storage.mount(media, save, format!("{title:08X}"));
         self.console = console::Console::load(self.storage.read_settings());
@@ -522,6 +527,7 @@ impl KernelState {
                 }
                 result as u32
             }
+            301 => storage::dos_error(a[0]),
             304 | 305 => calendar::call(n, a[0], a[1], mem)?,
             23 => self.memory.pool_size(a[0]).unwrap_or(0),
             46 => {

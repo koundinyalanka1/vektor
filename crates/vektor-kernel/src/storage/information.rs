@@ -25,6 +25,7 @@ fn output(mem: &mut XboxMemory, p: u32, n: u32, d: &[u8]) -> Nt<u32> {
 }
 
 struct Metadata {
+    readonly: bool,
     directory: bool,
     disc: bool,
     size: u64,
@@ -32,13 +33,14 @@ struct Metadata {
 impl Metadata {
     fn new(key: &str, size: u64) -> Self {
         Self {
+            readonly: readonly(key),
             directory: key.ends_with('/'),
             disc: key.starts_with("d/"),
             size,
         }
     }
     fn record(&self, class: u32) -> Nt<Vec<u8>> {
-        let attrs = match (self.directory, self.disc) {
+        let attrs = match (self.directory, self.readonly) {
             (true, _) => 0x10,
             (false, true) => 1,
             (false, false) => 0x80,
@@ -119,7 +121,15 @@ impl Volume {
             }
             5 => {
                 let fs: &[u8] = if self.disc { b"XDVDFS" } else { b"FATX" };
-                put(&mut data, 0, if self.disc { 0x80002 } else { 2 });
+                put(
+                    &mut data,
+                    0,
+                    if self.disc || self.partition == 2 {
+                        0x80002
+                    } else {
+                        2
+                    },
+                );
                 put(&mut data, 4, if self.disc { 255 } else { 42 });
                 put(&mut data, 8, fs.len() as u32);
                 data[12..12 + fs.len()].copy_from_slice(fs);
@@ -166,6 +176,7 @@ impl Storage {
     fn volume(&self, key: &str) -> Volume {
         let (partition, label): (u32, &[u8]) = match key.as_bytes()[0] {
             b'd' => (0, b"DVD"),
+            b'c' => (2, b"SYSTEM"),
             b't' => (1, b"TDATA"),
             b'u' => (1, b"UDATA"),
             b'x' => (3, b"X"),
@@ -173,7 +184,9 @@ impl Storage {
             _ => (5, b"Z"),
         };
         let disc = partition == 0;
-        let (bytes, free) = if disc {
+        let (bytes, free) = if partition == 2 {
+            (500 * 1024 * 1024, 0)
+        } else if disc {
             // A loose tree has no disc length. Use a synthetic single-layer disc.
             (
                 self.media
@@ -216,13 +229,8 @@ impl Storage {
     fn file_attributes(&mut self, key: &str) -> Nt<Metadata> {
         let size = if key.ends_with('/') {
             0
-        } else if let Some(path) = key.strip_prefix("d/") {
-            self.media
-                .as_mut()
-                .ok_or(MISSING)?
-                .open(&path.split('/').collect::<Vec<_>>())
-                .map_err(|_| MISSING)?
-                .size()
+        } else if readonly(key) {
+            self.asset(key)?.size()
         } else if let Some(data) = self.cache.get(key) {
             data.len() as u64
         } else {

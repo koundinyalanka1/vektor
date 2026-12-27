@@ -16,6 +16,7 @@ struct Session {
     machine: XboxCore,
     path: Option<PathBuf>,
     save: Option<PathBuf>,
+    system: Option<PathBuf>,
     ram: RamSize,
 }
 #[derive(Default)]
@@ -92,6 +93,19 @@ impl Frontend {
             aspect: if self.wide { 16. / 9. } else { 4. / 3. },
         }
     }
+    fn directory(&self, cmd: u32) -> Option<PathBuf> {
+        let mut root: *const c_char = null();
+        if self.environment(cmd, &mut root) && !root.is_null() {
+            // SAFETY: Copy the frontend's path before the next environment call.
+            unsafe { CStr::from_ptr(root) }
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        }
+    }
     fn load(&mut self, path: Option<PathBuf>) -> bool {
         if !self.environment(SET_PIXEL_FORMAT, &mut 1u32) {
             self.message(3, "XRGB8888 required");
@@ -104,17 +118,8 @@ impl Frontend {
         } else {
             RamSize::Retail
         };
-        let mut root: *const c_char = null();
-        let save = if self.environment(GET_SAVE_DIRECTORY, &mut root) && !root.is_null() {
-            // SAFETY: Copy the frontend's path before the next environment call.
-            unsafe { CStr::from_ptr(root) }
-                .to_str()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
+        let save = self.directory(GET_SAVE_DIRECTORY);
+        let mut system = self.directory(GET_SYSTEM_DIRECTORY);
         let mut machine = match XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref()) {
             Ok(m) => m,
             Err(e) => {
@@ -122,6 +127,10 @@ impl Frontend {
                 return false;
             }
         };
+        if let Err(e) = machine.set_system_directory(system.as_deref()) {
+            system = None;
+            self.message(2, &format!("system partition unavailable: {e}"));
+        }
         machine.set_dsp(self.option_is(c"vektor_dsp", c"enabled"));
         machine.set_fast_fpu(self.option_is(c"vektor_fast_fpu", c"enabled"));
         self.pipeline_root = None;
@@ -174,6 +183,7 @@ impl Frontend {
             path,
             ram,
             save,
+            system,
         });
         self.environment(
             SET_MEMORY_MAPS,
@@ -510,7 +520,10 @@ extern "C" fn retro_reset() {
                 session.ram,
                 session.save.as_deref(),
             )
-            .and_then(|m| session.machine.reset(m));
+            .and_then(|mut m| {
+                m.set_system_directory(session.system.as_deref())?;
+                session.machine.reset(m)
+            });
             if let Err(e) = result {
                 f.message(3, &format!("reset failed: {e}"))
             }
@@ -678,6 +691,7 @@ mod tests {
                 machine,
                 path: None,
                 save: None,
+                system: None,
                 ram: RamSize::Retail,
             }),
             ..Frontend::default()

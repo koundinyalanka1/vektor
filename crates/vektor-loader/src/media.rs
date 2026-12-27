@@ -248,6 +248,30 @@ impl Asset {
     }
 }
 impl Media {
+    /// Only the dedicated partition directory is guest-visible. Neither a
+    /// missing tree nor selecting the system directory creates host files.
+    pub fn system_partition(root: &Path) -> io::Result<Option<Self>> {
+        let root = match root.canonicalize() {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut path = root.clone();
+        for part in ["vektor", "C"] {
+            path.push(part);
+            match regular_component(&path) {
+                Ok(m) if m.is_dir() => (),
+                Ok(_) => return Err(invalid("invalid system partition")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        let path = path.canonicalize()?;
+        if !path.starts_with(root) {
+            return Err(invalid("system partition outside root"));
+        }
+        Ok(Some(Self(Source::Folder(path))))
+    }
     pub fn image_bytes(&self) -> Option<u64> {
         match &self.0 {
             Source::Folder(_) => None,

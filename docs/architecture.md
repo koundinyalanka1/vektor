@@ -129,11 +129,12 @@ The [page-switch guest](../crates/vektor-core/tests/interrupts.rs) remaps a call
 
 ### Virtual storage
 
-Libretro copies `GET_SAVE_DIRECTORY` at load. The CLI uses `--save-dir`. An absent root selects volatile writable storage for this session. Use the eight-digit hexadecimal title ID, with a content-derived fallback for missing or zero IDs. System-directory settings remain planned.
+Libretro copies `GET_SAVE_DIRECTORY` at load. The CLI uses `--save-dir`. An absent root selects volatile writable storage for this session. Use the eight-digit hexadecimal title ID, with a content-derived fallback for missing or zero IDs. The separate read-only system directory comes from `GET_SYSTEM_DIRECTORY` or `--system-dir`.
 
 | Guest mount | Backing and lifetime |
 |---|---|
 | `D:`, `\Device\CdRom0` | Read-only XDVDFS view or loose-content root. Maintain an open disc handle for later reads. |
+| `\Device\Harddisk0\Partition2` | Optional `<system>/vektor/C/` view. Guests may mount this as `C:`. An absent tree gives an empty root. |
 | `T:` | `<save>/vektor/TDATA/<id>/`, persistent title data |
 | `U:` | `<save>/vektor/UDATA/<id>/`, persistent user saves |
 | `X:`, `Y:`, `Z:` | `<save>/vektor/<volume>/<id>/`, title-scoped scratch. Automatic eviction is pending. |
@@ -273,6 +274,7 @@ exports! {
 | 206 | Queue a user APC to a thread handle or the current thread pseudo-handle. |
 | 230, 233–235 | Signal and wait, single-object wait, wait-any and wait-all on up to 64 handles. User-mode alertable waits and ordinary waits with poll, relative, absolute or indefinite timeout. |
 | 224, 254, 255, 258 | Resume, start, start with custom context, and terminate. Optional guest system routines receive the start function and context. |
+| 301 | Translate common NTSTATUS values to Win32 error codes. Unmapped system errors return 317. |
 | 260–263, 270–276, 279, 280, 286, 287, 289, 290, 296, 299, 300, 308, 310, 311, 313–317 | Counted string initialization, allocation, append, copy, comparison, case mapping, multibyte conversion and release. |
 | 267–269, 281–285, 292, 293, 297, 298, 307, 309, 318, 320 | Memory primitives, integer conversion, 64-bit arithmetic, generic access masks and fastcall byte swaps. |
 | 304, 305 | Convert NT ticks and 16-byte Gregorian TIME_FIELDS structures. Accept nonnegative signed NT timestamps and truncate submillisecond fields. |
@@ -472,7 +474,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
 | M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Guest page walks, descriptor tables, interrupt stack switching, 16-bit and 32-bit guest tasks, virtual-8086 execution and trap gates, width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, USB0 control and periodic transfers, XID input, dual rumble, guest AC’97 output and MCPX PCM/ADPCM buffer voices available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Orbit and Prism run on the scalar renderer, including programmable vertex projection and register combiners in Orbit. Orbit passes with Rust and NXDK packaging and with the independent NXDK runtime linked to its Rust object. A separate Prism fixture exercises fixed transformation and diffuse lighting. Validated Vulkan presentation, Prism draws and Orbit's guest vertex program and sampled texture on Linux Mesa. The unmodified NXDK Triangle sample reaches its pbkit render loop on the scalar backend. More shader combinations and Apple device validation remain open. |
-| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. SPIR-V modules and device-specific Vulkan pipeline data persist across sessions. The kernel has 191 callable ordinals including dispatcher waits, critical sections, queued DPCs and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. A dedicated Linux ARM64 runner records per-frame counters. Original GP and EP programs transfer PCM through scratch, FIFO and AC’97. Broader kernel coverage, DSP firmware compatibility, title traces and sustained device performance are pending. |
+| M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | The scalar renderer snapshots feedback textures. SPIR-V modules and device-specific Vulkan pipeline data persist across sessions. The kernel has 192 callable ordinals including dispatcher waits, critical sections, queued DPCs and periodic timers. The CLI and Libretro restore versioned save states. The desktop workflow profiles Prism and resumes a checkpoint. A dedicated Linux ARM64 runner records per-frame counters. Original GP and EP programs transfer PCM through scratch, FIFO and AC’97. Broader kernel coverage, DSP firmware compatibility, title traces and sustained device performance are pending. |
 
 ## 12. Verification and debugging
 

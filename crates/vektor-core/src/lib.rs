@@ -274,6 +274,10 @@ impl XboxCore {
         self.memory.reset_from(old.memory);
         Ok(())
     }
+    /// Make the optional, read-only vektor/C tree visible to guest mounts.
+    pub fn set_system_directory(&mut self, root: Option<&Path>) -> io::Result<()> {
+        self.kernel.set_system_directory(root)
+    }
     pub fn state(&self) -> State {
         self.state
     }

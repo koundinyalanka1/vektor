@@ -64,13 +64,14 @@ pub(super) fn valid_key(key: &str) -> bool {
         return false;
     };
     key.len() <= 1024
-        && matches!(drive, "d" | "t" | "u" | "x" | "y" | "z")
+        && matches!(drive, "c" | "d" | "t" | "u" | "x" | "y" | "z")
         && !key.bytes().any(|b| b.is_ascii_uppercase())
         && (tail.is_empty()
             || (tail.split('/').count() <= 32 && tail.split('/').all(valid_component)))
 }
 fn root(volume: &str, title: &str) -> String {
     match volume {
+        "c" => r"\Device\Harddisk0\Partition2".into(),
         "d" => r"\Device\CdRom0".into(),
         "t" => format!(r"\Device\Harddisk0\Partition1\TDATA\{title}"),
         "u" => format!(r"\Device\Harddisk0\Partition1\UDATA\{title}"),
@@ -82,7 +83,7 @@ fn root(volume: &str, title: &str) -> String {
 }
 fn device(path: &str, title: &str) -> Nt<String> {
     let path = path.strip_suffix('/').unwrap_or(path);
-    for volume in ["d", "t", "u", "x", "y", "z", "partition1"] {
+    for volume in ["c", "d", "t", "u", "x", "y", "z", "partition1"] {
         let prefix = if volume == "partition1" {
             "/device/harddisk0/partition1".into()
         } else {
