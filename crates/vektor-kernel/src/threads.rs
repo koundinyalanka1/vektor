@@ -1,40 +1,50 @@
 //! One guest CPU, FIFO ordering among equal-priority waiters, no host threads.
+#[cfg(test)]
+mod dispatch_tests;
+mod timers;
+mod waits;
 use super::*;
 use std::collections::BTreeMap;
 use vektor_loader::Tls;
 use vektor_mem::PAGE;
+pub use waits::Wait;
 const TIMEOUT: u32 = 0x102;
 const RETURN_FROM_START: u32 = KERNEL | 258;
 
 pub(super) enum Object {
-    Event { manual: bool, set: bool },
-    Thread { id: u32, done: bool },
+    Event {
+        manual: bool,
+        set: bool,
+    },
+    Thread {
+        id: u32,
+        done: bool,
+    },
+    Semaphore {
+        count: u32,
+        limit: u32,
+    },
+    Mutant {
+        owner: u32,
+        depth: u32,
+        abandoned: bool,
+    },
+    Timer {
+        manual: bool,
+        set: bool,
+        due: Option<u64>,
+        period: u64,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct Objects {
     pub entries: BTreeMap<u32, Object>,
+    timers: std::collections::BTreeSet<(u64, u32)>,
     next: u32,
     allocations: BTreeMap<u32, (u32, u32)>,
     template: Vec<u8>,
     tls_bytes: u32,
-}
-impl ThreadScheduler {
-    fn signal(&mut self, h: u32, all: bool, now: u64) -> bool {
-        let mut woke = false;
-        for thread in &mut self.queue {
-            if thread.wait == Some(h) && thread.wake > now {
-                thread.cpu.gpr[EAX] = 0;
-                thread.wait = None;
-                thread.wake = 0;
-                woke = true;
-                if !all {
-                    break;
-                }
-            }
-        }
-        woke
-    }
 }
 impl KernelState {
     pub(super) fn new_handle(&mut self) -> Result<u32, u32> {
@@ -183,9 +193,28 @@ impl KernelState {
             self.memory.free_private(stack);
             self.memory.free_private(fs);
         }
+        let mut released = Vec::new();
+        for (&h, obj) in &mut self.objects.entries {
+            if let Object::Mutant {
+                owner,
+                depth,
+                abandoned,
+            } = obj
+            {
+                if *owner == id {
+                    *owner = 0;
+                    *depth = 0;
+                    *abandoned = true;
+                    released.push(h);
+                }
+            }
+        }
+        for h in released {
+            self.wake_waiters(h);
+        }
         if let Some(Object::Thread { done, .. }) = self.objects.entries.get_mut(&id) {
             *done = true;
-            self.scheduler.signal(id, true, self.cycles);
+            self.wake_waiters(id);
         }
     }
     pub fn has_threads(&self) -> bool {
@@ -201,39 +230,25 @@ impl KernelState {
         let h = a[0];
         match n {
             187 => {
-                if self.scheduler.queue.iter().any(|v| v.wait == Some(h)) {
+                if self
+                    .scheduler
+                    .queue
+                    .iter()
+                    .any(|v| v.wait.as_ref().is_some_and(|w| w.contains(h)))
+                {
                     return Err(NOT_SUPPORTED);
                 }
-                if !self.storage.close(h) && self.objects.entries.remove(&h).is_none() {
-                    return Err(INVALID_HANDLE);
+                if !self.storage.close(h) {
+                    let obj = self.objects.entries.remove(&h).ok_or(INVALID_HANDLE)?;
+                    if let Object::Timer { due: Some(d), .. } = obj {
+                        self.objects.timers.remove(&(d, h));
+                    }
                 }
             }
-            189 => {
-                if a[1] != 0 {
-                    return Err(NOT_SUPPORTED);
-                }
-                if a[2] > 1 {
-                    return Err(INVALID);
-                }
-                let handle = self.new_handle()?;
-                mem.write_word(h, handle).map_err(|_| ACCESS)?;
-                self.objects.entries.insert(
-                    handle,
-                    Object::Event {
-                        manual: a[2] == 0,
-                        set: a[3] != 0,
-                    },
-                );
-            }
-            186 | 225 => {
-                let Some(Object::Event { manual, set }) = self.objects.entries.get_mut(&h) else {
-                    return Err(INVALID_HANDLE);
-                };
-                if n == 225 && a[1] != 0 {
-                    mem.write_word(a[1], u32::from(*set)).map_err(|_| ACCESS)?
-                }
-                *set = n == 225 && (!self.scheduler.signal(h, *manual, self.cycles) || *manual);
-            }
+            189 | 192..=194 => return self.create_sync(n, a, mem, t.id),
+            186 | 205 | 221 | 222 | 225 => return self.signal_sync(n, a, mem, t.id),
+            209 | 213 | 214 => return self.query_sync(n, a, mem, t.id),
+            185 | 216 | 229 => return self.timer_call(n, a, mem),
             224 => {
                 let Some(Object::Thread { id, .. }) = self.objects.entries.get(&h) else {
                     return Err(INVALID_HANDLE);
@@ -250,30 +265,7 @@ impl KernelState {
                 }
                 v.suspended = false;
             }
-            233 | 234 => {
-                let (alert, timeout) = if n == 233 { (a[1], a[2]) } else { (a[2], a[3]) };
-                if alert != 0 || t.irql > 1 {
-                    return Err(NOT_SUPPORTED);
-                }
-                match self.objects.entries.get_mut(&h).ok_or(INVALID_HANDLE)? {
-                    Object::Event { set, manual } if *set => {
-                        *set = *manual;
-                        return Ok(0);
-                    }
-                    Object::Thread { done: true, .. } => return Ok(0),
-                    _ => (),
-                }
-                let wake = if timeout == 0 {
-                    u64::MAX
-                } else {
-                    self.delay(mem, timeout)?
-                };
-                if wake != self.cycles {
-                    t.wait = Some(h);
-                    t.wake = wake;
-                }
-                return Ok(TIMEOUT);
-            }
+            230 | 233..=235 => return self.wait_sync(n, a, mem, t),
             254 | 255 => {
                 let args = if n == 255 {
                     a
@@ -334,6 +326,33 @@ impl KernelState {
                     id.encode(out);
                     done.encode(out);
                 }
+                Object::Semaphore { count, limit } => {
+                    out.push(2);
+                    count.encode(out);
+                    limit.encode(out);
+                }
+                Object::Mutant {
+                    owner,
+                    depth,
+                    abandoned,
+                } => {
+                    out.push(3);
+                    owner.encode(out);
+                    depth.encode(out);
+                    abandoned.encode(out);
+                }
+                Object::Timer {
+                    manual,
+                    set,
+                    due,
+                    period,
+                } => {
+                    out.push(4);
+                    manual.encode(out);
+                    set.encode(out);
+                    due.encode(out);
+                    period.encode(out);
+                }
             }
         }
         (self.objects.allocations.len() as u32).encode(out);
@@ -387,6 +406,55 @@ impl KernelState {
                         done: input.read()?,
                     }
                 }
+                2 => {
+                    let count = input.read()?;
+                    let limit = input.read()?;
+                    if limit == 0 || limit > i32::MAX as u32 || count > limit {
+                        return Err(Corrupt);
+                    }
+                    Object::Semaphore { count, limit }
+                }
+                3 => {
+                    let owner = input.read()?;
+                    let depth = input.read()?;
+                    let abandoned = input.read()?;
+                    if depth > 0x8000_0001
+                        || (depth == 0) != (owner == 0)
+                        || (abandoned && depth != 0)
+                    {
+                        return Err(Corrupt);
+                    }
+                    Object::Mutant {
+                        owner,
+                        depth,
+                        abandoned,
+                    }
+                }
+                4 => {
+                    let manual = input.read()?;
+                    let set = input.read()?;
+                    let due = input.read::<Option<u64>>()?;
+                    let period = input.read()?;
+                    let ms = CPU_HZ / 1000;
+                    if period % ms != 0
+                        || period / ms > i32::MAX as u64
+                        || (due.is_none() && period != 0)
+                    {
+                        return Err(Corrupt);
+                    }
+                    if let Some(d) = due {
+                        if d <= cycles {
+                            return Err(Corrupt);
+                        }
+                        objects.timers.insert((d, handle));
+                    }
+                    Object::Timer {
+                        manual,
+                        set,
+                        due,
+                        period,
+                    }
+                }
                 _ => return Err(Corrupt),
             };
             if !valid(handle) || objects.entries.insert(handle, object).is_some() {
@@ -423,7 +491,11 @@ impl KernelState {
             {
                 return Err(Corrupt);
             }
-            if !live.insert(t.id) || t.wait.is_some_and(|h| !objects.entries.contains_key(&h)) {
+            if !live.insert(t.id)
+                || t.wait
+                    .as_ref()
+                    .is_some_and(|w| w.validate(&objects).is_err())
+            {
                 return Err(Corrupt);
             }
             if t.id == 1 {
@@ -436,6 +508,9 @@ impl KernelState {
             scheduler.enqueue(t);
         }
         for (h, obj) in &objects.entries {
+            if matches!(obj,Object::Mutant{owner,..} if *owner!=0 && !live.contains(owner)) {
+                return Err(Corrupt);
+            }
             if let Object::Thread { id, done } = obj {
                 if live.contains(id) == *done {
                     return Err(Corrupt);
@@ -484,7 +559,7 @@ mod tests {
         .unwrap();
         let worker = mem.read_word(KERNEL + 512).unwrap();
         let mut main = k.scheduler.next(0).unwrap();
-        main.wait = Some(worker);
+        main.wait = Some(Wait::single(worker));
         main.wake = u64::MAX;
         k.scheduler.enqueue(main);
         let mut bytes = vec![];

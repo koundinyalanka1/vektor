@@ -338,6 +338,7 @@ impl XboxCore {
                 .scheduler
                 .deadline(now)
                 .unwrap_or(end)
+                .min(self.kernel.timer_deadline().unwrap_or(end))
                 .min(usb)
                 .min(sound)
                 .min(end);

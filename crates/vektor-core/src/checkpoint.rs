@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -71,7 +71,7 @@ impl XboxCore {
             return Err(Corrupt);
         }
         let version = header.read::<u32>()?;
-        if !matches!(version, 1 | VERSION) {
+        if !matches!(version, 1..=VERSION) {
             return Err(Version);
         }
         let size = if header.read::<u32>()? as usize == self.memory.ram().len() {

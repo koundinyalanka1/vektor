@@ -4,6 +4,7 @@ mod memory;
 mod storage;
 mod threads;
 use std::{collections::VecDeque, path::PathBuf};
+pub use threads::Wait;
 use vektor_loader::Media;
 const INVALID: u32 = 0xc000000d;
 const INVALID_HANDLE: u32 = 0xc0000008;
@@ -85,18 +86,32 @@ exports! {
     179=>MmQueryAddressProtect(Stdcall,1),
     180=>MmQueryAllocationSize(Stdcall,1),
     184=>NtAllocateVirtualMemory(Stdcall,5),
+    185=>NtCancelTimer(Stdcall,2),
     186=>NtClearEvent(Stdcall,1),
     187=>NtClose(Stdcall,1),
     189=>NtCreateEvent(Stdcall,4),
     190=>NtCreateFile(Stdcall,9),
+    192=>NtCreateMutant(Stdcall,3),
+    193=>NtCreateSemaphore(Stdcall,4),
+    194=>NtCreateTimer(Stdcall,3),
     199=>NtFreeVirtualMemory(Stdcall,3),
     202=>NtOpenFile(Stdcall,6),
     204=>NtProtectVirtualMemory(Stdcall,4),
+    205=>NtPulseEvent(Stdcall,2),
+    209=>NtQueryEvent(Stdcall,2),
+    213=>NtQueryMutant(Stdcall,2),
+    214=>NtQuerySemaphore(Stdcall,2),
+    216=>NtQueryTimer(Stdcall,2),
     219=>NtReadFile(Stdcall,8),
+    221=>NtReleaseMutant(Stdcall,2),
+    222=>NtReleaseSemaphore(Stdcall,3),
     224=>NtResumeThread(Stdcall,2),
     225=>NtSetEvent(Stdcall,2),
+    229=>NtSetTimerEx(Stdcall,8),
+    230=>NtSignalAndWaitForSingleObjectEx(Stdcall,5),
     233=>NtWaitForSingleObject(Stdcall,3),
     234=>NtWaitForSingleObjectEx(Stdcall,4),
+    235=>NtWaitForMultipleObjectsEx(Stdcall,6),
     236=>NtWriteFile(Stdcall,8),
     254=>PsCreateSystemThread(Stdcall,5),
     255=>PsCreateSystemThreadEx(Stdcall,10),
@@ -154,7 +169,7 @@ pub struct Thread {
     pub irql: u8,
     pub cpu: X86Cpu,
     pub wake: u64,
-    pub wait: Option<u32>,
+    pub wait: Option<Wait>,
     pub suspended: bool,
 }
 #[derive(Default)]
@@ -224,6 +239,7 @@ impl KernelState {
     }
     pub fn advance(&mut self, mem: &mut XboxMemory, cycles: u64) -> GuestResult<()> {
         self.cycles += cycles;
+        self.expire_timers();
         let interrupt = ticks(self.cycles);
         publish_time(mem, INTERRUPT_PA, interrupt)?;
         publish_time(mem, SYSTEM_PA, BOOT_TIME + interrupt)?;
@@ -335,7 +351,23 @@ impl KernelState {
                 .memory
                 .virtual_call(n, &a, mem)
                 .unwrap_or_else(|status| status),
-            186 | 187 | 189 | 224 | 225 | 233 | 234 | 254 | 255 => self
+            185..=187
+            | 189
+            | 192..=194
+            | 205
+            | 209
+            | 213
+            | 214
+            | 216
+            | 221
+            | 222
+            | 224
+            | 225
+            | 229
+            | 230
+            | 233..=235
+            | 254
+            | 255 => self
                 .object_call(n, &a, mem, t)
                 .unwrap_or_else(|status| status),
             190 | 202 | 219 | 236 => {
