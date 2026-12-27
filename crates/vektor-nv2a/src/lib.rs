@@ -11,6 +11,7 @@ mod graph;
 #[path = "tests.rs"]
 mod pipeline_tests;
 mod raster;
+pub mod replay;
 mod spirv;
 mod texture;
 pub mod vertex;
@@ -133,12 +134,27 @@ impl Nv2aState {
             .unwrap_or_default();
         Ok(())
     }
+    pub fn begin_host_frame(&mut self) {
+        self.graph.shaders.capture = None;
+    }
+    pub fn enable_replay(&mut self, enabled: bool) {
+        self.graph.shaders.replay = enabled;
+        self.begin_host_frame();
+    }
+    pub fn render_pass(&self, mem: &XboxMemory) -> Option<&replay::RenderPass> {
+        self.graph
+            .shaders
+            .capture
+            .as_ref()?
+            .finish(self.start, self.pitch, mem)
+    }
     pub fn shader_stats(&self) -> ShaderStats {
         self.graph.shaders.stats
     }
     pub fn inherit_host_resources(&mut self, previous: &mut Self) {
         self.graph.shaders = std::mem::take(&mut previous.graph.shaders);
         self.graph.shaders.vblank();
+        self.begin_host_frame();
     }
     pub fn triangles(&self) -> u64 {
         self.graph.triangles

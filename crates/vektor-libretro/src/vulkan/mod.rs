@@ -1,6 +1,7 @@
 //! Libretro Vulkan interface v5. The frontend submits our command buffer
 //! before its own draw. One upload buffer and image per frontend sync index.
 mod abi;
+mod graphics;
 use self::abi::*;
 use super::{Frontend, HEIGHT, Video, WIDTH, guard};
 use std::collections::BTreeMap;
@@ -68,6 +69,16 @@ extern "C" fn reset() {
         };
         match result {
             Ok(renderer) => {
+                if f.draw && !renderer.can_draw {
+                    f.draw = false;
+                    if let Some(session) = &mut f.session {
+                        session.machine.enable_replay(false);
+                    }
+                    f.message(
+                        2,
+                        "Vulkan render target formats unavailable, using transfer scanout",
+                    );
+                }
                 f.vulkan = Some(renderer);
                 f.message(1, "Vulkan v5 context ready");
             }
@@ -109,6 +120,7 @@ struct Frame {
     pool: u64,
     cmd: usize,
     presented: Option<Box<Presented>>,
+    graphics: Option<graphics::Graphics>,
 }
 impl Frame {
     fn view_info(&self) -> ViewInfo {
@@ -122,7 +134,7 @@ impl Frame {
     }
     /// Only called with a fresh frame on a live context. Assign handles
     /// after successful Vulkan calls so failed setup unwinds cleanly.
-    fn init(&mut self, v: &Interface, a: &Api, props: &MemoryProperties) -> Result<()> {
+    fn init(&mut self, v: &Interface, a: &Api, props: &MemoryProperties, draw: bool) -> Result<()> {
         let d = v.device;
         let mut req = Requirements::default();
         let alloc = |requirements: &Requirements, flags: u32| -> Result<u64> {
@@ -143,8 +155,8 @@ impl Frame {
         // No resource is submitted until the full frame has been initialized.
         unsafe {
             let buffer = BufferInfo {
-                size: BYTES,
-                usage: 1,
+                size: if draw { graphics::CAPACITY } else { BYTES },
+                usage: if draw { 1 | 0x10 | 0x80 } else { 1 },
                 ..Default::default()
             };
             check((a.create_buffer)(d, &buffer, null(), &mut h))?;
@@ -161,7 +173,7 @@ impl Frame {
                 levels: 1,
                 layers: 1,
                 samples: 1,
-                usage: 1 | 2 | 4,
+                usage: 1 | 2 | 4 | if draw { 16 } else { 0 },
                 ..Default::default()
             };
             check((a.create_image)(d, &image, null(), &mut h))?;
@@ -198,6 +210,9 @@ impl Frame {
         // null handles for destruction. The pool owns its command buffer.
         unsafe {
             (a.destroy_pool)(v.device, self.pool, null());
+            if let Some(g) = self.graphics {
+                g.free(v.device, a);
+            }
             (a.destroy_view)(v.device, self.view, null());
             (a.destroy_image)(v.device, self.image, null());
             (a.free)(v.device, self.storage, null());
@@ -263,6 +278,7 @@ impl Frame {
 
 pub(super) struct Renderer {
     vk: Interface,
+    can_draw: bool,
     api: Api,
     props: MemoryProperties,
     frames: BTreeMap<u32, Frame>,
@@ -284,19 +300,30 @@ impl Renderer {
             return Err("incomplete Vulkan interface");
         }
         let mut props = MemoryProperties::default();
+        let mut color = [0; 3];
+        let mut depth = [0; 3];
         // SAFETY: the live frontend context supplies both dispatch tables and GPU.
         let api = unsafe { Api::load(&v)? };
         unsafe {
             (api.memory)(v.gpu, &mut props);
+            (api.format)(v.gpu, FORMAT, &mut color);
+            (api.format)(v.gpu, 126, &mut depth);
         }
         Ok(Self {
             vk: v,
+            can_draw: color[1] & 0x180 == 0x180 && depth[1] & 0x200 != 0,
             api,
             props,
             frames: BTreeMap::new(),
         })
     }
-    pub(super) fn present(&mut self, pixels: &[u32], video: Video) -> Result<()> {
+    pub(super) fn present(
+        &mut self,
+        pixels: &[u32],
+        video: Video,
+        draw: bool,
+        pass: Option<&vektor_core::replay::RenderPass>,
+    ) -> Result<()> {
         let v = &self.vk;
         let a = &self.api;
         // SAFETY: these callbacks and the opaque handle are valid from reset
@@ -313,14 +340,31 @@ impl Renderer {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
                 let mut frame = Frame::default();
-                if let Err(err) = frame.init(v, a, &self.props) {
+                if let Err(err) = frame.init(v, a, &self.props, draw) {
                     frame.free(v, a);
                     return Err(err);
                 }
                 e.insert(frame)
             }
         };
-        frame.record(v, a, pixels)?;
+        if let Some(scene) = pass.filter(|_| draw) {
+            let mut g = match frame.graphics.take() {
+                Some(g) => g,
+                None => {
+                    let mut g = graphics::Graphics::default();
+                    if let Err(e) = g.setup(frame, v, a, &self.props, scene) {
+                        g.free(v.device, a);
+                        return Err(e);
+                    }
+                    g
+                }
+            };
+            let result = g.record(frame, v, a, scene);
+            frame.graphics = Some(g);
+            result?;
+        } else {
+            frame.record(v, a, pixels)?;
+        }
         // RetroArch can reuse this descriptor for a screenshot or paused frame.
         // Keep its address stable even when the map grows or the core moves.
         let image = Presented {

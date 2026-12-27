@@ -34,6 +34,8 @@ pub(super) struct Shaders {
     entries: BTreeMap<Vec<u32>, Arc<[u32]>>,
     pub stats: ShaderStats,
     work: u32,
+    pub replay: bool,
+    pub capture: Option<super::replay::Capture>,
 }
 // Paths, cached binaries and statistics belong to the host session.
 impl Snapshot for Shaders {
@@ -169,21 +171,25 @@ impl Shaders {
         self.entries.insert(key.to_vec(), binary.clone());
         Some(binary)
     }
-    pub fn prepare(&mut self, transform: &Transform, final_words: Option<[u32; 2]>) {
-        if self.directory.is_none() {
-            return;
+    pub fn prepare(
+        &mut self,
+        transform: &Transform,
+        final_words: Option<[u32; 2]>,
+    ) -> Option<super::replay::Modules> {
+        if self.directory.is_none() && !self.replay {
+            return None;
         }
-        if let Some((words, program)) = transform.current_program() {
+        let vertex = if let Some((words, program)) = transform.current_program() {
             // Vertex keys are always a multiple of four words. Fragment keys
             // are exactly two words. Uniform values are intentionally absent.
-            self.resolve(words.as_flattened(), || program.spirv());
+            self.resolve(words.as_flattened(), || program.spirv())
         } else {
-            self.resolve(&[], || VertexProgram::screen().spirv());
-        }
+            self.resolve(&[], || VertexProgram::screen().spirv())
+        }?;
         let words = final_words.unwrap_or([4, 0x1400]);
-        if let Ok(combiner) = FinalCombiner::decode(words) {
-            self.resolve(&words, || combiner.spirv());
-        }
+        let combiner = FinalCombiner::decode(words).ok()?;
+        let fragment = self.resolve(&words, || combiner.spirv())?;
+        Some((vertex, fragment))
     }
 }
 

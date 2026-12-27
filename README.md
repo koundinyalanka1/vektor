@@ -98,7 +98,9 @@ The first launch needs no content. Use **Start Core** in the RetroArch menu to o
 
 **Vulkan scanout** is opt-in. Select the Vulkan video driver in RetroArch and choose **Scanout → vulkan** in the core options, then reload. This mode requires Libretro Vulkan interface v5. It presents the scalar renderer’s finished frame through a Vulkan image. The default **software** option uses the XRGB8888 callback. If the frontend declines negotiation the core logs the fallback. [Tested on Linux](docs/vulkan.md) using Mesa’s software Vulkan driver.
 
-The optional `--shader-cache DIR` switch translates shaders used by actual draws and caches Vulkan SPIR-V modules under `DIR/vektor/spirv-v1`. The RetroArch option uses the frontend save root. It defaults to disabled. The CLI reports compilation, memory reuse, disk hits, errors and deferred requests. This prepares shader modules while the scalar renderer draws the frame. Driver-specific pipeline caching and hardware rendering are still in progress.
+**vulkan-draw** additionally submits supported untextured frames, including Prism, as Vulkan triangles with depth and blending. This experimental comparison mode keeps the CPU-rendered guest surfaces coherent. It duplicates rasterization work and does not yet accelerate emulation. Unsupported frames use Vulkan transfer scanout.
+
+The optional `--shader-cache DIR` switch translates shaders used by actual draws and caches Vulkan SPIR-V modules under `DIR/vektor/spirv-v1`. The RetroArch option uses the frontend save root. It defaults to disabled. The CLI reports compilation, memory reuse, disk hits, errors and deferred requests. This prepares shader modules while the scalar renderer draws the frame. Driver-specific pipeline caching is still in progress.
 
 ![Vektor running the RetroPad monitor in RetroArch](docs/monitor.png)
 

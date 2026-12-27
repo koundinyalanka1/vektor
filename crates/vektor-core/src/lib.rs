@@ -13,7 +13,7 @@ use vektor_kernel::{Effect, KernelState};
 use vektor_loader::{Media, Xbe};
 use vektor_mem::{CpuBus, Device, Mmio, PAGE, RW, XboxMemory};
 use vektor_nv2a::Nv2aState;
-pub use vektor_nv2a::ShaderStats;
+pub use vektor_nv2a::{ShaderStats, replay};
 
 const SLICE: u32 = 4096;
 const HLE_CYCLES: u64 = 32;
@@ -267,6 +267,15 @@ impl XboxCore {
     pub fn set_shader_cache(&mut self, root: Option<&Path>) -> io::Result<()> {
         self.devices.gpu.set_shader_cache(root)
     }
+    pub fn enable_replay(&mut self, enabled: bool) {
+        self.devices.gpu.enable_replay(enabled);
+    }
+    pub fn render_pass(&self) -> Option<&replay::RenderPass> {
+        if !matches!(self.state, State::Running | State::Halted) {
+            return None;
+        }
+        self.devices.gpu.render_pass(&self.memory)
+    }
     pub fn shader_stats(&self) -> ShaderStats {
         self.devices.gpu.shader_stats()
     }
@@ -289,6 +298,7 @@ impl XboxCore {
         result
     }
     fn step(&mut self, pads: [Pad; 4]) -> GuestResult<()> {
+        self.devices.gpu.begin_host_frame();
         self.devices.xid = pads.map(Pad::xid);
         self.devices.mixer.frame(&mut self.audio);
         self.audio_position = 0;
@@ -429,6 +439,23 @@ impl XboxCore {
 mod tests {
     use super::*;
     use vektor_apu::{Format, Voice};
+
+    #[test]
+    fn deferred_draws_reject_late_guest_writes() {
+        let mut core = XboxCore::boot(Some(&prism::xbe()), RamSize::Retail).unwrap();
+        core.enable_replay(true);
+        for base in [0x800000, 0xa00000] {
+            core.run_frame([Pad::default(); 4]).unwrap();
+            let pass = core.render_pass().unwrap();
+            assert!(pass.valid_modules());
+            core.memory.write_phys(0x300000, &[0]).unwrap();
+            assert!(core.render_pass().is_some());
+            core.memory
+                .write_phys(base + WIDTH as u32 * HEIGHT as u32 * 4 - 1, &[0])
+                .unwrap();
+            assert!(core.render_pass().is_none());
+        }
+    }
 
     #[test]
     fn queued_stereo_adpcm_reaches_the_frame_audio_buffer() {

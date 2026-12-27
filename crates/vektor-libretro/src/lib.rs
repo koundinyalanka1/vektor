@@ -33,6 +33,8 @@ struct Frontend {
     unplugged: [bool; 4],
     wide: bool,
     hardware: bool,
+    draw: bool,
+    reported_draw: bool,
     vulkan: Option<vulkan::Renderer>,
 }
 static FRONTEND: LazyLock<Mutex<Frontend>> = LazyLock::new(Mutex::default);
@@ -121,11 +123,14 @@ impl Frontend {
                 None => self.message(2, "SPIR-V cache requires a save directory"),
             }
         }
-        self.hardware = self.option_is(c"vektor_renderer", c"vulkan");
+        self.draw = self.option_is(c"vektor_renderer", c"vulkan-draw");
+        self.reported_draw = false;
+        self.hardware = self.draw || self.option_is(c"vektor_renderer", c"vulkan");
         if self.hardware && !vulkan::negotiate(self) {
             self.hardware = false;
             self.message(2, "frontend declined Vulkan, using XRGB8888");
         }
+        machine.enable_replay(self.hardware && self.draw);
         let descriptor = Descriptor {
             flags: 4,
             ptr: machine.ram_ptr().cast(),
@@ -226,6 +231,7 @@ impl Frontend {
         let error = m.run_frame(pads).err();
         let eip = m.eip();
         let mut present_error = None;
+        let mut submitted = None;
         unsafe {
             if let Some(cb) = self.batch {
                 // Keep up to three 60 Hz batches, retaining the newest samples if
@@ -257,9 +263,12 @@ impl Frontend {
             if let Some(cb) = self.video {
                 if self.hardware {
                     if let Some(renderer) = &mut self.vulkan {
-                        if let Err(err) = renderer.present(m.video(), cb) {
+                        let pass = m.render_pass();
+                        if let Err(err) = renderer.present(m.video(), cb, self.draw, pass) {
                             present_error = Some(err);
                             cb(null(), WIDTH as u32, HEIGHT as u32, 0);
+                        } else if !self.reported_draw {
+                            submitted = pass.map(|p| p.vertices.len() / 3);
                         }
                     } else {
                         cb(null(), WIDTH as u32, HEIGHT as u32, 0);
@@ -276,6 +285,10 @@ impl Frontend {
         }
         let motors = m.rumble();
         self.set_motors(motors);
+        if let Some(n) = submitted {
+            self.reported_draw = true;
+            self.message(1, &format!("Vulkan draw submitted {n} triangles"));
+        }
         if let Some(err) = present_error {
             self.message(3, err);
             self.release_vulkan();
@@ -310,7 +323,7 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             },
             Variable {
                 key: c"vektor_renderer".as_ptr(),
-                value: c"Scanout (restart); software|vulkan".as_ptr(),
+                value: c"Scanout (restart); software|vulkan|vulkan-draw".as_ptr(),
             },
             Variable {
                 key: c"vektor_shader_cache".as_ptr(),

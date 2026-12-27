@@ -58,7 +58,7 @@ pub(super) struct Kelvin {
     diffuse: [u8; 4],
     vertices: Vec<Vertex>,
     pub triangles: u64,
-    transform: super::vertex::Transform,
+    pub transform: super::vertex::Transform,
     pub shaders: super::cache::Shaders,
 }
 vektor_common::state_fields!(
@@ -262,7 +262,13 @@ impl Kelvin {
             0x1e70 => self.texture.program = value,
             0x1d8c => self.clear_depth = value,
             0x1d90 => self.clear_color = value,
-            0x1d94 => Target::new(self, mem, value & 3 != 0)?.clear(self, mem, value, pixels)?,
+            0x1d94 => {
+                let target = Target::new(self, mem, value & 3 != 0)?;
+                target.clear(self, mem, value, pixels)?;
+                if self.shaders.replay {
+                    self.shaders.capture = super::replay::Capture::clear(self, &target, mem, value);
+                }
+            }
             0x1d98 => self.clear[0] = value,
             0x1d9c => self.clear[1] = value,
             _ => return Err(Fault::InvalidPacket(offset.into())),
@@ -363,8 +369,17 @@ impl Kelvin {
         {
             return Err(Fault::Unsupported("Kelvin blend state"));
         }
+        let mut capture = self.shaders.capture.take();
         if triangles != 0 {
-            self.shaders.prepare(&self.transform, self.final_words);
+            let modules = self.shaders.prepare(&self.transform, self.final_words);
+            if let Some(frame) = &mut capture {
+                if frame
+                    .begin(self, &target, mem, triangles, modules)
+                    .is_none()
+                {
+                    capture = None;
+                }
+            }
         }
         for n in 0..triangles {
             if self.primitive == 1 {
@@ -382,6 +397,9 @@ impl Kelvin {
                     y: point.y + dy * radius,
                     ..point
                 });
+                if let Some(frame) = &mut capture {
+                    frame.emit(tri);
+                }
                 target.triangle(self, mem, tri, pixels)?;
                 self.triangles = self.triangles.wrapping_add(1);
                 continue;
@@ -402,9 +420,17 @@ impl Kelvin {
                     }
                 }
             };
-            target.triangle(self, mem, indices.map(|i| vertices[i]), pixels)?;
+            let tri = indices.map(|i| vertices[i]);
+            if let Some(frame) = &mut capture {
+                frame.emit(tri);
+            }
+            target.triangle(self, mem, tri, pixels)?;
             self.triangles = self.triangles.wrapping_add(1);
         }
+        if let Some(frame) = &mut capture {
+            frame.snapshot(mem);
+        }
+        self.shaders.capture = capture;
         self.primitive = 0;
         self.vertices.clear();
         Ok(())

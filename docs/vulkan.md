@@ -9,9 +9,17 @@ The [adapter](../crates/vektor-libretro/src/vulkan/mod.rs) owns only the objects
 3. Wait on the current index before mapping, resetting the pool or reusing the image. Convert the ignored X byte to opaque alpha. Transition the whole image through transfer destination to shader read. Supply the command buffer and stable image descriptor to the frontend, then call the video callback with `RETRO_HW_FRAME_BUFFER_VALID`. Keep the descriptor address stable for screenshot and paused-frame duplication.
 4. Lock the queue and wait for device idle on shutdown. Destroy each slot's command pool, image view, image and buffer before freeing the corresponding memory. No device object is serialized.
 
+## Experimental draw submission
+
+Choose **vulkan-draw** for host rasterization of supported frames. The [capture](../crates/vektor-nv2a/src/replay.rs) starts with a full clear of distinct 640×480 color and depth surfaces. It checks all physical page versions between draws and at presentation. Later CPU or device changes to either surface invalidate the capture. Adjacent triangles sharing depth, write and blend settings form one batch. Unsupported draws discard the pass and present the authoritative scalar image. The frame limit is 65,536 vertices and 1,024 batches.
+
+The [graphics adapter](../crates/vektor-libretro/src/vulkan/graphics.rs) builds Vulkan 1.0 pipelines from vertex and fragment SPIR-V. The first subset uses pretransformed position, interpolated diffuse color, optional LESS depth testing, depth writes and source-alpha blending. The shader binaries must match the translator's output before creating modules. Color uses BGRA8 and depth uses D32 float. Render only with attachment and blend support. A pipeline barrier makes color writes visible before frontend sampling. Graphics objects and pipeline variants live per sync index. The frontend keeps queue ownership.
+
+The CPU reference still renders to unified RAM so the guest sees its own stores, including during a save or a later texture read. This experimental path duplicates work. It establishes graphics execution and comparison before implementing deferred guest readback. Unsupported combinations, including textured draws and vertex programs, use transfer presentation.
+
 ## Verification
 
-The Linux [integration test](../crates/vektor-libretro/tests/vulkan.rs) starts two separate RetroArch processes with the Vulkan video driver. It feeds Prism through software scanout and through the Vulkan core interface. Each run presents 12 frames to exercise index reuse. It requires a Khronos validation layer, checks for errors and compares the full PNG files. Install RetroArch, Mesa Vulkan drivers, Vulkan validation layers, Xvfb and xauth.
+The Linux [integration test](../crates/vektor-libretro/tests/vulkan.rs) starts three separate RetroArch processes with the Vulkan video driver. It feeds Prism through software scanout and through the Vulkan core interface. Each run presents 12 frames to exercise index reuse. It requires a Khronos validation layer, checks for errors and compares the full PNG files for software and transfer. The third run requires a Vulkan draw submission with 318 triangles. Install RetroArch, Mesa Vulkan drivers, Vulkan validation layers, Xvfb and xauth.
 
 ```sh
 cargo build --locked --release -p vektor-libretro
@@ -19,4 +27,4 @@ export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print 
 xvfb-run -a cargo test --locked -p vektor-libretro --test vulkan -- --ignored
 ```
 
-On Linux x86-64, RetroArch 1.20.0 with Mesa 25.0.7 llvmpipe matched the CLI at Prism frame 45 and Orbit frames 2 and 17. These comparisons cover the Vulkan transfer, synchronization and presentation path. NV097 rasterization still runs in Rust on the CPU. The generated vertex and fragment modules have independent SPIR-V validation. Physical GPU execution, ARM64 driver behavior and MoltenVK remain unverified.
+On Linux x86-64, RetroArch 1.20.0 with Mesa 25.0.7 llvmpipe matched the CLI at Prism frame 45 and Orbit frames 2 and 17. These comparisons cover the Vulkan transfer, synchronization and presentation path. A separate Prism frame 45 comparison using actual Vulkan triangles had a normalized RGB root mean square error of 0.00145 relative to scalar output. Expect differences in interpolation, depth precision and blending. Physical GPU execution, ARM64 driver behavior and MoltenVK remain unverified.

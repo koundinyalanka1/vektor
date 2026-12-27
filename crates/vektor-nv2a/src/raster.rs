@@ -192,6 +192,17 @@ pub(super) struct Target {
     bottom: u32,
 }
 impl Target {
+    pub fn full_frame(&self) -> Option<(u32, Option<u32>)> {
+        use vektor_common::{HEIGHT, WIDTH};
+        let pitch = WIDTH as u32 * 4;
+        if (self.left, self.top, self.right, self.bottom) != (0, 0, WIDTH as u32, HEIGHT as u32)
+            || self.color.pitch != pitch
+            || self.depth.is_some_and(|z| z.pitch != pitch)
+        {
+            return None;
+        }
+        Some((self.color.base, self.depth.map(|z| z.base)))
+    }
     pub fn new(state: &Kelvin, mem: &XboxMemory, z: bool) -> GuestResult<Self> {
         if (state.format >> 8) & 0xf != 1
             || !matches!(state.format & 15, 4 | 5 | 8)

@@ -80,7 +80,10 @@ savefile_directory = "{}"
     check(log.contains("libVkLayer_khronos_validation.so"));
     check(!log.contains("Validation Error") && !log.contains("VUID-"));
     check(!log.contains("guest stopped") && !log.contains("Vulkan command failed"));
-    check(log.contains("Vulkan v5 context ready") == (mode == "vulkan"));
+    check(log.contains("Vulkan v5 context ready") == (mode != "software"));
+    if mode == "vulkan-draw" {
+        check(log.contains("Vulkan draw submitted 318 triangles"));
+    }
     let bytes = fs::read(png).unwrap();
     check(bytes.len() > 10_000 && bytes.starts_with(b"\x89PNG"));
     bytes
@@ -114,5 +117,6 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         "screenshots differ, see {}",
         home.display()
     );
+    render(&home, &content, &library, "vulkan-draw");
     fs::remove_dir_all(home).unwrap();
 }

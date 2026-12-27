@@ -157,6 +157,16 @@ impl XboxMemory {
     pub fn physical(&self, va: u32) -> GuestResult<u32> {
         lookup(&self.read_table, va).ok_or(Fault::Read(va))
     }
+    /// Page versions covering a nonempty physical range. A renderer can
+    /// reject a deferred submission if another device has written the target.
+    pub fn physical_versions(&self, pa: u32, len: usize) -> Option<&[u64]> {
+        let start = pa as usize;
+        let end = start.checked_add(len)?;
+        if end > self.ram().len() || len == 0 {
+            return None;
+        }
+        self.generations.get(start / PAGE..end.div_ceil(PAGE))
+    }
     pub fn write_phys(&mut self, pa: u32, data: &[u8]) -> GuestResult<()> {
         self.physical_bytes_mut(pa, data.len())?
             .copy_from_slice(data);
