@@ -39,9 +39,9 @@ impl NumericState {
         self.valid &= !(1 << self.top);
         self.top = (self.top + 1) & 7;
     }
-    fn compare(&mut self, a: f64, b: f64) {
+    fn compare(&mut self, a: Extended, b: Extended) {
         self.status = (self.status & !0x4700)
-            | match a.partial_cmp(&b) {
+            | match a.compare(b) {
                 Some(Ordering::Less) => 0x0100,
                 Some(Ordering::Equal) => 0x4000,
                 Some(Ordering::Greater) => 0,
@@ -50,19 +50,45 @@ impl NumericState {
     }
     // D8 writes ST(0), DC/DE register forms write ST(i). In both encodings
     // /4 subtracts the other operand from ST(0) and /5 reverses that order.
-    fn arithmetic(&mut self, ext: u8, b: f64, dest: u8, pop: bool) -> GuestResult<()> {
-        let a = self.get(0)?;
-        match ext {
-            0 => self.set(dest, a + b),
-            1 => self.set(dest, a * b),
-            2 | 3 => self.compare(a, b),
-            4 => self.set(dest, a - b),
-            5 => self.set(dest, b - a),
-            6 => self.set(dest, a / b),
-            _ => self.set(dest, b / a),
+    fn exceptions(&mut self, flags: u16) -> GuestResult<()> {
+        self.status = (self.status & !0x200) | flags;
+        if flags & !self.control & 0x3f != 0 {
+            self.status |= 0x8080;
+            return Err(Fault::Unsupported("unmasked x87 exception"));
+        }
+        Ok(())
+    }
+    fn arithmetic(
+        &mut self,
+        ext: u8,
+        b: Extended,
+        dest: u8,
+        pop: bool,
+        fast: bool,
+    ) -> GuestResult<()> {
+        let a = self.raw(0)?;
+        if matches!(ext, 2 | 3) {
+            self.compare(a, b);
+        } else if fast {
+            let (x, y) = (a.to_f64(), b.to_f64());
+            self.set(
+                dest,
+                match ext {
+                    0 => x + y,
+                    1 => x * y,
+                    4 => x - y,
+                    5 => y - x,
+                    6 => x / y,
+                    _ => y / x,
+                },
+            );
+        } else {
+            let (result, flags) = a.arithmetic(ext, b, self.control);
+            self.exceptions(flags)?;
+            self.put(dest, result);
         }
         if pop || ext == 3 {
-            self.pop()
+            self.pop();
         }
         Ok(())
     }
@@ -75,6 +101,7 @@ impl X86Cpu {
         ext: u8,
         rm: Source,
         bus: &mut impl Bus,
+        fast: bool,
     ) -> GuestResult<()> {
         let bad = self.invalid_numeric(op);
         match rm {
@@ -89,7 +116,7 @@ impl X86Cpu {
                             0xdc => f64::from_le_bytes(read(bus, va)?),
                             _ => i16::from_le_bytes(read(bus, va)?) as f64,
                         };
-                        f.arithmetic(ext, value, 0, false)?;
+                        f.arithmetic(ext, Extended::from_f64(value), 0, false, fast)?;
                     }
                     (0xd9, 0) => f.push(f32::from_le_bytes(read(bus, va)?) as f64)?,
                     (0xdd, 0) => f.push(f64::from_le_bytes(read(bus, va)?))?,
@@ -108,8 +135,17 @@ impl X86Cpu {
                         let mode = (f.control >> 10) as u32;
                         // Complete the checked store before retiring a popping instruction.
                         match op {
-                            0xd9 => bus.write_bytes(va, &(x.to_f64() as f32).to_le_bytes())?,
-                            0xdd => bus.write_bytes(va, &x.to_f64().to_le_bytes())?,
+                            0xd9 | 0xdd => {
+                                let (bits, flags) = x.narrow(op == 0xd9, f.control);
+                                if flags & !f.control & 0x3f != 0 {
+                                    f.exceptions(flags)?;
+                                }
+                                bus.write_bytes(
+                                    va,
+                                    &bits.to_le_bytes()[..if op == 0xd9 { 4 } else { 8 }],
+                                )?;
+                                f.exceptions(flags)?;
+                            }
                             0xdb => {
                                 bus.write_bytes(va, &(x.integer(32, mode) as i32).to_le_bytes())?
                             }
@@ -133,12 +169,12 @@ impl X86Cpu {
             Source::Reg(i) => {
                 let f = &mut self.numeric;
                 match (op, ext, i) {
-                    (0xd8, _, _) => f.arithmetic(ext, f.get(i)?, 0, false)?,
+                    (0xd8, _, _) => f.arithmetic(ext, f.raw(i)?, 0, false, fast)?,
                     (0xdc | 0xde, 0 | 1 | 4..=7, _) => {
-                        f.arithmetic(ext, f.get(i)?, i, op == 0xde)?
+                        f.arithmetic(ext, f.raw(i)?, i, op == 0xde, fast)?
                     }
                     (0xde, 3, 1) | (0xda, 5, 1) => {
-                        f.compare(f.get(0)?, f.get(1)?);
+                        f.compare(f.raw(0)?, f.raw(1)?);
                         f.pop();
                         f.pop();
                     }
@@ -158,10 +194,17 @@ impl X86Cpu {
                         }
                         f.put(0, x);
                     }
-                    (0xd9, 4, 4) => f.compare(f.get(0)?, 0.0),
-                    (0xd9, 5, 0..=6) => {
-                        use std::f64::consts::*;
-                        f.push([1., LOG2_10, LOG2_E, PI, LOG10_2, LN_2, 0.][i as usize])?;
+                    (0xd9, 4, 4) => f.compare(f.raw(0)?, Extended::default()),
+                    (0xd9, 5, 0..=6) => f.push_raw(Extended::constant(i, f.control))?,
+                    (0xd9, 7, 2 | 4) if !fast => {
+                        let a = f.raw(0)?;
+                        let (value, flags) = if i == 2 {
+                            a.sqrt(f.control)
+                        } else {
+                            a.integral(f.control)
+                        };
+                        f.exceptions(flags)?;
+                        f.put(0, value);
                     }
                     (0xd9, 7, 2) => f.set(0, f.get(0)?.sqrt()),
                     (0xd9, 7, 4) => f.set(0, rounded(f.get(0)?, (f.control >> 10) as u32)),
@@ -174,7 +217,7 @@ impl X86Cpu {
                         f.control = 0x037f;
                     }
                     (0xdb | 0xdf, 5 | 6, _) => {
-                        self.flags.float_compare(f.get(0)?.partial_cmp(&f.get(i)?));
+                        self.flags.float_compare(f.raw(0)?.compare(f.raw(i)?));
                         if op == 0xdf {
                             f.pop()
                         }
@@ -187,7 +230,7 @@ impl X86Cpu {
                         }
                     }
                     (0xdd, 4 | 5, _) => {
-                        f.compare(f.get(0)?, f.get(i)?);
+                        f.compare(f.raw(0)?, f.raw(i)?);
                         if ext == 5 {
                             f.pop();
                         }

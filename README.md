@@ -6,7 +6,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. Save states work in the CLI and Libretro. MCPX voice programming, CPU interrupt delivery, complete programmable shaders and hardware acceleration remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. Basic x87 arithmetic uses an integer implementation of extended precision. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. The software GPU supports single-stage 2D textures, render-to-texture feedback and a subset of the final combiner. Save states work in the CLI and Libretro. MCPX voice programming, CPU interrupt delivery, complete programmable shaders and hardware acceleration remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 
@@ -77,7 +77,7 @@ target/release/vektor target/dusk/dusk.xiso --frames 180 --save-dir target/saves
 
 ### Save and resume
 
-Use RetroArch’s **Save State** and **Load State** with the current `vektor_libretro.info` installed. In the CLI, use a new `.vks` filename and the same guest executable and RAM setting for both runs. The second command advances 44 additional frames.
+Use RetroArch’s **Save State** and **Load State** with the current `vektor_libretro.info` installed. In the CLI, use a new `.vks` filename and the same guest executable, RAM setting and x87 mode for both runs. The second command advances 44 additional frames.
 
 ```sh
 ./vektor prism.xiso --frames 1 --save-state prism.vks
@@ -94,7 +94,7 @@ retroarch -L target/release/libvektor_libretro.so
 retroarch -L target/release/libvektor_libretro.so target/probe.xbe
 ```
 
-The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. The core advertises a 64/128 MiB option that takes effect on content reload and live Auto/4:3/16:9 aspect selection.
+The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. RAM size and **Use fast f64 x87 arithmetic** take effect on content reload. Aspect selection is live. The CLI equivalent of fast arithmetic is `--fast-fpu`. It can lose precision and change guest results.
 
 ![Vektor running the RetroPad monitor in RetroArch](docs/monitor.png)
 

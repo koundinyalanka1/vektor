@@ -11,7 +11,7 @@ use vektor_core::{XboxCore, prism, probe};
 
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--fast-fpu] [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
@@ -66,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut expected_audio = None;
     let mut trace = false;
     let mut profile = false;
+    let mut fast_fpu = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -78,6 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--trace-kernel" => trace = true,
+            "--fast-fpu" => fast_fpu = true,
             "--profile" => profile = true,
             "--frames" => frames = value()?.parse()?,
             "--ram" => {
@@ -136,6 +138,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
+    core.set_fast_fpu(fast_fpu);
     if let Some(path) = load_state {
         let mut data = Vec::new();
         File::open(path)?

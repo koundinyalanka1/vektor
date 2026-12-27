@@ -1,10 +1,11 @@
 //! Coppermine floating-point and packed execution. The current x87 backend
-//! uses host f64. MMX shares its physical register file. No host SIMD required.
+//! supports extended arithmetic and opt-in host f64. MMX shares its physical register file. No host SIMD required.
 mod extended;
 mod fx;
 mod mmx;
 use extended::Extended;
 mod sse;
+mod wide;
 mod x87;
 
 use super::{Source, Width, X86Cpu};
@@ -108,9 +109,10 @@ impl X86Cpu {
         op: NumericOp,
         rm: Source,
         bus: &mut impl Bus,
+        fast: bool,
     ) -> GuestResult<()> {
         match op {
-            NumericOp::X87 { opcode, reg } => self.x87(opcode, reg, rm, bus),
+            NumericOp::X87 { opcode, reg } => self.x87(opcode, reg, rm, bus, fast),
             NumericOp::Mmx { opcode, reg } => self.mmx(opcode, reg as usize, rm, bus),
             NumericOp::Emms => {
                 self.numeric.valid = 0;

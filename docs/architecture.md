@@ -75,7 +75,7 @@ The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API 
 |---|---|---|
 | `vektor_ram` | 64, 128 | Live option, requires reload. Resize arena, descriptor and page inventory together. |
 | `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. Reading the AV aspect flag remains planned. |
-| `vektor_fast_fpu` | disabled, enabled | Planned M3. Only the host f64 arithmetic path exists today. Expose the choice when software extended precision works. |
+| `vektor_fast_fpu` | disabled, enabled | Default to software extended arithmetic. Enabling the option selects binary64 for basic x87 arithmetic at the next content load. |
 | `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
 | `vektor_shader_cache` | enabled, disabled | Planned M4–M5. Enable persistent shader and pipeline storage independently of in-memory reuse. |
 | `vektor_dsp` | disabled, enabled | Planned M5. Select DSP path on reset. |
@@ -172,11 +172,15 @@ struct BlockCache {
 
 ### Current numeric execution
 
+The [software x87 arithmetic](../crates/vektor-cpu/src/numeric/wide.rs) keeps a 64-bit significand and aligns arithmetic in 128 bits. Normalize around bit 126, reserve bit 127 for a carry and preserve a sticky low bit when shifting. Add, subtract, multiply, divide, square root and rounding to integer respect the control word. Explicit binary32 and binary64 stores round once at the destination precision. The optional `--fast-fpu` mode narrows basic arithmetic to host binary64. Unmasked arithmetic exceptions currently stop the guest at the instruction.
+
+The [arithmetic fingerprint](../crates/vektor-cpu/src/numeric/wide.rs) checks the raw ten-byte result and status bits `0x023F` for 719,988 finite-input operations across 24, 53 and 64 significand bits and all four rounding directions. The baseline came from the host x87 on an AMD EPYC 7763. This checks common x87 semantics. Processor-specific Pentium III behavior needs separate hardware evidence.
+
 Each thread owns eight x87 slots with explicit 64-bit significands and 16-bit sign/exponents, a nonempty mask, TOP, control and status, eight four-lane XMM registers and MXCSR. Decode identifies the instruction family, primary operation, register field, r/m location and optional immediate. Numeric memory operands end the block conservatively. A faulting store leaves the x87 stack intact.
 
 | Family | Working subset | Limits |
 |---|---|---|
-| x87 | FLD, FST(P), FILD, FIST(P), stack and control operations, constants, basic arithmetic, compare, square root and rounding. Ten-byte loads, moves and stores preserve all bits. FIST(P) uses integer rounding directly on the stored significand. | Arithmetic uses host binary64. Extended arithmetic, precision control, exception delivery and transcendental operations remain open. Unsupported stack states halt at the guest EIP. |
+| x87 | FLD, FST(P), FILD, FIST(P), stack and control operations, constants, basic arithmetic, compare, square root and rounding. Ten-byte loads, moves and stores preserve all bits. FIST(P) uses integer rounding directly on the stored significand. | The default integer x87 backend handles precision control, rounding and masked arithmetic exceptions. Full exception delivery and transcendental operations remain open. Unsupported stack states halt at the guest EIP. |
 | MMX | MOVD, MOVQ, comparisons, wrapping and saturating add/subtract, word multiplication and logic. MMX writes set the physical slot exponent to all ones. EMMS empties the tag mask. | Unpack, pack and shifts remain open. |
 | SSE1 | Packed and scalar moves, arithmetic, square root, comparisons, min/max, logic, shuffle, unpack, mask extraction, conversions and MXCSR transfer. MOVSS reads only four bytes. MOVAPS checks alignment before the bus access. | Host binary32 arithmetic. MXCSR rounding is applied to integer conversion. Exception flags, FTZ and arithmetic rounding controls remain open. SSE2 prefixes fault. |
 
@@ -227,7 +231,7 @@ exports! {
 - **Interrupts and timers.** Order events by cycle, source priority and insertion sequence. Retain pending IRQs while masked. Deliver ISRs at their device IRQL, DPCs at DISPATCH_LEVEL, and eligible APCs at APC_LEVEL or below. Defer dispatch while above the scheduling threshold. Kernel callbacks enter guest code via a saved continuation. Convert absolute deadlines against a configured virtual epoch. Tick, interrupt time, performance counter and system time all derive from the same clock.
 - **Objects and I/O.** Use typed, generation-tagged handles with independent reference counts. Normalize paths through the mount contract. Implement `NtCreateFile`, `NtReadFile`, `NtWriteFile` and `NtDeviceIoControlFile` with validated OBJECT_ATTRIBUTES, IO_STATUS_BLOCK and output buffers. Synchronous operations block the guest thread. Asynchronous submissions return STATUS_PENDING and complete at an ordered guest event, writing status and transferred bytes before signaling events or APCs. Stage host I/O separately. If data is late, pause wall-clock progress at the due event.
 - **AV, hardware and settings.** Feed `AvSetDisplayMode` and `AvSendTVEncoderOption` into one PCRTC/encoder model. Deliver vblank through the interrupt controller. Store synthetic EEPROM configuration for region, language and widescreen. Keep a versioned settings image with explicit defaults. Implement required `Hal*`, `Xe*` and `Xc*` services using documented behavior and public interoperability vectors. Do not ship console secrets or firmware.
-- **State persistence.** The [version 1 codec](states.md) covers the synchronous implementation. Future asynchronous submissions need a frame barrier to drain GPU readbacks and capture pending I/O and event sequence numbers.
+- **State persistence.** The [version 2 codec](states.md) covers the synchronous implementation. Future asynchronous submissions need a frame barrier to drain GPU readbacks and capture pending I/O and event sequence numbers.
 
 ## 7. NV2A and presentation
 

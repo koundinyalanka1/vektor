@@ -4,7 +4,7 @@ use super::*;
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
 
 const MAGIC: &[u8; 8] = b"VEKTOR\0\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 40;
 const EXTRA: usize = 48 * 1024 * 1024;
 
@@ -37,6 +37,7 @@ impl XboxCore {
         };
         let mut out = vec![0; HEADER];
         mode.encode(&mut out);
+        self.cache.fast_fpu.encode(&mut out);
         self.frame.encode(&mut out);
         self.last_eip.encode(&mut out);
         self.cpu_clock.encode(&mut out);
@@ -69,7 +70,8 @@ impl XboxCore {
         if header.take(8)? != MAGIC {
             return Err(Corrupt);
         }
-        if header.read::<u32>()? != VERSION {
+        let version = header.read::<u32>()?;
+        if !matches!(version, 1 | VERSION) {
             return Err(Version);
         }
         let size = if header.read::<u32>()? as usize == self.memory.ram().len() {
@@ -106,6 +108,11 @@ impl XboxCore {
             2 if self.executable.is_some() => State::Halted,
             _ => return Err(Corrupt),
         };
+        // States from the original writer predate the integer backend.
+        let fast = version == 1 || input.read::<bool>()?;
+        if fast != self.cache.fast_fpu {
+            return Err(FloatingPoint);
+        }
         let frame = input.read::<u64>()?;
         let last_eip = input.read()?;
         let cpu_clock: Clock = input.read()?;
@@ -207,6 +214,9 @@ mod tests {
         let mut m = XboxCore::boot(Some(&probe::xbe()), RamSize::Retail).unwrap();
         advance(&mut m, 1);
         let original = m.save_state().unwrap();
+        m.set_fast_fpu(true);
+        assert_eq!(m.load_state(&original), Err(FloatingPoint));
+        m.set_fast_fpu(false);
         for len in [0, 8, HEADER, original.len() - 1] {
             assert_eq!(m.load_state(&original[..len]), Err(Corrupt));
         }

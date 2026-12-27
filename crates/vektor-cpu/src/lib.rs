@@ -246,6 +246,7 @@ impl DecodedBlock {
     }
 }
 pub struct BlockCache {
+    pub fast_fpu: bool,
     blocks: Vec<Option<DecodedBlock>>,
     imports: Vec<(u32, u16)>,
     pub decodes: u64,
@@ -256,12 +257,15 @@ impl BlockCache {
     /// Keep the current executable's validated imports. Saved states never
     /// supply decoded instructions, import targets or cached successor links.
     pub fn cold(&self) -> Self {
-        Self::new(self.imports.clone())
+        let mut fresh = Self::new(self.imports.clone());
+        fresh.fast_fpu = self.fast_fpu;
+        fresh
     }
 
     pub fn new(mut imports: Vec<(u32, u16)>) -> Self {
         imports.sort_unstable();
         Self {
+            fast_fpu: false,
             blocks: (0..SLOTS).map(|_| None).collect(),
             imports,
             decodes: 0,
@@ -366,7 +370,7 @@ impl X86Cpu {
             let block = cache.blocks[slot].as_ref().unwrap();
             last = Some(slot);
             for &op in &block.ops {
-                let trap = self.execute(op, bus)?;
+                let trap = self.execute(op, bus, cache.fast_fpu)?;
                 count += 1;
                 self.tsc = self.tsc.wrapping_add(OP_CYCLES);
                 if let Some(n) = trap {
@@ -388,7 +392,12 @@ impl X86Cpu {
         self.gpr[ESP] = sp;
         Ok(())
     }
-    fn execute(&mut self, i: MicroOp, bus: &mut impl Bus) -> GuestResult<Option<u16>> {
+    fn execute(
+        &mut self,
+        i: MicroOp,
+        bus: &mut impl Bus,
+        fast_fpu: bool,
+    ) -> GuestResult<Option<u16>> {
         let mut next = i.next;
         let mut trap = None;
         let width = i.width;
@@ -405,7 +414,7 @@ impl X86Cpu {
         };
         match i.op {
             Op::Nop => (),
-            Op::Numeric(op) => self.execute_numeric(op, i.src, bus)?,
+            Op::Numeric(op) => self.execute_numeric(op, i.src, bus, fast_fpu)?,
             Op::Integer(op) => self.execute_integer(op, i, b, bus)?,
             Op::Loop(mode) => {
                 if mode != 3 {

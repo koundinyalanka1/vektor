@@ -1,6 +1,6 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states from the same format version, executable and RAM configuration. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration and x87 mode. Version 2 adds the x87 fast-mode bit. To resume a version 1 state use `--fast-fpu` or enable the corresponding Libretro option before loading the guest. Use the same disc or directory. Only the executable is fingerprinted, so modified external assets can affect later reads.
 
 ## Wire format
 
@@ -9,7 +9,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 1 |
+| 8 | 4 | Version 2 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |
@@ -17,7 +17,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 
 These checks identify wrong content and accidental corruption. They do not authenticate a file. Only load trusted states.
 
-1. The core writes the execution mode, frame, last EIP, fractional clocks, audio position, 800 stereo sample pairs and 640×480 scanout. The reader cross-checks absolute CPU/GPU time and USB scheduling against the frame.
+1. The core writes the execution mode, a Boolean fast-FPU setting, frame, last EIP, fractional clocks, audio position, 800 stereo sample pairs and 640×480 scanout. The reader cross-checks absolute CPU/GPU time and USB scheduling against the frame.
 2. Each 4 KiB physical page starts with a byte. Bits 0–2 encode user read, write and execute permissions. Bit 7 means a page payload follows. All other pages restore as zeroes. The kernel alias is rebuilt. Previously published Libretro RAM addresses remain stable.
 3. Device state includes PCRTC, PFIFO registers and incomplete commands, PRAMIN, Kelvin state, vertex data, mixer phases and samples, the AC’97 descriptor, XID reports and OHCI transfer state. Decoded textures last one synchronous draw and need no serialization.
 4. The kernel records allocations, TLS templates, events, threads in scheduler order, CPU register files, cached writable files and open streams. Arithmetic flags are materialized. The x87 register file retains raw extended values. Rebuild allocator holes by replaying claims within the original boot range. Validate waiting handles, stack/TLS allocations and file names. Disc streams reopen through the current content mount. Save roots come from the live frontend.

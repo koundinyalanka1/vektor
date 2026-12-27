@@ -231,3 +231,49 @@ fn fxsave_uses_logical_registers_and_physical_tag_mask_and_restores_atomically()
     assert_eq!(cpu.numeric.xmm[0], xmm);
     assert_eq!(cpu.eip, 15);
 }
+
+#[test]
+fn x87_control_word_precision_and_fast_mode_are_observable() {
+    // Compute (2^53 + 1) - 2^53. The low bit survives only with 64
+    // significand bits, or if a directed rounding mode moves the tie.
+    for (cw, fast, want) in [
+        (0x37f, false, 1.),
+        (0x27f, false, 0.),
+        (0xa7f, false, 2.),
+        (0x37f, true, 0.),
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[
+            0xd9, 0x2b, // FLDCW [ebx]
+            0xdd, 0x43, 8, // FLD qword [ebx+8]
+            0xd9, 0xe8, // FLD1
+            0xde, 0xc1, // FADDP
+            0xdc, 0x63, 8, // FSUB qword [ebx+8]
+        ]);
+        cache.fast_fpu = fast;
+        bus.write32(256, cw).unwrap();
+        bus.write_bytes(264, &((1u64 << 53) as f64).to_le_bytes())
+            .unwrap();
+        cpu.run(&mut bus, &mut cache, 5).unwrap();
+        assert_eq!(cpu.numeric.st(0), Some(want));
+    }
+}
+#[test]
+fn x87_masked_zero_divisor_sets_status_and_unmasked_stops_before_pop() {
+    for masked in [true, false] {
+        let (mut cpu, mut bus, mut cache) =
+            program(&[0xd9, 0x2b, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9]);
+        bus.write32(256, if masked { 0x37f } else { 0x37b })
+            .unwrap();
+        let result = cpu.run(&mut bus, &mut cache, 4);
+        assert_eq!(cpu.numeric.status_word() & 4, 4);
+        if masked {
+            result.unwrap();
+            assert_eq!(cpu.numeric.st(0), Some(f64::INFINITY));
+        } else {
+            assert!(matches!(result, Err(Fault::Unsupported(_))));
+            assert_eq!(cpu.eip, 6);
+            assert_eq!(cpu.numeric.st(0), Some(0.));
+            assert_eq!(cpu.numeric.st(1), Some(1.));
+        }
+    }
+}

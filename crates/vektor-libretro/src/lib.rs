@@ -107,6 +107,7 @@ impl Frontend {
                 return false;
             }
         };
+        machine.set_fast_fpu(self.option_is(c"vektor_fast_fpu", c"enabled"));
         let descriptor = Descriptor {
             flags: 4,
             ptr: machine.ram_ptr().cast(),
@@ -261,6 +262,10 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             Variable {
                 key: c"vektor_ram".as_ptr(),
                 value: c"RAM in MB (restart); 64|128".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_fast_fpu".as_ptr(),
+                value: c"Use fast f64 x87 arithmetic (restart); disabled|enabled".as_ptr(),
             },
             Variable {
                 key: c"vektor_aspect".as_ptr(),

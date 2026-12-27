@@ -194,6 +194,7 @@ impl XboxCore {
         if self.memory.ram().len() != replacement.memory.ram().len() {
             return Err(io::Error::other("RAM size changed"));
         }
+        replacement.cache.fast_fpu = self.cache.fast_fpu;
         std::mem::swap(&mut self.memory, &mut replacement.memory);
         // Reuse the original RAM address. The replacement has a fresh block cache.
         let old = std::mem::replace(self, replacement);
@@ -211,6 +212,10 @@ impl XboxCore {
     }
     pub fn eip(&self) -> u32 {
         self.last_eip
+    }
+    /// One execution policy shared by every guest thread.
+    pub fn set_fast_fpu(&mut self, enabled: bool) {
+        self.cache.fast_fpu = enabled;
     }
     pub fn decodes(&self) -> u64 {
         self.cache.decodes
