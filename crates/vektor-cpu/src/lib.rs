@@ -692,6 +692,7 @@ impl X86Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod encodings;
     mod integer;
     mod numeric;
     struct Flat(Vec<u8>, u64);

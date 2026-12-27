@@ -144,7 +144,7 @@ impl X86Cpu {
         let a = self.numeric.xmm[reg];
         let mode = self.numeric.mxcsr >> 13;
         match op {
-            0xae if reg == 7 && matches!(rm, Source::Reg(0)) => return Ok(()), // SFENCE
+            0xae if reg == 7 && matches!(rm, Source::Reg(_)) => return Ok(()), // SFENCE
             0xae => {
                 let Source::Mem(addr) = rm else {
                     return Err(bad);

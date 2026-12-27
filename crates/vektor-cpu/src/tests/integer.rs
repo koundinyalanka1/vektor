@@ -1450,3 +1450,55 @@ fn power_on_ratio_is_visible_to_guest_clock_calibration_and_read_only() {
     assert_eq!((c.gpr[EAX] >> 22 & 0x2f, c.gpr[EDX]), (4, 0));
     assert_eq!(c.run(&mut m, &mut cache, 1), Err(Fault::Protection(0)));
 }
+
+#[test]
+fn short_segments_preserve_mmx_sse_and_cmpxchg8b_widths() {
+    let (mut c, mut m, mut cache) = code_segments();
+    m.write_bytes(
+        256,
+        &[
+            0x0f, 0x6e, 0xc0, // movd mm0,eax
+            0x0f, 0xfe, 0xc0, // paddd mm0,mm0
+            0x0f, 0x7e, 0xc2, // movd edx,mm0
+            0x0f, 0x77, // emms
+            0x0f, 0x10, 0x06, 0x60, 1, // movups xmm0,[160h]
+            0xf3, 0x0f, 0x58, 0xc0, // addss xmm0,xmm0
+            0x0f, 0x11, 0x06, 0x70, 1, // movups [170h],xmm0
+            0xf0, 0x0f, 0xc7, 0x0e, 0x80, 1, // lock cmpxchg8b [180h]
+        ],
+    )
+    .unwrap();
+    c.gpr[EAX] = 0x10203456;
+    c.gpr[3] = 0x12131415;
+    c.gpr[ECX] = 0x89abcdef;
+    m.write_bytes(
+        0x160,
+        [1f32.to_bits(), 2, 3, 4]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+    )
+    .unwrap();
+    m.write32(0x180, c.gpr[EAX]).unwrap();
+    m.write32(0x184, c.gpr[EAX] * 2).unwrap();
+    c.run(&mut m, &mut cache, 8).unwrap();
+    assert_eq!(c.gpr[EDX], 0x204068ac);
+    assert_eq!(m.read32(0x170), Ok(2f32.to_bits()));
+    assert_eq!(m.read32(0x17c), Ok(4));
+    assert_eq!(m.read32(0x180), Ok(0x12131415));
+    assert_eq!(m.read32(0x184), Ok(0x89abcdef));
+    assert_eq!(c.eip, 31);
+}
+
+#[test]
+fn repne_copy_ignores_zero_and_rep_ret_consumes_one_return_address() {
+    let (mut c, mut m, mut cache) = program(&[0xf2, 0xa4, 0xf3, 0xc3]);
+    c.gpr[ECX] = 3;
+    c.gpr[6] = 128;
+    c.gpr[7] = 160;
+    c.gpr[ESP] = 480;
+    m.write_bytes(128, &[3, 4, 5]).unwrap();
+    m.write32(480, 50).unwrap();
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!(&m.0[160..163], &[3, 4, 5]);
+    assert_eq!((c.gpr[ECX], c.eip, c.gpr[ESP]), (0, 50, 484));
+}

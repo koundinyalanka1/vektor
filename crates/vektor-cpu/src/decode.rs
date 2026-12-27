@@ -142,11 +142,15 @@ pub(super) fn decode(
         },
     };
     let mut width = if code.short { Word } else { Dword };
+    let mut operand_override = false;
     let mut prefix = None;
     let mut locked = false;
     let opcode = loop {
         match r.byte()? {
-            0x66 => width = if code.short { Dword } else { Word },
+            0x66 => {
+                operand_override = true;
+                width = if code.short { Dword } else { Word };
+            }
             0x67 => r.mode.short = !code.short,
             b @ (0x26 | 0x2e | 0x36 | 0x3e) => r.mode.segment = (b >> 3) & 3,
             b @ (0x64 | 0x65) => r.mode.segment = b & 7,
@@ -157,10 +161,12 @@ pub(super) fn decode(
     };
     let bad = Fault::Instruction { eip: pc, opcode };
     let repeat = prefix.is_some();
-    if prefix == Some(0xf2) && !matches!(opcode, 0xa6 | 0xa7 | 0xae | 0xaf) {
+    // REPNE repeats MOVS, LODS, STOS and port strings regardless of ZF.
+    // F3 RET is used as a branch-prediction hint by some guest compilers.
+    if prefix == Some(0xf2) && !matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf) {
         return Err(bad);
     }
-    if repeat && !matches!(opcode,0x0f|0x6c..=0x6f|0x90|0xa4..=0xa7|0xaa..=0xaf) {
+    if repeat && !matches!(opcode,0x0f|0x6c..=0x6f|0x90|0xa4..=0xa7|0xaa..=0xaf|0xc3) {
         return Err(bad);
     }
     let alu = |ext: u8| match ext & 7 {
@@ -570,8 +576,10 @@ pub(super) fn decode(
                     (dst, src) = (Reg(reg), rm);
                     Op::System(SysOp::Load(second & 7))
                 }
+                // 66 is a mandatory opcode prefix for SSE2, independent of
+                // CS.D. Unprefixed MMX/SSE1 work in either code segment.
                 0x10..=0x18 | 0x28..=0x2f | 0x50..=0x59 | 0x5c..=0x5f | 0xc2 | 0xc6 | 0xae
-                    if width == Dword =>
+                    if !operand_override =>
                 {
                     if repeat
                         && !matches!(
@@ -583,6 +591,23 @@ pub(super) fn decode(
                         return Err(bad);
                     }
                     let (reg, rm) = r.modrm()?;
+                    let memory = matches!(rm, Mem(_));
+                    let valid = match second {
+                        0x13 | 0x17 | 0x2b => memory,
+                        0x18 => memory && reg <= 3,
+                        0x50 => !memory,
+                        0xae => {
+                            if memory {
+                                reg <= 3
+                            } else {
+                                reg == 7
+                            }
+                        }
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(bad);
+                    }
                     src = rm;
                     let imm = if matches!(second, 0xc2 | 0xc6) {
                         r.byte()?
@@ -617,7 +642,7 @@ pub(super) fn decode(
                 0x34 | 0x35 => Op::System(SysOp::Sysenter(second == 0x34)),
                 0x31 => Op::Integer(IntOp::Timestamp),
                 0xa2 => Op::Integer(IntOp::CpuId),
-                0x77 if width == Dword => Op::Numeric(NumericOp::Emms),
+                0x77 if !operand_override => Op::Numeric(NumericOp::Emms),
                 0x60..=0x6b
                 | 0x6e..=0x76
                 | 0x7e
@@ -632,7 +657,7 @@ pub(super) fn decode(
                 | 0xf1..=0xf3
                 | 0xf5..=0xfa
                 | 0xfc..=0xfe
-                    if width == Dword =>
+                    if !operand_override =>
                 {
                     let (reg, rm) = r.modrm()?;
                     if matches!(second, 0x71..=0x73)
@@ -699,7 +724,7 @@ pub(super) fn decode(
                         IntOp::CompareExchange
                     })
                 }
-                0xc7 if width == Dword => {
+                0xc7 => {
                     let (1, rm @ Mem(_)) = r.modrm()? else {
                         return Err(bad);
                     };
