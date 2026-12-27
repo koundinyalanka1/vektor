@@ -32,9 +32,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends spirv-tools
+          sudo apt-get install -y --no-install-recommends spirv-tools retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
           cargo +stable test -p vektor-nv2a --locked --test shaders -- --ignored
       - run: cargo +stable build --release --workspace --locked
+      - name: Compare RetroArch software and Vulkan scanout under validation
+        if: runner.os == 'Linux'
+        run: |
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          timeout 120s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan -- --ignored
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
       - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725

@@ -1,6 +1,7 @@
 //! All FFI calls are synchronous. The frontend owns callbacks, C strings passed
 //! in, and output structs. A nonblocking lock rejects recursive machine access.
 mod abi;
+mod vulkan;
 use abi::*;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -31,6 +32,8 @@ struct Frontend {
     session: Option<Session>,
     unplugged: [bool; 4],
     wide: bool,
+    hardware: bool,
+    vulkan: Option<vulkan::Renderer>,
 }
 static FRONTEND: LazyLock<Mutex<Frontend>> = LazyLock::new(Mutex::default);
 fn guard<T: Default>(action: impl FnOnce(&mut Frontend) -> T) -> T {
@@ -118,6 +121,11 @@ impl Frontend {
                 None => self.message(2, "SPIR-V cache requires a save directory"),
             }
         }
+        self.hardware = self.option_is(c"vektor_renderer", c"vulkan");
+        if self.hardware && !vulkan::negotiate(self) {
+            self.hardware = false;
+            self.message(2, "frontend declined Vulkan, using XRGB8888");
+        }
         let descriptor = Descriptor {
             flags: 4,
             ptr: machine.ram_ptr().cast(),
@@ -143,7 +151,14 @@ impl Frontend {
                 count: 1,
             },
         );
-        self.message(1, "loaded, 640x480 XRGB8888, 60 Hz");
+        self.message(
+            1,
+            if self.hardware {
+                "loaded, 640x480 Vulkan scanout requested"
+            } else {
+                "loaded, 640x480 XRGB8888, 60 Hz"
+            },
+        );
         true
     }
     fn set_motors(&mut self, target: [[u16; 2]; 4]) {
@@ -210,6 +225,7 @@ impl Frontend {
         let first = !matches!(m.state(), State::Faulted(_));
         let error = m.run_frame(pads).err();
         let eip = m.eip();
+        let mut present_error = None;
         unsafe {
             if let Some(cb) = self.batch {
                 // Keep up to three 60 Hz batches, retaining the newest samples if
@@ -239,16 +255,31 @@ impl Frontend {
                 }
             }
             if let Some(cb) = self.video {
-                cb(
-                    m.video().as_ptr().cast(),
-                    WIDTH as u32,
-                    HEIGHT as u32,
-                    WIDTH * 4,
-                )
+                if self.hardware {
+                    if let Some(renderer) = &mut self.vulkan {
+                        if let Err(err) = renderer.present(m.video(), cb) {
+                            present_error = Some(err);
+                            cb(null(), WIDTH as u32, HEIGHT as u32, 0);
+                        }
+                    } else {
+                        cb(null(), WIDTH as u32, HEIGHT as u32, 0);
+                    }
+                } else {
+                    cb(
+                        m.video().as_ptr().cast(),
+                        WIDTH as u32,
+                        HEIGHT as u32,
+                        WIDTH * 4,
+                    );
+                }
             }
         }
         let motors = m.rumble();
         self.set_motors(motors);
+        if let Some(err) = present_error {
+            self.message(3, err);
+            self.release_vulkan();
+        }
         if let (true, Some(e)) = (first, error) {
             self.message(3, &format!("guest stopped at {eip:08x}: {e}"))
         }
@@ -276,6 +307,10 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             Variable {
                 key: c"vektor_fast_fpu".as_ptr(),
                 value: c"Use fast f64 x87 arithmetic (restart); disabled|enabled".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_renderer".as_ptr(),
+                value: c"Scanout (restart); software|vulkan".as_ptr(),
             },
             Variable {
                 key: c"vektor_shader_cache".as_ptr(),
@@ -311,6 +346,7 @@ extern "C" fn retro_init() {
 extern "C" fn retro_deinit() {
     guard(|f| {
         f.stop_motors();
+        f.release_vulkan();
         *f = Frontend::default();
     })
 }
@@ -394,6 +430,8 @@ extern "C" fn retro_load_game(game: *const Game) -> bool {
 extern "C" fn retro_unload_game() {
     guard(|f| {
         f.stop_motors();
+        f.release_vulkan();
+        f.hardware = false;
         f.session = None;
     })
 }

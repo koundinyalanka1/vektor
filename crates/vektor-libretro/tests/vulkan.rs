@@ -1,0 +1,118 @@
+//! Optional Linux integration test. Compare the exact same RetroArch Vulkan
+//! driver, swapchain and guest with the two different core scanout routes.
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use vektor_core::prism;
+
+fn render(home: &Path, content: &Path, library: &Path, mode: &str) -> Vec<u8> {
+    let cfg = home.join("test.cfg");
+    let png = home.join(format!("{mode}.png"));
+    let options = home.join("options.cfg");
+    let per_core = home.join(".config/retroarch/config/Vektor");
+    fs::create_dir_all(&per_core).unwrap();
+    fs::create_dir_all(home.join("saves")).unwrap();
+    fs::write(
+        &options,
+        format!("vektor_renderer = \"{mode}\"\nvektor_shader_cache = \"enabled\"\n"),
+    )
+    .unwrap();
+    fs::copy(&options, per_core.join("Vektor.opt")).unwrap();
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+config_save_on_exit = "false"
+video_driver = "vulkan"
+video_vsync = "false"
+video_scale = "1.0"
+video_fullscreen = "false"
+video_threaded = "false"
+video_font_enable = "false"
+video_shader_enable = "false"
+video_smooth = "false"
+video_gpu_screenshot = "true"
+audio_driver = "alsa"
+audio_device = "null"
+input_driver = "null"
+input_joypad_driver = "null"
+menu_driver = "rgui"
+menu_show_start_screen = "false"
+midi_driver = "null"
+rewind_enable = "false"
+libretro_log_level = "0"
+core_options_path = "{}"
+savefile_directory = "{}"
+"#,
+            options.display(),
+            home.join("saves").display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new("retroarch")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
+        .env("VK_LOADER_DEBUG", "layer")
+        .args(["-v", "-c"])
+        .arg(cfg)
+        .args(["--max-frames=12", "--max-frames-ss"])
+        .arg(format!("--max-frames-ss-path={}", png.display()))
+        .arg("-L")
+        .arg(library)
+        .arg(content)
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let logfile = home.join(format!("{mode}.log"));
+    fs::write(&logfile, &log).unwrap();
+    let check = |condition: bool| assert!(condition, "see {}", logfile.display());
+    check(output.status.success());
+    check(log.contains("libVkLayer_khronos_validation.so"));
+    check(!log.contains("Validation Error") && !log.contains("VUID-"));
+    check(!log.contains("guest stopped") && !log.contains("Vulkan command failed"));
+    check(log.contains("Vulkan v5 context ready") == (mode == "vulkan"));
+    let bytes = fs::read(png).unwrap();
+    check(bytes.len() > 10_000 && bytes.starts_with(b"\x89PNG"));
+    bytes
+}
+
+#[test]
+#[ignore = "requires a release core, display, RetroArch, Vulkan and Khronos validation layers"]
+fn vulkan_scanout_matches_software_after_swapchain_reuse() {
+    let home = env::temp_dir().join(format!(
+        "vektor-retro-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&home).unwrap();
+    let content = home.join("prism.xiso");
+    fs::write(&content, prism::xiso()).unwrap();
+    let library = env::var_os("VEKTOR_CORE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libvektor_libretro.so")
+        })
+        .canonicalize()
+        .unwrap();
+    let software = render(&home, &content, &library, "software");
+    let vulkan = render(&home, &content, &library, "vulkan");
+    assert!(
+        software == vulkan,
+        "screenshots differ, see {}",
+        home.display()
+    );
+    fs::remove_dir_all(home).unwrap();
+}
