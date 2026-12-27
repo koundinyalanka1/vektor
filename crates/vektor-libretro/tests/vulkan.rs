@@ -215,6 +215,13 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
     );
     render(&sub, &fixed, &library, "vulkan-draw", 318, 1);
     compare_draw(&sub);
+    let clipped = home.join("clipped.xbe");
+    fs::write(&clipped, prism::clipped_xbe()).unwrap();
+    let sub = home.join("clipped");
+    let cut = render(&sub, &clipped, &library, "software", 318, 1);
+    assert!(cut != reference, "near plane did not change the frame");
+    render(&sub, &clipped, &library, "vulkan-draw", 318, 1);
+    compare_draw(&sub);
     for scale in 2..=4 {
         let sub = home.join(format!("prism-{scale}x"));
         let large = render(&sub, &content, &library, "vulkan-draw", 318, scale);

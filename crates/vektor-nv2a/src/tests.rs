@@ -795,3 +795,54 @@ fn fixed_matrix_and_light_reach_only_transformed_pixels() {
         }
     }
 }
+
+#[test]
+fn transformed_triangles_clip_at_eye_and_depth_and_resume_mid_primitive() {
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    for (z, w, near, far) in [
+        (-1f32, 1f32, false, false), // near plane cuts out the upper left corner
+        (0., -1., false, true),      // behind the eye, projected area is across the opposite edge
+        (1., 1., true, false),       // front-facing reference
+    ] {
+        let (mut gpu, mut mem) = fixture();
+        let mut s = setup();
+        s.push(method(0x680, 16));
+        s.extend(
+            [
+                1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ]
+            .map(f32::to_bits),
+        );
+        s.extend([
+            method(0x156c, 1),
+            0xff00ff00,
+            method(0x17fc, 1),
+            5,
+            method(0x1518, 4),
+            0,
+            0,
+            z.to_bits(),
+            w.to_bits(),
+        ]);
+        send(&mut gpu, &mut mem, &s).unwrap();
+        let mut state = vec![];
+        gpu.encode(&mut state);
+        let mut decoder = Decoder::new(&state);
+        let mut gpu = Nv2aState::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        let mut tail = Vec::new();
+        for p in [[4f32, 0., 1., 1.], [0., 4., 1., 1.]] {
+            tail.push(method(0x1518, 4));
+            tail.extend(p.map(f32::to_bits));
+        }
+        tail.extend([method(0x17fc, 1), 0]);
+        send(&mut gpu, &mut mem, &tail).unwrap();
+        let green = |i: u32| mem.read_word(0x80002000 + i * 36).unwrap() == 0xff00ff00;
+        assert_eq!(
+            [green(0), green(1), green(3)],
+            [near, w > 0., far],
+            "z={z} w={w}"
+        );
+        assert_eq!(gpu.triangles(), 1);
+    }
+}

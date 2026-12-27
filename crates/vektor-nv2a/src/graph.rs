@@ -3,6 +3,7 @@
 use super::{
     Method,
     array::{Arrays, Attributes},
+    clip::{self, Position, Submitted},
     dma::{Dma, Region},
     fragment::Fragment,
     raster::Target,
@@ -58,7 +59,7 @@ pub(super) struct Kelvin {
     pub primitive: u32,
     position: [f32; 4],
     diffuse: [u8; 4],
-    vertices: Vec<Vertex>,
+    vertices: Vec<Submitted>,
     pub triangles: u64,
     pub transform: super::vertex::Transform,
     pub shaders: super::cache::Shaders,
@@ -329,6 +330,7 @@ impl Kelvin {
     }
     fn vertex(&mut self, budget: &mut usize) -> GuestResult<()> {
         let tex = self.texcoord.unwrap_or([0., 0., 0., 1.]);
+        let mut homogeneous = None;
         let (position, color, tex) = if self.transform.enabled() {
             self.transform.inputs()[0] = self.position;
             self.transform.inputs()[9] = tex;
@@ -343,10 +345,25 @@ impl Kelvin {
             }
             let out = self.transform.run(budget, color)?;
             let [x, y, z, w] = out[0];
-            if !w.is_finite() || w <= 0. {
-                return Err(Fault::Unsupported("vertex clipping at w <= 0"));
+            let [s, t, _, q] = out[9];
+            let stq = if self.texture.program == 0 {
+                [0., 0., 1.]
+            } else {
+                [s, t, q]
+            };
+            if !out[0].iter().chain(&stq).all(|n| n.is_finite()) || stq[2] <= 0. {
+                return Err(Fault::Unsupported(
+                    "nonfinite vertex or invalid texture divisor",
+                ));
             }
-            ([x / w, y / w, z / w, w], pack_color(out[3]), out[9])
+            let p = Position { xyzw: out[0], stq };
+            homogeneous = Some(p);
+            let projected = if p.outside() {
+                [0., 0., 0., 1.]
+            } else {
+                [x / w, y / w, z / w, w]
+            };
+            (projected, pack_color(out[3]), out[9])
         } else {
             (self.position, self.diffuse, tex)
         };
@@ -370,15 +387,18 @@ impl Kelvin {
         {
             return Err(Fault::Unsupported("invalid or oversized Kelvin primitive"));
         }
-        self.vertices.push(Vertex {
-            x: (x * 16.).round() as i64,
-            y: (y * 16.).round() as i64,
-            z: z.clamp(0., 16777215.).round() as i64,
-            color,
-            stq: if self.texture.program == 0 {
-                [0., 0., 1.]
-            } else {
-                [s, t, q].map(|n| f64::from(n) / f64::from(w))
+        self.vertices.push(Submitted {
+            homogeneous,
+            raster: Vertex {
+                x: (x * 16.).round() as i64,
+                y: (y * 16.).round() as i64,
+                z: z.clamp(0., 16777215.).round() as i64,
+                color,
+                stq: if self.texture.program == 0 {
+                    [0., 0., 1.]
+                } else {
+                    [s, t, q].map(|n| f64::from(n) / f64::from(w))
+                },
             },
         });
         Ok(())
@@ -421,7 +441,11 @@ impl Kelvin {
         }
         for n in 0..triangles {
             if self.primitive == 1 {
-                let point = vertices[n / 2];
+                let submitted = vertices[n / 2];
+                if submitted.outside() {
+                    continue;
+                }
+                let point = submitted.raster;
                 // Fixed point size in eighths of a pixel. Half a side in
                 // sixteenths is the same integer. Preserve the supplied UV.
                 let radius = i64::from(self.point_size.unwrap_or(8));
@@ -458,7 +482,8 @@ impl Kelvin {
                     }
                 }
             };
-            let tri = indices.map(|i| vertices[i]);
+            let input = indices.map(|i| vertices[i]);
+            let tri = input.map(|v| v.raster);
             if let Some(frame) = &mut capture {
                 frame.emit(
                     tri,
@@ -467,7 +492,13 @@ impl Kelvin {
                         .then(|| indices.map(|i| self.shaders.raw[i])),
                 );
             }
-            target.triangle(self, mem, tri, pixels)?;
+            if input.iter().any(|v| v.outside()) {
+                clip::triangles(input, self.clip, |part| {
+                    target.triangle(self, mem, part, pixels)
+                })?;
+            } else {
+                target.triangle(self, mem, tri, pixels)?;
+            }
             self.triangles = self.triangles.wrapping_add(1);
         }
         if let Some(frame) = &mut capture {

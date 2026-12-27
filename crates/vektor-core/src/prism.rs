@@ -148,7 +148,7 @@ impl Scene {
         }
         self.end();
     }
-    fn frame(index: u32, fixed: bool) -> Vec<u32> {
+    fn frame(index: u32, variant: Variant) -> Vec<u32> {
         let time = TAU * f64::from(index) / f64::from(FRAMES);
         let mut scene = Self::default();
         scene.emit(0, &[1]); // bind NV097
@@ -160,12 +160,16 @@ impl Scene {
         scene.emit(0x1d98, &[639 << 16, 479 << 16]);
         scene.emit(0x1d8c, &[0xffff_ff00, 0xff00_0000, 0xf3]);
         scene.emit(0x30c, &[0]);
-        if fixed {
+        if !matches!(variant, Variant::Screen) {
             // Exercise the fixed transform and diffuse lighting without
             // changing the original screen-space regression guest.
-            let matrix = [
+            let mut matrix = [
                 0.75f32, 0., 0., 80., 0., 0.75, 0., 60., 0., 0., 1., 0., 0., 0., 0., 1.,
             ];
+            if matches!(variant, Variant::Clipped) {
+                // Move the near plane through the centre of the crystal.
+                matrix[11] = -610. * 8192.;
+            }
             scene.emit(0x680, &matrix.map(f32::to_bits));
             scene.emit(0x298, &[16]); // take diffuse material from vertices
             scene.emit(0x314, &[1]);
@@ -188,18 +192,28 @@ fn write(code: &mut Vec<u8>, va: u32, value: u32) {
     code.extend(value.to_le_bytes());
 }
 pub fn xbe() -> Vec<u8> {
-    make(false)
+    make(Variant::Screen)
 }
 /// Variant that routes every vertex through the NV097 fixed pipeline.
 pub fn fixed_xbe() -> Vec<u8> {
-    make(true)
+    make(Variant::Fixed)
 }
-fn make(fixed: bool) -> Vec<u8> {
+/// A near-plane intersection test for both scalar and hardware clipping.
+pub fn clipped_xbe() -> Vec<u8> {
+    make(Variant::Clipped)
+}
+#[derive(Clone, Copy)]
+enum Variant {
+    Screen,
+    Fixed,
+    Clipped,
+}
+fn make(variant: Variant) -> Vec<u8> {
     let mut file = probe::xbe();
-    let stride = (Scene::frame(0, fixed).len() * 4) as u32;
+    let stride = (Scene::frame(0, variant).len() * 4) as u32;
     let span = stride * FRAMES;
     for index in 0..FRAMES {
-        let commands = Scene::frame(index, fixed);
+        let commands = Scene::frame(index, variant);
         assert_eq!(commands.len() * 4, stride as usize);
         for word in commands {
             file.extend(word.to_le_bytes());

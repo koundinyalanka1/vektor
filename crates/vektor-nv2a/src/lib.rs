@@ -3,6 +3,7 @@
 mod array;
 mod blit;
 mod cache;
+mod clip;
 pub use cache::ShaderStats;
 mod dma;
 mod fragment;
