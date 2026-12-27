@@ -454,11 +454,17 @@ impl X86Cpu {
         }
         let mut again = true;
         match kind {
-            Move | Store => bus.write_bytes(self.gpr[7] & mode.mask(), &lhs[..n])?,
+            Move | Store => bus.write_bytes(
+                (self.gpr[7] & mode.mask()).wrapping_add(self.segment_base(0)),
+                &lhs[..n],
+            )?,
             Load => Source::Reg(0).write(u32::from_le_bytes(lhs), self, bus, width)?,
             Compare | Scan => {
                 let mut rhs = [0; 4];
-                bus.read_bytes(self.gpr[7] & mode.mask(), &mut rhs[..n])?;
+                bus.read_bytes(
+                    (self.gpr[7] & mode.mask()).wrapping_add(self.segment_base(0)),
+                    &mut rhs[..n],
+                )?;
                 let a = u32::from_le_bytes(lhs) & width.mask();
                 let b = u32::from_le_bytes(rhs);
                 let r = a.wrapping_sub(b) & width.mask();

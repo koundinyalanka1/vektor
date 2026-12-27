@@ -1,3 +1,4 @@
+use super::SysOp;
 use super::integer::IntOp;
 use super::{Address, MicroOp, Op, Shift, Source, Width, numeric::NumericOp};
 use super::{AddressMode, StringKind};
@@ -69,7 +70,14 @@ impl<B: Bus> Reader<'_, B> {
             return Ok((
                 reg,
                 Mem(Address {
-                    mode: self.mode,
+                    mode: if self.mode.segment == 6 && matches!(base, 4 | 5) {
+                        AddressMode {
+                            segment: 2,
+                            ..self.mode
+                        }
+                    } else {
+                        self.mode
+                    },
                     base,
                     index,
                     shift: 0,
@@ -96,7 +104,14 @@ impl<B: Bus> Reader<'_, B> {
         Ok((
             reg,
             Mem(Address {
-                mode: self.mode,
+                mode: if self.mode.segment == 6 && matches!(base, 4 | 5) {
+                    AddressMode {
+                        segment: 2,
+                        ..self.mode
+                    }
+                } else {
+                    self.mode
+                },
                 base,
                 index,
                 shift,
@@ -112,7 +127,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         pc,
         start: pc,
         mode: AddressMode {
-            fs: false,
+            segment: 6,
             short: false,
         },
     };
@@ -123,8 +138,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         match r.byte()? {
             0x66 => width = Word,
             0x67 => r.mode.short = true,
-            0x64 => r.mode.fs = true,
-            0x26 | 0x2e | 0x36 | 0x3e => r.mode.fs = false,
+            b @ (0x26 | 0x2e | 0x36 | 0x3e) => r.mode.segment = (b >> 3) & 3,
+            b @ (0x64 | 0x65) => r.mode.segment = b & 7,
             b @ (0xf2 | 0xf3) => prefix = Some(b),
             0xf0 => locked = true,
             b => break b,
@@ -152,6 +167,55 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     let mut dst = Reg(0);
     let mut src = Imm(0);
     let op = match opcode {
+        0x06 | 0x07 | 0x0e | 0x16 | 0x17 | 0x1e | 0x1f => {
+            Op::System(SysOp::Stack(opcode >> 3, opcode & 1 != 0))
+        }
+        0x8c | 0x8e => {
+            let (seg, rm) = r.modrm()?;
+            if seg >= 6 || (seg == 1 && opcode == 0x8e) {
+                return Err(bad);
+            }
+            src = rm;
+            Op::System(SysOp::Move(seg, opcode == 0x8e))
+        }
+        0x62 | 0xc4 | 0xc5 => {
+            let (reg, rm @ Mem(_)) = r.modrm()? else {
+                return Err(bad);
+            };
+            (dst, src) = (Reg(reg), rm);
+            Op::System(match opcode {
+                0x62 => SysOp::Bound,
+                0xc4 => SysOp::Load(0),
+                _ => SysOp::Load(3),
+            })
+        }
+        0x63 => {
+            let (reg, rm) = r.modrm()?;
+            (dst, src) = (rm, Reg(reg));
+            Op::System(SysOp::Arpl)
+        }
+        0x9a | 0xea => {
+            src = Imm(r.imm(width)?);
+            dst = Imm(r.imm(Word)?);
+            Op::System(SysOp::Far(opcode == 0x9a))
+        }
+        0xca | 0xcb | 0xcf => Op::System(SysOp::Return {
+            flags: opcode == 0xcf,
+            pop: if opcode == 0xca {
+                r.imm(Word)? as u16
+            } else {
+                0
+            },
+        }),
+        0xcc..=0xce => Op::System(SysOp::Interrupt(
+            match opcode {
+                0xcc => 3,
+                0xcd => r.byte()?,
+                _ => 4,
+            },
+            opcode == 0xce,
+        )),
+        0xfa | 0xfb => Op::System(SysOp::Enable(opcode == 0xfb)),
         0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
         0x27 | 0x2f | 0x37 | 0x3f | 0xd4 | 0xd5 => {
             if opcode >= 0xd4 {
@@ -388,12 +452,13 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     if ext == 0 { Op::Inc } else { Op::Dec }
                 }
                 6 if opcode == 0xff => Op::Push,
-                2 if !locked && width == Dword => {
+                3 | 5 if opcode == 0xff && matches!(rm, Mem(_)) => Op::System(SysOp::Far(ext == 3)),
+                2 if opcode == 0xff && !locked && width == Dword => {
                     if let Mem(Address {
                         base: 8,
                         index: 8,
                         disp,
-                        mode: AddressMode { fs: false, .. },
+                        mode: AddressMode { segment: 6, .. },
                         ..
                     }) = rm
                     {
@@ -409,8 +474,8 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                     }
                     Op::Call
                 }
-                2 if !locked => Op::Call,
-                4 => Op::Jump,
+                2 if opcode == 0xff && !locked => Op::Call,
+                4 if opcode == 0xff => Op::Jump,
                 _ => return Err(bad),
             }
         }
@@ -447,6 +512,33 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         0x0f => {
             let second = r.byte()?;
             match second {
+                0..=3 if !repeat => {
+                    let (reg, rm) = r.modrm()?;
+                    src = rm;
+                    if second <= 1 {
+                        if (second == 0 && reg >= 6)
+                            || (second == 1
+                                && (reg == 5
+                                    || (matches!(reg, 0..=3 | 7) && !matches!(rm, Mem(_)))))
+                        {
+                            return Err(bad);
+                        }
+                        Op::System(SysOp::Group(second * 8 + reg))
+                    } else {
+                        dst = Reg(reg);
+                        Op::System(SysOp::Inspect(second == 3))
+                    }
+                }
+                0xa0 | 0xa1 | 0xa8 | 0xa9 if !repeat => {
+                    Op::System(SysOp::Stack(4 + ((second >> 3) & 1), second & 1 != 0))
+                }
+                0xb2 | 0xb4 | 0xb5 if !repeat => {
+                    let (reg, rm @ Mem(_)) = r.modrm()? else {
+                        return Err(bad);
+                    };
+                    (dst, src) = (Reg(reg), rm);
+                    Op::System(SysOp::Load(second & 7))
+                }
                 0x10..=0x18 | 0x28..=0x2f | 0x50..=0x59 | 0x5c..=0x5f | 0xc2 | 0xc6 | 0xae
                     if width == Dword =>
                 {

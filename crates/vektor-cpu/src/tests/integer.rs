@@ -417,3 +417,119 @@ fn enter_invalidates_an_overlapping_instruction() {
     cpu.run(&mut bus, &mut cache, 2).unwrap();
     assert_eq!(cpu.gpr[EAX], 1);
 }
+
+#[test]
+fn descriptor_bases_apply_after_address_wrap_and_survive_restore() {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x15, 100, 0, 0, 0, // lgdt [100]
+        0x8e, 0xe8, // mov gs,ax
+        0x65, 0x67, 0x8b, 0x48, 4, // mov ecx,gs:[bx+si+4]
+        0x65, 0x8d, 0x50, 4, // lea edx,gs:[eax+4]
+        0x8c, 0xe8, // mov eax,gs
+        0x0f, 0x03, 0xd0, // lsl edx,ax
+        0x0f, 0x02, 0xc8, // lar ecx,ax
+        0x0f, 0x00, 0xe8, // verw ax
+        0x0f, 1, 0x05, 108, 0, 0, 0, // sgdt [108]
+        0x0f, 0xa8, 0x0f, 0xa1, // push gs; pop fs
+        0x64, 0xa1, 0, 0, 0, 0,
+    ]);
+    m.write_bytes(100, &[31, 0, 128, 0, 0, 0]).unwrap();
+    m.write32(152, 0x010000ff).unwrap();
+    m.write32(156, 0x00409300).unwrap();
+    m.write32(256, 0xaabbccdd).unwrap();
+    c.gpr[EAX] = 24;
+    c.gpr[3] = 0xfffc;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    let mut state = Vec::new();
+    use vektor_common::snapshot::{Decoder, Snapshot};
+    c.encode(&mut state);
+    let mut c = X86Cpu::decode(&mut Decoder::new(&state)).unwrap();
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!(&c.gpr[..3], &[24, 0xaabbccdd, 28]);
+    c.run(&mut m, &mut cache, 4).unwrap();
+    assert_eq!(&c.gpr[..3], &[24, 0x00409300, 255]);
+    assert!(c.flags.condition(4));
+    assert_eq!(m.0[100..106], m.0[108..114]);
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!((c.gpr[EAX], c.gpr[ESP], c.fs_base), (0xaabbccdd, 512, 256));
+}
+#[test]
+fn segment_destination_of_strings_and_invalid_load_retry() {
+    let (mut c, mut m, mut cache) = program(&[0xc4, 0x3d, 100, 0, 0, 0, 0xa4, 0x8e, 0xd0]);
+    c.fs_base = 256;
+    m.write32(100, 16).unwrap();
+    m.write32(104, 48).unwrap();
+    c.gpr[6] = 77;
+    m.0[77] = 0x42;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    assert_eq!(m.0[272], 0x42);
+    assert!(c.run(&mut m, &mut cache, 1).is_err());
+    assert_eq!(c.eip, 7);
+    c.gpr[EAX] = 16;
+    c.run(&mut m, &mut cache, 1).unwrap();
+}
+#[test]
+fn interrupt_and_trap_gates_save_return_eip_and_restore_if() {
+    for attr in [0x8e00, 0x8f00] {
+        let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0, 0xcc, 0xfa, 0xfb]);
+        m.write_bytes(100, &[31, 0, 128, 0, 0, 0]).unwrap();
+        m.write32(152, 0x80040).unwrap();
+        m.write32(156, attr).unwrap();
+        m.0[64] = 0xcf;
+        c.gpr[ESP] = 8;
+        assert_eq!(c.run(&mut m, &mut cache, 2), Err(Fault::Write(0xffff_fffc)));
+        assert_eq!((c.eip, c.gpr[ESP], c.flags.materialize()), (7, 8, 0x202));
+        c.gpr[ESP] = 512;
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (64, 500));
+        assert_eq!(
+            c.flags.materialize(),
+            if attr == 0x8e00 { 2 } else { 0x202 }
+        );
+        assert_eq!(m.read32(500), Ok(8));
+        assert_eq!(m.read32(504), Ok(8));
+        assert_eq!(m.read32(508), Ok(0x202));
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP], c.flags.materialize()), (8, 512, 0x202));
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!(c.flags.materialize(), 2);
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!(c.flags.materialize(), 0x202);
+    }
+}
+#[test]
+fn divide_invalid_opcode_and_bounds_handlers_resume_at_faulting_pc() {
+    for (vector, op) in [
+        (0, &[0xf7, 0xf1][..]),
+        (5, &[0x62, 5, 92, 0, 0, 0]),
+        (6, &[0x0f, 0x0b]),
+    ] {
+        let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x1d, 100, 0, 0, 0]);
+        m.write_bytes(7, op).unwrap();
+        m.write_bytes(100, &[55, 0, 128, 0, 0, 0]).unwrap();
+        m.write32(128 + vector * 8, 0x80040).unwrap();
+        m.write32(132 + vector * 8, 0x8e00).unwrap();
+        m.write_bytes(64, &[0x83, 4, 0x24, op.len() as u8, 0xcf])
+            .unwrap();
+        c.gpr[EAX] = 42;
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!((c.eip, m.read32(500)), (64, Ok(7)));
+        c.run(&mut m, &mut cache, 2).unwrap();
+        assert_eq!(
+            (c.eip, c.gpr[EAX], c.gpr[ESP]),
+            (7 + op.len() as u32, 42, 512)
+        );
+    }
+}
+#[test]
+fn far_calls_save_both_return_words() {
+    for code in [&[0x9a, 64, 0, 0, 0, 8, 0][..], &[0xff, 0x1d, 100, 0, 0, 0]] {
+        let (mut c, mut m, mut cache) = program(code);
+        m.write32(100, 64).unwrap();
+        m.write32(104, 8).unwrap();
+        m.write_bytes(64, &[0x40, 0xcb]).unwrap();
+        c.run(&mut m, &mut cache, 3).unwrap();
+        assert_eq!((c.eip, c.gpr[EAX], c.gpr[ESP]), (code.len() as u32, 1, 512));
+        assert_eq!(m.read32(508), Ok(8));
+    }
+}

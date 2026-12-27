@@ -5,10 +5,12 @@ mod flags;
 mod integer;
 use integer::IntOp;
 mod numeric;
+mod protected;
 use flags::Kind;
 pub use flags::LazyFlags;
 use numeric::NumericOp;
 pub use numeric::NumericState;
+use protected::{SysOp, SystemState};
 use vektor_common::{Bus, CodeStamp, Fault, GuestResult};
 
 /// Deterministic approximation until instruction-specific timing is available.
@@ -22,7 +24,7 @@ const SLOTS: usize = 2048;
 
 #[derive(Debug, Clone, Copy)]
 struct AddressMode {
-    fs: bool,
+    segment: u8,
     short: bool,
 }
 impl AddressMode {
@@ -30,7 +32,7 @@ impl AddressMode {
         if self.short { 0xffff } else { u32::MAX }
     }
     fn resolve(self, offset: u32, cpu: &X86Cpu) -> u32 {
-        (offset & self.mask()).wrapping_add(if self.fs { cpu.fs_base } else { 0 })
+        (offset & self.mask()).wrapping_add(cpu.segment_base(self.segment))
     }
     /// Address-size changes the low half only, even for dword strings.
     fn adjust(self, reg: &mut u32, delta: u32) {
@@ -150,6 +152,7 @@ enum StringKind {
 }
 #[derive(Debug, Clone, Copy)]
 enum Op {
+    System(SysOp),
     Numeric(NumericOp),
     Integer(IntOp),
     Adc,
@@ -203,6 +206,7 @@ impl MicroOp {
         matches!(
             self.op,
             Op::Call
+                | Op::System(_)
                 | Op::Numeric(NumericOp::Mmx { opcode: 0xf7, .. })
                 | Op::String { .. }
                 | Op::Loop(..)
@@ -354,6 +358,7 @@ pub struct X86Cpu {
     pub gpr: [u32; 8],
     pub flags: LazyFlags,
     pub numeric: NumericState,
+    system: SystemState,
 }
 vektor_common::state_fields!(X86Cpu {
     eip,
@@ -361,7 +366,8 @@ vektor_common::state_fields!(X86Cpu {
     fs_base,
     gpr,
     flags,
-    numeric
+    numeric,
+    system
 });
 
 impl X86Cpu {
@@ -388,13 +394,28 @@ impl X86Cpu {
             if (0x80000001..=0x80000176).contains(&self.eip) {
                 return Ok((count, Exit::Kernel(self.eip as u16)));
             }
-            let slot = cache.resolve(bus, self.eip, last)?;
+            let slot = match cache.resolve(bus, self.eip, last) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.handle_fault(e, bus)?;
+                    count += 1;
+                    self.tsc = self.tsc.wrapping_add(OP_CYCLES);
+                    continue;
+                }
+            };
             let block = cache.blocks[slot].as_ref().unwrap();
             last = Some(slot);
             for &op in &block.ops {
-                let trap = self.execute(op, bus, cache.fast_fpu)?;
+                let result = self.execute(op, bus, cache.fast_fpu);
                 count += 1;
                 self.tsc = self.tsc.wrapping_add(OP_CYCLES);
+                let trap = match result {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.handle_fault(e, bus)?;
+                        break;
+                    }
+                };
                 if let Some(n) = trap {
                     return Ok((count, Exit::Kernel(n)));
                 }
@@ -429,7 +450,7 @@ impl X86Cpu {
         let width = i.width;
         let mask = width.mask();
         let b = match (i.op, i.src) {
-            (Op::Numeric(_), _) => 0,
+            (Op::Numeric(_) | Op::System(_), _) => 0,
             (Op::Lea, Source::Mem(a)) => a.offset(self),
             (Op::Extend(src, signed), operand) => {
                 let raw = operand.read(self, bus, src)?;
@@ -440,6 +461,7 @@ impl X86Cpu {
         };
         match i.op {
             Op::Nop => (),
+            Op::System(op) => self.system_op(op, i, bus, &mut next)?,
             Op::Numeric(op) => self.execute_numeric(op, i.src, bus, fast_fpu)?,
             Op::Integer(op) => self.execute_integer(op, i, b, bus)?,
             Op::Loop(kind, mode) => {
