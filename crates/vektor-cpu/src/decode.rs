@@ -124,6 +124,29 @@ impl<B: Bus> Reader<'_, B> {
         ))
     }
 }
+// Reject reserved x87 encodings before address translation. In particular
+// DB/DD/DF /1 are FISTTP on much later hardware, unavailable on Coppermine.
+fn x87_form(op: u8, m: u8) -> bool {
+    if m < 0xc0 {
+        let group = m >> 3 & 7;
+        return match op {
+            0xd9 | 0xdf => group != 1,
+            0xdb => matches!(group, 0 | 2 | 3 | 5 | 7),
+            0xdd => !matches!(group, 1 | 5),
+            _ => true,
+        };
+    }
+    match op {
+        0xd8 | 0xdc => true,
+        0xd9 => matches!(m,0xc0..=0xd0|0xd8..=0xe1|0xe4|0xe5|0xe8..=0xee|0xf0..=0xff),
+        0xda => m <= 0xdf || m == 0xe9,
+        0xdb => m <= 0xe4 || (0xe8..=0xf7).contains(&m),
+        0xdd => m <= 0xef,
+        0xde => m <= 0xd7 || m == 0xd9 || m >= 0xe0,
+        0xdf => m <= 0xe0 || (0xe8..=0xf7).contains(&m),
+        _ => false,
+    }
+}
 pub(super) fn decode(
     bus: &impl Bus,
     pc: u32,
@@ -538,6 +561,9 @@ pub(super) fn decode(
         }
         0xd8..=0xdf => {
             let modrm = r.byte()?;
+            if !x87_form(opcode, modrm) {
+                return Err(bad);
+            }
             let (_, rm) = r.parse_modrm(modrm)?;
             src = rm;
             Op::Numeric(NumericOp::X87 {

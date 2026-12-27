@@ -94,3 +94,55 @@ fn mmx_operand_classes_include_sse_integer_extensions() {
         }
     }
 }
+
+#[test]
+fn all_x87_modrm_forms_decode_and_execute_or_raise_ud() {
+    // Indexed by primary opcode D8..DF. For memory each bit selects a
+    // ModR/M group. For registers each row gives eight masks over ST(i).
+    let memory: [u8; 8] = [0xff, 0xfd, 0xff, 0xad, 0xff, 0xdd, 0xff, 0xfd];
+    let registers: [[u8; 8]; 8] = [
+        [255; 8],
+        [255, 255, 1, 255, 0x33, 0x7f, 255, 255],
+        [255, 255, 255, 255, 0, 2, 0, 0],
+        [255, 255, 255, 255, 31, 255, 255, 0],
+        [255; 8],
+        [255, 255, 255, 255, 255, 255, 0, 0],
+        [255, 255, 255, 2, 255, 255, 255, 255],
+        [255, 255, 255, 255, 1, 255, 255, 0],
+    ];
+    let mut bus = Flat(vec![0; 512], 0);
+    for short in [false, true] {
+        let code = CodeSegment {
+            base: 0,
+            limit: 0xffff,
+            short,
+        };
+        for row in 0..8 {
+            let op = 0xd8 + row as u8;
+            for m in 0u8..=255 {
+                let group = usize::from(m >> 3 & 7);
+                let ok = if m >= 192 {
+                    registers[row][group] & (1 << (m & 7)) != 0
+                } else {
+                    memory[row] & (1 << group) != 0
+                };
+                bus.0.fill(0);
+                bus.0[128..130].copy_from_slice(&[op, m]);
+                let parsed = decode::decode(&bus, 128, code, &[]);
+                if ok {
+                    let mut cpu = X86Cpu::new(128, 0);
+                    let result = cpu.execute(parsed.unwrap(), &mut bus, false);
+                    assert_eq!(result, Ok(None), "{op:02x} {m:02x} short={short}");
+                } else {
+                    assert_eq!(
+                        parsed.err(),
+                        Some(Fault::Instruction {
+                            eip: 128,
+                            opcode: op
+                        })
+                    );
+                }
+            }
+        }
+    }
+}

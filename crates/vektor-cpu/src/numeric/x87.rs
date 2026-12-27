@@ -152,6 +152,7 @@ impl X86Cpu {
         short: bool,
     ) -> GuestResult<()> {
         let bad = self.invalid_numeric(op);
+        let paragraph = self.real() || self.flags.virtual_mode();
         match rm {
             Source::Mem(addr) => {
                 let len = match (op, ext) {
@@ -213,8 +214,12 @@ impl X86Cpu {
                         f.checked_store(bus, va, &bytes, flags)?;
                         f.pop();
                     }
-                    (0xd9 | 0xdd, 4) => f.load_environment(bus, va, short, op == 0xdd)?,
-                    (0xd9 | 0xdd, 6) => f.store_environment(bus, va, short, op == 0xdd)?,
+                    (0xd9 | 0xdd, 4) => {
+                        f.load_environment(bus, va, short, op == 0xdd, paragraph)?
+                    }
+                    (0xd9 | 0xdd, 6) => {
+                        f.store_environment(bus, va, short, op == 0xdd, paragraph)?
+                    }
                     (0xdf, 5) => {
                         f.push_raw(Extended::from_i64(i64::from_le_bytes(read(bus, va)?)))?
                     }

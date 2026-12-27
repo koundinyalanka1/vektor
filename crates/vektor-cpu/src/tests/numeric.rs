@@ -907,3 +907,56 @@ fn x87_register_aliases_match_two_value_stack_captures() {
         assert_eq!(cpu.numeric.st(0), Some(st));
     }
 }
+
+#[test]
+fn protected_x87_environment_uses_selector_and_offset_not_linear_address() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0x64, 0xdb, 0x03, // FILD FS:[EBX]
+        0xd9, 0x73, 0x10, // FNSTENV [EBX+16]
+        0x0f, 0xae, 0x03, // FXSAVE [EBX]
+    ]);
+    bus.0.resize(1024, 0);
+    cpu.fs_base = 128;
+    bus.write32(384, 27).unwrap();
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.numeric.st(0), Some(27.0));
+    assert_eq!(bus.read32(288), Ok(0x3030008));
+    assert_eq!(bus.read32(292), Ok(256));
+    assert_eq!(bus.read32(296).unwrap() & 65535, 48);
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(bus.read32(268).unwrap() & 65535, 8);
+    assert_eq!(bus.read32(272), Ok(256));
+    assert_eq!(bus.read32(276).unwrap() & 65535, 48);
+}
+
+#[test]
+fn real_x87_environment_splits_linear_address_and_recovers_opcode() {
+    for short in [true, false] {
+        let mut bus = Flat(vec![0; 0x31000], 0);
+        let mut cpu = X86Cpu::real_mode(0x1234, 0x50, 0x2ff0, 0xfe00);
+        let mut bytes = vec![0x36, 0xdb, 0x06, 0x30, 1]; // FILD SS:0130
+        for (op, dst) in [(0x36, 4), (0x26, 4), (0x36, 5)] {
+            if !short {
+                bytes.push(0x66);
+            }
+            bytes.extend([0xd9, op, 0, dst]); // store, load, store
+        }
+        bus.write_bytes(0x12390, &bytes).unwrap();
+        bus.write32(0x30030, 42).unwrap();
+        cpu.run(&mut bus, &mut BlockCache::new(vec![]), 4).unwrap();
+        let stride = if short { 2 } else { 4 };
+        for base in [0x400, 0x500] {
+            let field = |i: usize| {
+                u16::from_le_bytes(
+                    bus.0[base + i * stride..base + i * stride + 2]
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            assert_eq!(field(3), 0x2390);
+            assert_eq!(field(4), 0x1306);
+            assert_eq!(field(5), 0x30);
+            assert_eq!(field(6), 0x3000);
+        }
+    }
+}

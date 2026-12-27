@@ -61,9 +61,6 @@ impl Address {
     fn access(self, cpu: &X86Cpu, len: usize, write: bool) -> GuestResult<u32> {
         self.mode.access(self.offset(cpu), cpu, len, write)
     }
-    fn resolve(self, cpu: &X86Cpu) -> u32 {
-        self.mode.resolve(self.offset(cpu), cpu)
-    }
 }
 #[derive(Debug, Clone, Copy)]
 enum Source {

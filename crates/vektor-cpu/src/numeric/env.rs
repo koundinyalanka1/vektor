@@ -1,4 +1,4 @@
-//! Protected-mode x87 environment images. Tag bits name physical slots.
+//! Real and protected-mode x87 environment images. Tag bits name physical slots.
 //! FSAVE register data, like FXSAVE, starts at logical ST(0).
 use super::{Bus, Extended, GuestResult, NumericState};
 use vektor_common::snapshot::{Decoder, Snapshot, StateError, StateResult};
@@ -70,6 +70,7 @@ impl NumericState {
         va: u32,
         short: bool,
         full: bool,
+        paragraph: bool,
     ) -> GuestResult<()> {
         let mut buf = [0xff; 108];
         let last = self.last;
@@ -86,7 +87,21 @@ impl NumericState {
         for (pair, v) in buf.chunks_exact_mut(len / 7).zip(fields) {
             pair[..2].copy_from_slice(&v.to_le_bytes());
         }
-        if !short {
+        if paragraph {
+            // Real/v86 environment images split linear addresses at bit
+            // 16. The low eleven bits of the IP extension contain FOP.
+            let ip = last.ip.wrapping_add(u32::from(last.cs) << 4);
+            let dp = last.dp.wrapping_add(u32::from(last.ds) << 4);
+            let width = len / 7;
+            for (n, v) in [
+                (3, ip & 65535),
+                (4, ((ip >> 16) << 12) | u32::from(last.op)),
+                (5, dp & 65535),
+                (6, (dp >> 16) << 12),
+            ] {
+                buf[n * width..(n + 1) * width].copy_from_slice(&v.to_le_bytes()[..width]);
+            }
+        } else if !short {
             buf[12..16].copy_from_slice(&last.ip.to_le_bytes());
             buf[18..20].copy_from_slice(&last.op.to_le_bytes());
             buf[20..24].copy_from_slice(&last.dp.to_le_bytes());
@@ -111,6 +126,7 @@ impl NumericState {
         va: u32,
         short: bool,
         full: bool,
+        paragraph: bool,
     ) -> GuestResult<()> {
         let mut buf = [0; 108];
         let len = if short { 14 } else { 28 };
@@ -134,7 +150,21 @@ impl NumericState {
             ds: field(6),
             op: 0,
         };
-        if !short {
+        if paragraph {
+            let high = |n| {
+                let v = if short {
+                    u32::from(field(n))
+                } else {
+                    u32::from(field(n)) | (u32::from(word(n * 4 + 2)) << 16)
+                };
+                (v >> 12 & 0xffff) << 16
+            };
+            self.last.ip |= high(4);
+            self.last.dp |= high(6);
+            self.last.op = field(4) & 0x7ff;
+            self.last.cs = 0;
+            self.last.ds = 0;
+        } else if !short {
             self.last.ip |= u32::from(word(14)) << 16;
             self.last.op = word(18) & 0x7ff;
             self.last.dp |= u32::from(word(22)) << 16;

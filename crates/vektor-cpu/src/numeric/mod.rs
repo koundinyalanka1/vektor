@@ -143,7 +143,9 @@ impl X86Cpu {
             } => {
                 let ext = (modrm >> 3) & 7;
                 let data = match rm {
-                    Source::Mem(address) => Some(address.resolve(self)),
+                    Source::Mem(address) => {
+                        Some((address.offset(self), self.selector(address.mode.segment)))
+                    }
                     _ => None,
                 };
                 // Latch an unmasked exception on the generating operation.
@@ -157,11 +159,14 @@ impl X86Cpu {
                     None => matches!((opcode, modrm), (0xdb, 0xe0..=0xe4) | (0xdf, 0xe0)),
                 };
                 if !control {
+                    let cs = self.selector(1);
                     let last = &mut self.numeric.last;
                     last.ip = self.eip;
+                    last.cs = cs;
                     last.op = ((u16::from(opcode) & 7) << 8) | u16::from(modrm);
-                    if let Some(addr) = data {
+                    if let Some((addr, ds)) = data {
                         last.dp = addr;
+                        last.ds = ds;
                     }
                 }
                 Ok(())
