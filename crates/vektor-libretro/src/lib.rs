@@ -113,6 +113,7 @@ impl Frontend {
                 return false;
             }
         };
+        machine.set_dsp(self.option_is(c"vektor_dsp", c"enabled"));
         machine.set_fast_fpu(self.option_is(c"vektor_fast_fpu", c"enabled"));
         self.pipeline_root = None;
         if self.option_is(c"vektor_shader_cache", c"enabled") {
@@ -320,6 +321,10 @@ extern "C" fn retro_set_environment(cb: Option<Environment>) {
             Variable {
                 key: c"vektor_ram".as_ptr(),
                 value: c"RAM in MB (restart); 64|128".as_ptr(),
+            },
+            Variable {
+                key: c"vektor_dsp".as_ptr(),
+                value: c"Experimental MCPX DSP interpreter (restart); disabled|enabled".as_ptr(),
             },
             Variable {
                 key: c"vektor_fast_fpu".as_ptr(),

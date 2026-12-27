@@ -1,7 +1,7 @@
 //! MCPX voice table and scatter-gather reader. Register field names and
 //! addresses follow the XboxDev hardware inspection tables. Advance voices
 //! in 32-frame groups. All source reads finish before cursor writeback.
-use crate::adpcm;
+use crate::{adpcm, dsp::Dsp};
 use vektor_common::{
     Fault, GuestResult,
     snapshot::{Decoder, Snapshot, StateError, StateResult},
@@ -26,6 +26,9 @@ vektor_common::state_fields!(Phase { cursor, fraction }, |p| p.cursor <= MASK
     && p.fraction <= MASK);
 
 pub struct Apu {
+    pub dsp_enabled: bool,
+    gp: Dsp,
+    ep: Dsp,
     control: u32,
     voices: u32,
     pages: u32,
@@ -37,6 +40,9 @@ pub struct Apu {
 impl Default for Apu {
     fn default() -> Self {
         Self {
+            dsp_enabled: false,
+            gp: Dsp::new(false),
+            ep: Dsp::new(true),
             control: 0,
             voices: 0,
             pages: 0,
@@ -55,6 +61,9 @@ impl Snapshot for Apu {
         self.lists.encode(out);
         self.phase.encode(out);
         self.mix.encode(out);
+        self.dsp_enabled.encode(out);
+        self.gp.encode(out);
+        self.ep.encode(out);
     }
     fn decode(input: &mut Decoder<'_>) -> StateResult<Self> {
         if input.version() < 7 {
@@ -67,13 +76,26 @@ impl Snapshot for Apu {
             lists: input.read()?,
             phase: input.read()?,
             mix: Box::new(input.read()?),
+            dsp_enabled: input.version() >= 8 && input.read()?,
+            gp: if input.version() >= 8 {
+                input.read()?
+            } else {
+                Dsp::new(false)
+            },
+            ep: if input.version() >= 8 {
+                input.read()?
+            } else {
+                Dsp::new(true)
+            },
             updates: Vec::new(),
         };
-        if state
-            .mix
-            .iter()
-            .flatten()
-            .any(|&v| !(-8388608..=8388607).contains(&v))
+        if !state.gp.valid(false)
+            || !state.ep.valid(true)
+            || state
+                .mix
+                .iter()
+                .flatten()
+                .any(|&v| !(-8388608..=8388607).contains(&v))
         {
             return Err(StateError::Corrupt);
         }
@@ -197,6 +219,7 @@ impl Stream<'_> {
 impl Apu {
     pub fn running(&self) -> bool {
         self.control != 0 && self.lists != [END; 3]
+            || self.dsp_enabled && (self.gp.running() || self.ep.running())
     }
     pub fn read(&self, va: u32) -> GuestResult<u32> {
         Ok(match va.wrapping_sub(BASE) {
@@ -210,6 +233,8 @@ impl Apu {
                 let n = (r - 0x35000) as usize / 4;
                 self.mix[n / 32][n % 32] as u32 & MASK
             }
+            r @ 0x30000..=0x3ffff => self.gp.read(r - 0x30000).ok_or(Fault::Mmio(va))?,
+            r @ 0x50000..=0x5ffff => self.ep.read(r - 0x50000).ok_or(Fault::Mmio(va))?,
             _ => return Err(Fault::Mmio(va)),
         })
     }
@@ -224,6 +249,12 @@ impl Apu {
             0x2054 => self.lists[0] = value as u16,
             0x2060 => self.lists[1] = value as u16,
             0x206c => self.lists[2] = value as u16,
+            r @ 0x35000..=0x35ffc if r & 3 == 0 => {
+                let n = (r - 0x35000) as usize / 4;
+                self.mix[n / 32][n % 32] = ((value << 8) as i32) >> 8;
+            }
+            r @ 0x30000..=0x3ffff => self.gp.write(r - 0x30000, value).ok_or(Fault::Mmio(va))?,
+            r @ 0x50000..=0x5ffff => self.ep.write(r - 0x50000, value).ok_or(Fault::Mmio(va))?,
             _ => return Err(Fault::Mmio(va)),
         }
         Ok(())
@@ -239,7 +270,12 @@ impl Apu {
         }
         let mut accum = [[0i64; BINS]; QUANTUM];
         let mut visited = [false; 256];
-        for mut voice in self.lists {
+        let lists = if self.control == 0 {
+            [END; 3]
+        } else {
+            self.lists
+        };
+        for mut voice in lists {
             while voice != END {
                 let id = usize::from(voice);
                 if id >= visited.len() || visited[id] {
@@ -344,6 +380,10 @@ impl Apu {
             for (bin, &sample) in self.mix.iter_mut().zip(row) {
                 bin[i] = sample.clamp(-8388608, 8388607) as i32;
             }
+        }
+        if self.dsp_enabled {
+            self.gp.process(Some(&mut self.mix))?;
+            self.ep.process(None)?;
         }
         for (i, pair) in out.chunks_exact_mut(2).enumerate() {
             for (side, sample) in pair.iter_mut().enumerate() {

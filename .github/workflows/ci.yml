@@ -50,6 +50,7 @@ jobs:
       - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
       - run: cargo +stable run --locked --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5
       - run: cargo +stable run --locked --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
+      - run: cargo +stable run --locked --release -p vektor-cli -- --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
       - run: cargo +stable run --locked --release -p vektor-cli -- --make-prism target/prism.xiso
       - name: Render, time and verify a complete Prism loop
         run: cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 181 --profile --expect-video 8c2ddd779d23f6fd
@@ -193,6 +194,7 @@ jobs:
             rustc +stable -vV
             uname -smr
             lscpu
+            target/release/vektor --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
             target/release/vektor --prism --frames 181 --profile-csv target/profile/prism.csv --expect-video 8c2ddd779d23f6fd
             target/release/vektor target/orbit/orbit.xiso --frames 257 --profile-csv target/profile/orbit.csv --shader-cache target/cold --expect-video 8e2041f7d0e312d3
             target/release/vektor target/orbit/orbit.xiso --frames 17 --profile-csv target/profile/warm.csv --shader-cache target/cold --expect-video 824640b08fa02cdd

@@ -63,11 +63,12 @@ Use `--profile-csv frames.csv` for per-frame wall times, interpreter and kernel 
 
 ### Test guest audio
 
-The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz. The second probe programs a looping stereo ADPCM voice in guest RAM, reads its playback cursor and pauses after 22 ms.
+The audio diagnostic queues 1,000 stereo pairs through the guest AC’97 controller, then checks and clears its completion flags. It has no video output. The audio fingerprint covers all frames in order, including silence. The optional WAV file contains interleaved, signed 16-bit PCM at 48 kHz. The second probe programs a looping stereo ADPCM voice in guest RAM, reads its playback cursor and pauses after 22 ms. The third uploads a nine-word DSP program to halve both front bins. Enable **Experimental MCPX DSP interpreter** on reload in RetroArch or use `--dsp`. Unsupported DSP programs can stop the guest, so this option defaults to disabled.
 
 ```sh
 cargo run --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5 --audio-output target/check.wav
 cargo run --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
+cargo run --release -p vektor-cli -- --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
 ```
 
 ### Homebrew and saves
@@ -80,7 +81,7 @@ target/release/vektor target/dusk/dusk.xiso --frames 180 --save-dir target/saves
 
 ### Save and resume
 
-Use RetroArch’s **Save State** and **Load State** with the current `vektor_libretro.info` installed. In the CLI, use a new `.vks` filename and the same guest executable, RAM setting and x87 mode for both runs. The second command advances 44 additional frames.
+Use RetroArch’s **Save State** and **Load State** with the current `vektor_libretro.info` installed. In the CLI, use a new `.vks` filename and the same guest executable, RAM setting, DSP and x87 modes for both runs. The second command advances 44 additional frames.
 
 ```sh
 ./vektor prism.xiso --frames 1 --save-state prism.vks

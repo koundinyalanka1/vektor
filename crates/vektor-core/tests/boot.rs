@@ -116,3 +116,24 @@ fn guest_mcpx_adpcm_loop_cursor_pause_and_restore() {
     core.run_frame([Pad::default(); 4]).unwrap();
     assert_eq!(second, core.audio());
 }
+
+#[test]
+fn guest_uploaded_dsp_program_halves_front_bins_and_resumes() {
+    use vektor_common::snapshot::StateError;
+    let xbe = probe::dsp_xbe();
+    let mut reference = XboxCore::boot(Some(&xbe), RamSize::Retail).unwrap();
+    let mut dsp = XboxCore::boot(Some(&xbe), RamSize::Retail).unwrap();
+    dsp.set_dsp(true);
+    for i in 0..2 {
+        let state = dsp.save_state().unwrap();
+        assert_eq!(reference.load_state(&state), Err(StateError::Dsp));
+        reference.run_frame([Pad::default(); 4]).unwrap();
+        dsp.run_frame([Pad::default(); 4]).unwrap();
+        let expected: Vec<_> = reference.audio().iter().map(|s| s >> 1).collect();
+        assert_eq!(dsp.audio(), expected, "frame {i}");
+        dsp.load_state(&state).unwrap();
+        dsp.run_frame([Pad::default(); 4]).unwrap();
+        assert_eq!(dsp.audio(), expected);
+    }
+    assert_eq!(dsp.state(), State::Halted);
+}

@@ -10,8 +10,8 @@ use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, HEIGHT, Pad, RamSize, WIDTH};
 use vektor_core::{FrameProfile, XboxCore, prism, probe};
 
 const HELP: &str =
-    "vektor [PATH | --probe | --audio-probe | --voice-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+    "vektor [PATH | --probe | --audio-probe | --voice-probe | --dsp-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
+       [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
@@ -68,6 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut profile = false;
     let mut csv_path = None;
     let mut shader_dir = None;
+    let mut dsp = false;
     let mut fast_fpu = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
@@ -81,6 +82,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--trace-kernel" => trace = true,
+            "--dsp" => dsp = true,
             "--fast-fpu" => fast_fpu = true,
             "--shader-cache" => shader_dir = Some(PathBuf::from(value()?)),
             "--profile" => profile = true,
@@ -110,7 +112,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--expect-audio" => {
                 expected_audio = Some(u64::from_str_radix(value()?.trim_start_matches("0x"), 16)?)
             }
-            "--probe" | "--prism" | "--audio-probe" | "--voice-probe"
+            "--probe" | "--prism" | "--audio-probe" | "--voice-probe" | "--dsp-probe"
                 if builtin.is_none() && path.is_none() =>
             {
                 builtin = Some(if arg == "--prism" {
@@ -119,6 +121,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     probe::xbe()
                 } else if arg == "--voice-probe" {
                     probe::voice_xbe()
+                } else if arg == "--dsp-probe" {
+                    probe::dsp_xbe()
                 } else {
                     probe::audio_xbe()
                 });
@@ -150,6 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
     core.set_fast_fpu(fast_fpu);
+    core.set_dsp(dsp);
     core.set_shader_cache(shader_dir.as_deref())?;
     if let Some(path) = load_state {
         let mut data = Vec::new();

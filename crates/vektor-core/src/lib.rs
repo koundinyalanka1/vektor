@@ -212,6 +212,7 @@ impl XboxCore {
             return Err(io::Error::other("RAM size changed"));
         }
         replacement.cache.fast_fpu = self.cache.fast_fpu;
+        replacement.devices.apu.dsp_enabled = self.devices.apu.dsp_enabled;
         replacement
             .devices
             .gpu
@@ -237,6 +238,9 @@ impl XboxCore {
     /// One execution policy shared by every guest thread.
     pub fn set_fast_fpu(&mut self, enabled: bool) {
         self.cache.fast_fpu = enabled;
+    }
+    pub fn set_dsp(&mut self, enabled: bool) {
+        self.devices.apu.dsp_enabled = enabled;
     }
     pub fn decodes(&self) -> u64 {
         self.cache.decodes

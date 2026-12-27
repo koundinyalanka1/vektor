@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod aci;
 mod adpcm;
+mod dsp;
 pub mod voice;
 
 use std::ops::Range;

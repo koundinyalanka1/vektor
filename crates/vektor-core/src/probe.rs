@@ -157,3 +157,34 @@ pub fn voice_xbe() -> Vec<u8> {
     }
     file
 }
+
+/// An original DSP56300 effects probe. The guest uploads a GP program
+/// that halves both 32-sample front bins on each audio quantum.
+pub fn dsp_xbe() -> Vec<u8> {
+    let mut file = voice_xbe();
+    let mut code = Vec::new();
+    let words = [
+        0x60f400u32,
+        0x001400, // MOVE #$1400,R0
+        0x064080,
+        6,        // DO #64, after_loop (last word at PC 6)
+        0x56e000, // MOVE X:(R0),A
+        0x200022, // ASR A
+        0x565800, // MOVE A,X:(R0)+
+        0x000086, // WAIT
+        0x0c0000, // JMP $0
+    ];
+    for (p, v) in words
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (0xfe83a000u32 + i as u32 * 4, v))
+        .chain([(0xfe83fffc, 3)])
+    {
+        code.extend([0xc7, 5]);
+        code.extend(p.to_le_bytes());
+        code.extend(v.to_le_bytes());
+    }
+    file.copy_within(0x1000..0x1100, 0x1000 + code.len());
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    file
+}
