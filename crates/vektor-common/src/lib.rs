@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 pub mod snapshot;
 
+/// Internal return address immediately past the Xbox kernel ordinal range.
+pub const CALLBACK_RETURN: u32 = 0x8000_0177;
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 480;
 pub const FPS: u64 = 60;

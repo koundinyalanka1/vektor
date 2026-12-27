@@ -218,3 +218,66 @@ fn periodic_timers_keep_phase_across_restore_and_cancel() {
         Ok(TIMEOUT)
     );
 }
+
+#[test]
+fn recursive_critical_section_parks_and_transfers_after_restore() {
+    let (mut k, mut mem, mut main) = setup();
+    k.scheduler.enqueue(main);
+    k.prepare_main(&mut mem, None, 0x30000, 0x40000).unwrap();
+    main = k.scheduler.next(0).unwrap();
+    k.spawn(&mut mem, &[OUT + 64, 0, 0, 0, 0, 0x20000, 0, 0, 0, 0])
+        .unwrap();
+    let mut worker = k.scheduler.next(0).unwrap();
+    let p = OUT;
+    let mut op = |n, t: &mut Thread| k.critical(n, t, &mut mem, p).unwrap();
+    assert_eq!(op(291, &mut main), 0);
+    op(278, &mut main);
+    assert_eq!(op(306, &mut main), 1);
+    assert_eq!(op(306, &mut worker), 0);
+    op(277, &mut worker);
+    assert_eq!(worker.wake, u64::MAX);
+    assert_eq!(mem.read_word(main.cpu.fs_base + 0x168), Ok(u32::MAX));
+    assert_eq!(mem.read_word(p + 16), Ok(2));
+    assert_eq!(mem.read_word(p + 20), Ok(2));
+    assert_eq!(mem.read_word(p + 24), Ok(main.cpu.fs_base + 0x100));
+    k.scheduler.enqueue(worker);
+    k.scheduler.enqueue(main);
+    let mut k = checkpoint(&k);
+    let mut main = k.scheduler.next(0).unwrap();
+    k.critical(294, &mut main, &mut mem, p).unwrap();
+    assert!(k.scheduler.next(0).is_none());
+    k.critical(295, &mut main, &mut mem, p).unwrap();
+    assert_eq!(mem.read_word(main.cpu.fs_base + 0x168), Ok(0));
+    let mut worker = k.scheduler.next(0).unwrap();
+    assert_eq!(mem.read_word(p + 24), Ok(worker.cpu.fs_base + 0x100));
+    assert_eq!(mem.read_word(p + 16), Ok(0));
+    assert_eq!(mem.read_word(p + 20), Ok(1));
+    assert!(k.critical(294, &mut main, &mut mem, p).is_err());
+    k.critical(294, &mut worker, &mut mem, p).unwrap();
+    assert_eq!(mem.read_word(p + 16), Ok(u32::MAX));
+    assert_eq!(mem.read_word(p + 24), Ok(0));
+    assert!(k.critical(278, &mut main, &mut mem, BAD).is_err());
+    assert_eq!(mem.read_word(main.cpu.fs_base + 0x168), Ok(0));
+}
+#[test]
+fn queued_dpcs_can_be_cancelled_and_requeued_without_duplicate_execution() {
+    let (mut k, mut mem, main) = setup();
+    k.scheduler.enqueue(main);
+    for i in 0..3 {
+        let p = OUT + 32 * i;
+        assert_eq!(k.dpc(107, &mut mem, &[p, 0x11000, i]), Ok(0));
+        assert_eq!(k.dpc(119, &mut mem, &[p, i + 5, i + 6]), Ok(1));
+        assert_eq!(k.dpc(119, &mut mem, &[p, 0, 0]), Ok(0));
+        assert_eq!(mem.read_word(p + 20), Ok(i + 5));
+    }
+    let mut k = checkpoint(&k);
+    assert_eq!(k.dpc(137, &mut mem, &[OUT + 32]), Ok(1));
+    assert_eq!(k.dpc(137, &mut mem, &[OUT + 32]), Ok(0));
+    assert_eq!(mem.read_word(OUT + 4), Ok(OUT + 68));
+    assert_eq!(mem.read_word(OUT + 72), Ok(OUT + 4));
+    assert_eq!(k.dpc(119, &mut mem, &[OUT + 32, 0, 0]), Ok(1));
+    assert_eq!(mem.read_word(OUT + 68), Ok(OUT + 36));
+    assert_eq!(mem.read_word(OUT + 40), Ok(OUT + 68));
+    assert!(k.dpc(107, &mut mem, &[OUT, 0, 0]).is_err());
+    assert!(k.dpc(107, &mut mem, &[BAD, 0, 0]).is_err());
+}

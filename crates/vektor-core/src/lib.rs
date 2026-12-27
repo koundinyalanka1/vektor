@@ -413,6 +413,7 @@ impl XboxCore {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             };
+            self.kernel.start_dpc(&mut t, &mut self.memory)?;
             let mut bus = CpuBus {
                 memory: &mut self.memory,
                 devices: &mut self.devices,
@@ -429,6 +430,9 @@ impl XboxCore {
             }
             self.kernel
                 .advance(&mut self.memory, used as u64 * OP_CYCLES)?;
+            if let Exit::CallbackReturn = exit {
+                self.kernel.finish_dpc(&mut t, &mut self.memory)?;
+            }
             if let Exit::Device = exit {
                 self.service_gpu(profile.as_deref_mut())?;
             }

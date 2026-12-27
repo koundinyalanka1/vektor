@@ -114,6 +114,7 @@ impl KernelState {
             (thread + 0x1c, high),
             (thread + 0x20, low),
             (thread + 0x24, sp),
+            (thread + 0x68, 0),
             (thread + 0x28, if size == 0 { 0 } else { tls }),
         ] {
             mem.write_word(address, value)?
@@ -365,6 +366,7 @@ impl KernelState {
         for t in &self.scheduler.queue {
             t.encode(out);
         }
+        self.deferred.save(out);
         self.storage.save(out);
     }
     pub fn restore(
@@ -522,6 +524,7 @@ impl KernelState {
         if objects.allocations.keys().any(|id| !live.contains(id)) {
             return Err(Corrupt);
         }
+        let deferred = deferred::Deferred::restore(input, &scheduler)?;
         let storage = self.storage.restore(input)?;
         if storage.count() + objects.entries.len() > 4096
             || storage.handles().any(|h| {
@@ -534,6 +537,7 @@ impl KernelState {
         }
         Ok(Self {
             scheduler,
+            deferred,
             cycles,
             storage,
             objects,

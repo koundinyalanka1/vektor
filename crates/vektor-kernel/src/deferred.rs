@@ -1,0 +1,317 @@
+//! Guest-owned RTL_CRITICAL_SECTION and KDPC objects. All guest callbacks
+//! run through the same interpreter, on the interrupted thread's stack.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use vektor_common::{
+    CALLBACK_RETURN,
+    snapshot::{Decoder, Snapshot, StateError, StateResult},
+};
+
+const DISABLE: u32 = 0x100 + 0x68; // KTHREAD.KernelApcDisable relative to KPCR
+const LIST: u32 = KERNEL + 0x840;
+const DPC_LIMIT: usize = 1024;
+struct Call {
+    id: u32,
+    irql: u8,
+    cpu: X86Cpu,
+}
+vektor_common::state_fields!(Call { id, irql, cpu }, |c| c.irql < 2);
+
+#[derive(Default)]
+pub(super) struct Deferred {
+    // Waiter ID to physical object address. The scheduler retains FIFO order.
+    blocked: BTreeMap<u32, u32>,
+    pending: Vec<u32>,
+    active: Option<Call>,
+}
+
+impl Deferred {
+    pub(super) fn save(&self, out: &mut Vec<u8>) {
+        (self.blocked.len() as u32).encode(out);
+        for (id, pa) in &self.blocked {
+            id.encode(out);
+            pa.encode(out);
+        }
+        (self.pending.len() as u32).encode(out);
+        for ptr in &self.pending {
+            ptr.encode(out);
+        }
+        self.active.encode(out);
+    }
+    pub(super) fn restore(
+        input: &mut Decoder<'_>,
+        scheduler: &ThreadScheduler,
+    ) -> StateResult<Self> {
+        use StateError::Corrupt;
+        let mut state = Self::default();
+        if input.version() < 6 {
+            return Ok(state);
+        }
+        let parked: BTreeSet<_> = scheduler
+            .queue
+            .iter()
+            .filter(|t| t.wake == u64::MAX && t.wait.is_none() && !t.suspended && t.irql < 2)
+            .map(|t| t.id)
+            .collect();
+        for _ in 0..input.count(parked.len())? {
+            let id = input.read()?;
+            let pa = input.read()?;
+            if !parked.contains(&id)
+                || pa >= 128 * 1024 * 1024
+                || state.blocked.insert(id, pa).is_some()
+            {
+                return Err(Corrupt);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for _ in 0..input.count(DPC_LIMIT)? {
+            let ptr = input.read()?;
+            if ptr > u32::MAX - 28 || !seen.insert(ptr) {
+                return Err(Corrupt);
+            }
+            state.pending.push(ptr);
+        }
+        state.active = input.read()?;
+        if let Some(call) = &state.active {
+            if !scheduler
+                .queue
+                .iter()
+                .any(|t| t.id == call.id && t.irql >= 2 && t.cpu.fs_base == call.cpu.fs_base)
+            {
+                return Err(Corrupt);
+            }
+        }
+        Ok(state)
+    }
+    fn dequeue(&mut self, mem: &mut XboxMemory, index: usize) -> GuestResult<()> {
+        let prev = if index == 0 {
+            LIST
+        } else {
+            self.pending[index - 1] + 4
+        };
+        let next = self.pending.get(index + 1).map_or(LIST, |p| p + 4);
+        let ptr = self.pending[index];
+        mem.validate(ptr, 28, true)?;
+        mem.validate(prev, 4, true)?;
+        mem.validate(next + 4, 4, true)?;
+        mem.write_word(prev, next)?;
+        mem.write_word(next + 4, prev)?;
+        mem.copy_to_guest(ptr + 2, &[0])?;
+        mem.copy_to_guest(ptr + 4, &[0; 8])?;
+        self.pending.remove(index);
+        Ok(())
+    }
+}
+
+impl KernelState {
+    pub(super) fn executing_dpc(&self) -> bool {
+        self.deferred.active.is_some()
+    }
+
+    pub(super) fn dpc(&mut self, n: u16, mem: &mut XboxMemory, a: &[u32]) -> GuestResult<u32> {
+        if n == 121 {
+            return Ok(self.executing_dpc().into());
+        }
+        let p = a[0];
+        mem.validate(p, 28, true)?;
+        let pa = mem.physical(p)?;
+        let mut index = None;
+        for (i, &ptr) in self.deferred.pending.iter().enumerate() {
+            if mem.physical(ptr)? == pa {
+                index = Some(i);
+                break;
+            }
+        }
+        match n {
+            107 => {
+                if index.is_some() {
+                    return Err(Fault::Unsupported("reinitializing queued KDPC"));
+                }
+                let words = [19u32, 0, 0, a[1], a[2], 0, 0];
+                mem.copy_to_guest(p, words.map(u32::to_le_bytes).as_flattened())?;
+                Ok(0)
+            }
+            119 => {
+                if index.is_some() || self.deferred.pending.len() >= DPC_LIMIT {
+                    return Ok(0);
+                }
+                if mem.read_word(p)? & 0xffff != 19 {
+                    return Err(Fault::Unsupported("invalid KDPC type"));
+                }
+                let prev = self.deferred.pending.last().map_or(LIST, |q| q + 4);
+                mem.validate(prev, 4, true)?;
+                mem.write_word(p + 20, a[1])?;
+                mem.write_word(p + 24, a[2])?;
+                mem.write_word(p + 4, LIST)?;
+                mem.write_word(p + 8, prev)?;
+                mem.write_word(prev, p + 4)?;
+                mem.write_word(LIST + 4, p + 4)?;
+                mem.copy_to_guest(p + 2, &[1])?;
+                self.deferred.pending.push(p);
+                Ok(1)
+            }
+            137 => {
+                let Some(i) = index else {
+                    return Ok(0);
+                };
+                self.deferred.dequeue(mem, i)?;
+                Ok(1)
+            }
+            _ => Err(Fault::Ordinal(n)),
+        }
+    }
+    pub fn start_dpc(&mut self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
+        if t.irql >= 2 || self.executing_dpc() {
+            return Ok(());
+        }
+        let Some(&p) = self.deferred.pending.first() else {
+            return Ok(());
+        };
+        mem.validate(p, 28, false)?;
+        let ip = mem.read_word(p + 12)?;
+        let frame = [
+            CALLBACK_RETURN,
+            p,
+            mem.read_word(p + 16)?,
+            mem.read_word(p + 20)?,
+            mem.read_word(p + 24)?,
+        ];
+        let sp = t.cpu.gpr[ESP]
+            .checked_sub(20)
+            .ok_or(Fault::Write(t.cpu.gpr[ESP]))?;
+        mem.validate(sp, 20, true)?;
+        let level = t.cpu.fs_base.wrapping_add(0x24);
+        mem.validate(level, 1, true)?;
+        // Clear Inserted before transferring control. The callback may
+        // enqueue itself again, but it cannot recursively interrupt itself.
+        self.deferred.dequeue(mem, 0)?;
+        mem.copy_to_guest(sp, frame.map(u32::to_le_bytes).as_flattened())?;
+        mem.copy_to_guest(level, &[2])?;
+        self.deferred.active = Some(Call {
+            id: t.id,
+            irql: t.irql,
+            cpu: t.cpu.clone(),
+        });
+        t.irql = 2;
+        t.cpu.gpr[ESP] = sp;
+        t.cpu.eip = ip;
+        Ok(())
+    }
+    pub fn finish_dpc(&mut self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
+        let call = self
+            .deferred
+            .active
+            .as_ref()
+            .ok_or(Fault::Unsupported("unmatched guest callback return"))?;
+        if t.id != call.id || t.irql != 2 || t.cpu.gpr[ESP] != call.cpu.gpr[ESP] {
+            return Err(Fault::Unsupported("invalid KDPC return frame"));
+        }
+        mem.copy_to_guest(call.cpu.fs_base.wrapping_add(0x24), &[call.irql])?;
+        let call = self.deferred.active.take().unwrap();
+        t.irql = call.irql;
+        t.cpu = call.cpu;
+        Ok(())
+    }
+}
+
+impl KernelState {
+    pub(super) fn critical(
+        &mut self,
+        n: u16,
+        t: &mut Thread,
+        mem: &mut XboxMemory,
+        p: u32,
+    ) -> GuestResult<u32> {
+        let thread = t.cpu.fs_base.wrapping_add(0x100);
+        let region = t.cpu.fs_base.wrapping_add(DISABLE);
+        let region_value = if matches!(n, 101 | 122 | 278 | 295) {
+            mem.validate(region, 4, true)?;
+            let old = mem.read_word(region)? as i32;
+            let new = if n == 101 || n == 278 {
+                old.checked_sub(1)
+            } else {
+                old.checked_add(1)
+            };
+            Some(
+                new.filter(|v| *v <= 0)
+                    .ok_or(Fault::Unsupported("unbalanced critical region"))?
+                    as u32,
+            )
+        } else {
+            None
+        };
+        if n == 101 || n == 122 {
+            mem.write_word(region, region_value.unwrap())?;
+            return Ok(0);
+        }
+        mem.validate(p, 28, true)?;
+        let pa = mem.physical(p)?;
+        if n == 291 {
+            if self.deferred.blocked.values().any(|x| *x == pa) {
+                return Err(Fault::Unsupported("initializing a busy critical section"));
+            }
+            let words = [0x40001, 0, p + 8, p + 8, u32::MAX, 0, 0];
+            mem.copy_to_guest(p, words.map(u32::to_le_bytes).as_flattened())?;
+            return Ok(0);
+        }
+        let mut count = mem.read_word(p + 16)? as i32;
+        let mut depth = mem.read_word(p + 20)?;
+        let mut owner = mem.read_word(p + 24)?;
+        if count < -1
+            || (owner == 0) != (depth == 0)
+            || (count == -1) != (depth == 0)
+            || i64::from(count) + 1 < i64::from(depth)
+        {
+            return Err(Fault::Unsupported("inconsistent RTL critical section"));
+        }
+        if matches!(n, 294 | 295) {
+            if owner != thread || depth == 0 {
+                return Err(Fault::Unsupported("critical section not owned"));
+            }
+            depth -= 1;
+            count -= 1;
+            if depth == 0 {
+                owner = 0;
+                if count >= 0 {
+                    let waiter = self
+                        .scheduler
+                        .queue
+                        .iter_mut()
+                        .find(|q| self.deferred.blocked.get(&q.id) == Some(&pa))
+                        .ok_or(Fault::Unsupported("missing critical section waiter"))?;
+                    owner = waiter.cpu.fs_base.wrapping_add(0x100);
+                    depth = 1;
+                    waiter.wake = 0;
+                    self.deferred.blocked.remove(&waiter.id);
+                }
+            }
+        } else {
+            if owner != 0 && owner != thread {
+                if n == 306 {
+                    return Ok(0);
+                }
+                if t.irql >= 2 {
+                    return Err(Fault::Unsupported(
+                        "contended critical section at dispatch level",
+                    ));
+                }
+            }
+            count = count
+                .checked_add(1)
+                .ok_or(Fault::Unsupported("critical section count overflow"))?;
+            if owner == 0 || owner == thread {
+                depth += 1;
+                owner = thread;
+            } else {
+                self.deferred.blocked.insert(t.id, pa);
+                t.wake = u64::MAX;
+            }
+        }
+        let fields = [count as u32, depth, owner];
+        mem.copy_to_guest(p + 16, fields.map(u32::to_le_bytes).as_flattened())?;
+        if let Some(value) = region_value {
+            mem.write_word(region, value)?;
+        }
+        Ok(u32::from(n == 306))
+    }
+}

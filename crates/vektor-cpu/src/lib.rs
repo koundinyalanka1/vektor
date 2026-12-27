@@ -341,6 +341,7 @@ impl BlockCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
+    CallbackReturn,
     Budget,
     Device,
     Kernel(u16),
@@ -381,6 +382,9 @@ impl X86Cpu {
         let mut count = 0;
         let mut last = None;
         while count < budget {
+            if self.eip == vektor_common::CALLBACK_RETURN {
+                return Ok((count, Exit::CallbackReturn));
+            }
             if (0x80000001..=0x80000176).contains(&self.eip) {
                 return Ok((count, Exit::Kernel(self.eip as u16)));
             }

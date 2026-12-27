@@ -1,5 +1,6 @@
 //! Native, ordinal-indexed Xbox kernel services. Device effects return to the core.
 #![forbid(unsafe_code)]
+mod deferred;
 mod memory;
 mod storage;
 mod threads;
@@ -70,13 +71,19 @@ exports! {
     3=>AvSetDisplayMode(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
+    101=>KeEnterCriticalRegion(Stdcall,0),
     103=>KeGetCurrentIrql(Stdcall,0),
     104=>KeGetCurrentThread(Stdcall,0),
+    107=>KeInitializeDpc(Stdcall,3),
+    119=>KeInsertQueueDpc(Stdcall,3),
+    121=>KeIsExecutingDpc(Stdcall,0),
+    122=>KeLeaveCriticalRegion(Stdcall,0),
     125=>KeQueryInterruptTime(Stdcall,0),
     126=>KeQueryPerformanceCounter(Stdcall,0),
     127=>KeQueryPerformanceFrequency(Stdcall,0),
     128=>KeQuerySystemTime(Stdcall,1),
     129=>KeRaiseIrqlToDpcLevel(Stdcall,0),
+    137=>KeRemoveQueueDpc(Stdcall,1),
     160=>KfRaiseIrql(Fastcall,1),
     161=>KfLowerIrql(Fastcall,1),
     165=>MmAllocateContiguousMemory(Stdcall,1),
@@ -117,6 +124,12 @@ exports! {
     255=>PsCreateSystemThreadEx(Stdcall,10),
     258=>PsTerminateSystemThread(Stdcall,1),
     238=>NtYieldExecution(Stdcall,0),
+    277=>RtlEnterCriticalSection(Stdcall,1),
+    278=>RtlEnterCriticalSectionAndRegion(Stdcall,1),
+    291=>RtlInitializeCriticalSection(Stdcall,1),
+    294=>RtlLeaveCriticalSection(Stdcall,1),
+    295=>RtlLeaveCriticalSectionAndRegion(Stdcall,1),
+    306=>RtlTryEnterCriticalSection(Stdcall,1),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
@@ -212,6 +225,7 @@ pub struct KernelState {
     pub cycles: u64,
     storage: storage::Storage,
     objects: threads::Objects,
+    deferred: deferred::Deferred,
     memory: memory::MemoryManager,
 }
 impl KernelState {
@@ -231,6 +245,7 @@ impl KernelState {
             cycles: 0,
             storage: storage::Storage::default(),
             objects: threads::Objects::default(),
+            deferred: deferred::Deferred::default(),
             memory: memory::MemoryManager::new(start, limit),
         }
     }
@@ -253,6 +268,9 @@ impl KernelState {
         mem: &mut XboxMemory,
     ) -> GuestResult<Effect> {
         if n == 258 {
+            if self.executing_dpc() {
+                return Err(Fault::Unsupported("thread exit in DPC"));
+            }
             self.terminate(t.id);
             return Ok(Effect::Terminate);
         }
@@ -307,6 +325,8 @@ impl KernelState {
                     }
                 }
             }
+            101 | 122 | 277 | 278 | 291 | 294 | 295 | 306 => self.critical(n, t, mem, a[0])?,
+            107 | 119 | 121 | 137 => self.dpc(n, mem, &a)?,
             103 => t.irql as u32,
             104 => cpu.fs_base.wrapping_add(0x100),
             125 => {
@@ -330,7 +350,11 @@ impl KernelState {
             129 | 160 | 161 => {
                 let next = if n == 129 { 2 } else { a[0] as u8 };
                 let old = t.irql;
-                if next > 31 || (n == 161 && next > old) || (n != 161 && next < old) {
+                if next > 31
+                    || (next < 2 && self.executing_dpc())
+                    || (n == 161 && next > old)
+                    || (n != 161 && next < old)
+                {
                     return Err(Fault::Unsupported("invalid IRQL transition"));
                 }
                 if cpu.fs_base != 0 {
