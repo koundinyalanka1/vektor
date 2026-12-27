@@ -1,6 +1,7 @@
 //! Standalone test builder. Usage from the Vektor root is in README.md.
 #![forbid(unsafe_code)]
 mod art;
+mod xbe;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -48,10 +49,17 @@ fn run(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 fn main() -> io::Result<()> {
-    let nxdk =
-        PathBuf::from(env::args_os().nth(1).expect("expected path to nxdk")).canonicalize()?;
+    let nxdk = env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .map(fs::canonicalize)
+        .transpose()?;
     let source = Path::new("homebrew/dusk/main.rs").canonicalize()?;
-    let dist = Path::new("target/dusk");
+    let dist = Path::new(if nxdk.is_some() {
+        "target/dusk-nxdk"
+    } else {
+        "target/dusk"
+    });
     fs::create_dir_all(dist.join("disc/Art"))?;
     env::set_current_dir(dist)?;
     // Use a pinned IA-32 backend with a Pentium III instruction ceiling.
@@ -87,17 +95,22 @@ fn main() -> io::Result<()> {
             "dusk.obj",
         ])
         .arg(source))?;
-    // LLD's library mode expects a leading underscore on decorated IA-32 names.
-    let mut defs = String::new();
-    for line in fs::read_to_string(nxdk.join("lib/xboxkrnl/xboxkrnl.exe.def"))?.lines() {
-        let trimmed = line.trim_start();
-        let name = trimmed.split_whitespace().next().unwrap_or("");
-        if !name.starts_with('@') && name.contains('@') {
-            defs.push('_')
+    let defs = if let Some(nxdk) = &nxdk {
+        // LLD's library mode expects a leading underscore on decorated IA-32 names.
+        let mut defs = String::new();
+        for line in fs::read_to_string(nxdk.join("lib/xboxkrnl/xboxkrnl.exe.def"))?.lines() {
+            let trimmed = line.trim_start();
+            let name = trimmed.split_whitespace().next().unwrap_or("");
+            if !name.starts_with('@') && name.contains('@') {
+                defs.push('_')
+            }
+            defs.push_str(trimmed);
+            defs.push('\n');
         }
-        defs.push_str(trimmed);
-        defs.push('\n');
-    }
+        defs
+    } else {
+        xbe::definitions()
+    };
     fs::write("exports.def", defs)?;
     run(Command::new(&linker).args([
         "-flavor",
@@ -122,24 +135,29 @@ fn main() -> io::Result<()> {
         "dusk.obj",
         "xboxkrnl.lib",
     ]))?;
-    run(Command::new(nxdk.join("tools/cxbe/cxbe")).args([
-        "-OUT:disc/default.xbe",
-        "-TITLE:Dusk",
-        "dusk.exe",
-    ]))?;
-    let mut xbe = fs::read("disc/default.xbe")?;
-    // Set this homebrew's own title ID and deterministic package timestamps.
-    let word = |at: usize| u32::from_le_bytes(xbe[at..at + 4].try_into().unwrap());
-    let cert = (word(0x118) - word(0x104)) as usize;
-    // CXBE0 is NUL-terminated in an eight-byte library tag. Clear the two
-    // otherwise unspecified padding bytes for reproducible builds.
-    assert_eq!(word(0x160), 1);
-    let tag = (word(0x164) - word(0x104)) as usize;
-    assert_eq!(&xbe[tag..tag + 6], b"CXBE0\0");
-    xbe[tag + 6..tag + 8].fill(0);
-    put(&mut xbe, 0x114, 0);
-    put(&mut xbe, cert + 4, 0);
-    put(&mut xbe, cert + 8, 0x564b0002);
+    let xbe = if let Some(nxdk) = nxdk {
+        run(Command::new(nxdk.join("tools/cxbe/cxbe")).args([
+            "-OUT:disc/default.xbe",
+            "-TITLE:Dusk",
+            "dusk.exe",
+        ]))?;
+        let mut xbe = fs::read("disc/default.xbe")?;
+        // Set this homebrew's own title ID and deterministic package timestamps.
+        let word = |at: usize| u32::from_le_bytes(xbe[at..at + 4].try_into().unwrap());
+        let cert = (word(0x118) - word(0x104)) as usize;
+        // CXBE0 is NUL-terminated in an eight-byte library tag. Clear the two
+        // otherwise unspecified padding bytes for reproducible builds.
+        assert_eq!(word(0x160), 1);
+        let tag = (word(0x164) - word(0x104)) as usize;
+        assert_eq!(&xbe[tag..tag + 6], b"CXBE0\0");
+        xbe[tag + 6..tag + 8].fill(0);
+        put(&mut xbe, 0x114, 0);
+        put(&mut xbe, cert + 4, 0);
+        put(&mut xbe, cert + 8, 0x564b0002);
+        xbe
+    } else {
+        xbe::build(&fs::read("dusk.exe")?)?
+    };
     fs::write("disc/default.xbe", &xbe)?;
     let image = art::render();
     fs::write("disc/Art/dusk.raw", &image)?;

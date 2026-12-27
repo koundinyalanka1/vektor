@@ -15,8 +15,26 @@ fn fingerprint(surface: &[u32]) -> u64 {
 
 #[test]
 #[ignore = "build the standalone Dusk XBE and disc before running this test"]
-fn independently_packaged_guest_loads_art_schedules_and_persists() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/dusk");
+fn rust_packaged_dusk() {
+    verify("dusk")
+}
+
+#[test]
+#[ignore = "build the optional NXDK reference package before running this test"]
+fn nxdk_packaged_dusk() {
+    verify("dusk-nxdk")
+}
+
+fn verify(folder: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(folder);
+    let bytes = fs::read(root.join("disc/default.xbe")).unwrap();
+    let image = vektor_loader::Xbe::parse(&bytes).unwrap();
+    let cert = image.certificate.unwrap();
+    assert_eq!(cert.title_id, 0x564b0002);
+    assert_eq!(cert.name, "Dusk");
+    assert_ne!(image.thunk_table, 0);
     let saves = root.join(format!(
         "test-save-{}",
         SystemTime::now()

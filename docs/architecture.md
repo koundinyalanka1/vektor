@@ -4,7 +4,7 @@
 
 Vektor boots a title at its XBE entry point. Native Rust services supply the kernel ABI. The guest CPU always interprets data. The graphics boundary is NV2A register traffic, so titles built with different graphics libraries see the same device. There is no guest D3D8 library identification pass, host x86 execution mode, MCPX ROM, flash BIOS, or disk image prerequisite.
 
-**Implementation boundary.** The controller monitor, a synthetic color-band probe and [Dusk](../homebrew/dusk/README.md) run today. Dusk is a separately compiled Rust guest linked with NXDK import definitions and packaged with CXBE. It exercises the M2 boot, display, worker, file and save paths without the NXDK runtime. Descriptions marked **Planned** are contracts for subsequent work. General homebrew and commercial compatibility remain unverified. See the [acceptance criteria](#11-milestones-and-exit-criteria).
+**Implementation boundary.** The controller monitor, a synthetic color-band probe and [Dusk](../homebrew/dusk/README.md) run today. Dusk is a separately compiled Rust guest with a standalone Rust XBE writer. An independent NXDK packaging path verifies the same imports, output frames and saves. It exercises the M2 boot, display, worker, file and save paths without the NXDK runtime. Descriptions marked **Planned** are contracts for subsequent work. General homebrew and commercial compatibility remain unverified. See the [acceptance criteria](#11-milestones-and-exit-criteria).
 
 1. [Workspace and ownership](#1-workspace-and-ownership)
 2. [Host boundary](#2-host-boundary)
@@ -39,7 +39,7 @@ crates/
   vektor-cli/       src/main.rs
 ```
 
-Every crate has its own `Cargo.toml`. All dependencies are workspace paths. The emulator needs Rust's standard library and the platform toolchain. The separate Dusk fixture build uses the external CXBE packaging tool.
+Every crate has its own `Cargo.toml`. All dependencies are workspace paths. The emulator needs Rust's standard library and the platform toolchain. Dusk uses Rust’s bundled LLD to link a 32-bit guest. Only the optional comparison uses the external NXDK CXBE packager.
 
 | Crate | Direct Vektor dependencies | Owns |
 |---|---|---|
@@ -319,7 +319,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 
 ## 12. Verification and debugging
 
-The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, checks formatting and Clippy, exercises the synthetic guest in release mode and defines separate iOS and Android library jobs. A separate Linux job builds Dusk twice with pinned NXDK tooling and Rust 1.85.0, compares the generated discs and runs the dedicated 180-frame integration test. The [CLI](../crates/vektor-cli/src/main.rs) returns failure for invalid content, guest faults or an unexpected frame fingerprint.
+The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, checks formatting and Clippy, exercises the synthetic guest in release mode and defines separate iOS and Android library jobs. A separate Linux job builds Dusk twice with Rust 1.85.0, compares the generated discs and runs a dedicated 180-frame integration test. A second package built with pinned NXDK tooling passes through the same checks. The [CLI](../crates/vektor-cli/src/main.rs) returns failure for invalid content, guest faults or an unexpected frame fingerprint.
 
 **Current regression gates**
 
@@ -350,7 +350,7 @@ For deterministic debugging, `--trace-kernel` currently emits the last 256 kerne
 
 Clean-room work uses public format descriptions, hardware observations and ABI specifications. Keep vendor source, SDK code, emulator implementations, retail binaries, ROMs, keys and proprietary test assets out of the tree.
 
-- [XboxDevWiki XBE format](https://xboxdevwiki.net/Xbe), [XDVDFS](https://xboxdevwiki.net/XDVDFS), [kernel ordinals](https://xboxdevwiki.net/Kernel), [NV2A](https://xboxdevwiki.net/NV2A).
+- [PE/COFF format](https://learn.microsoft.com/windows/win32/debug/pe-format), [XboxDevWiki XBE format](https://xboxdevwiki.net/Xbe), [XDVDFS](https://xboxdevwiki.net/XDVDFS), [kernel ordinals](https://xboxdevwiki.net/Kernel), [NV2A](https://xboxdevwiki.net/NV2A).
 - [Libretro API header](https://github.com/libretro/libretro-common/blob/master/include/libretro.h) and [Vulkan integration interface](https://github.com/libretro/RetroArch/blob/master/libretro-common/include/libretro_vulkan.h).
 - [Xbox ADPCM block format](https://xboxdevwiki.net/Xbox_ADPCM) and [IMA ADPCM step tables](https://wiki.multimedia.cx/index.php/IMA_ADPCM).
 - [Intel architecture manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), [SingleStepTests](https://github.com/SingleStepTests), [NXDK](https://github.com/XboxDev/nxdk).
