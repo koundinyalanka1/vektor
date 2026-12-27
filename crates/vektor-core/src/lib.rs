@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 mod monitor;
 pub mod probe;
-use std::{io, path::Path};
+use std::{collections::VecDeque, io, path::Path};
 use vektor_apu::Mixer;
 use vektor_common::*;
 use vektor_cpu::{BlockCache, Exit, X86Cpu};
 use vektor_kernel::{Effect, KernelState};
-use vektor_loader::Xbe;
+use vektor_loader::{Media, Xbe};
 use vektor_mem::{CpuBus, Device, Mmio, PAGE, RW, XboxMemory};
 use vektor_nv2a::Nv2aState;
 
@@ -44,7 +44,19 @@ impl Mmio for Devices {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelCall {
+    pub frame: u64,
+    pub cycles: u64,
+    pub thread: u32,
+    pub ordinal: u16,
+    pub name: &'static str,
+    pub result: Result<Effect, Fault>,
+    /// None for failed, non-returning or blocked calls.
+    pub eax: Option<u32>,
+}
 pub struct XboxCore {
+    trace: Option<VecDeque<KernelCall>>,
     memory: XboxMemory,
     devices: Devices,
     cache: BlockCache,
@@ -59,13 +71,32 @@ pub struct XboxCore {
 }
 impl XboxCore {
     pub fn load(path: Option<&Path>, size: RamSize) -> io::Result<Self> {
-        let data = path.map(vektor_loader::open).transpose()?;
-        Self::boot(data.as_deref(), size)
+        Self::load_with_saves(path, size, None)
+    }
+    pub fn load_with_saves(
+        path: Option<&Path>,
+        size: RamSize,
+        save: Option<&Path>,
+    ) -> io::Result<Self> {
+        if let Some(path) = path {
+            let (data, media) = Media::load(path)?;
+            Self::from_image(Some(&data), size, Some(media), save)
+        } else {
+            Self::boot(None, size)
+        }
     }
     pub fn boot(data: Option<&[u8]>, size: RamSize) -> io::Result<Self> {
+        Self::from_image(data, size, None, None)
+    }
+    fn from_image(
+        data: Option<&[u8]>,
+        size: RamSize,
+        media: Option<Media>,
+        save: Option<&Path>,
+    ) -> io::Result<Self> {
         let mut memory = XboxMemory::new(size);
         let limit = size.bytes() as u32;
-        let (state, cpu, slots, free, ceiling) = if let Some(bytes) = data {
+        let (state, cpu, slots, free, ceiling, tls, title) = if let Some(bytes) = data {
             let image = Xbe::parse(bytes)?;
             let stack_bytes = image
                 .stack
@@ -91,17 +122,36 @@ impl XboxCore {
                 slots,
                 end,
                 bottom - PAGE as u32,
+                image.tls,
+                image
+                    .certificate
+                    .map(|c| c.title_id)
+                    .filter(|&id| id != 0)
+                    .unwrap_or_else(|| {
+                        bytes.iter().fold(0x811c9dc5u32, |a, &v| {
+                            (a ^ u32::from(v)).wrapping_mul(0x01000193)
+                        })
+                    }),
             )
         } else {
-            (State::Monitor, X86Cpu::default(), vec![], 0, limit)
+            (State::Monitor, X86Cpu::default(), vec![], 0, limit, None, 0)
         };
+        let last_eip = cpu.eip;
+        let mut kernel = KernelState::boot(cpu, free, ceiling);
+        if state == State::Running {
+            kernel
+                .prepare_main(&mut memory, tls.as_ref(), ceiling + PAGE as u32, limit)
+                .map_err(io::Error::other)?;
+            kernel.mount(media, save.map(Path::to_path_buf), title);
+        }
         Ok(Self {
+            trace: None,
             state,
             memory,
             devices: Devices::default(),
             cache: BlockCache::new(slots),
-            last_eip: cpu.eip,
-            kernel: KernelState::boot(cpu, free, ceiling),
+            last_eip,
+            kernel,
             cpu_clock: Clock::default(),
             gpu_clock: Clock::default(),
             video: vec![0; WIDTH * HEIGHT],
@@ -133,6 +183,15 @@ impl XboxCore {
     }
     pub fn decodes(&self) -> u64 {
         self.cache.decodes
+    }
+    pub fn chains(&self) -> u64 {
+        self.cache.chains
+    }
+    pub fn enable_kernel_trace(&mut self) {
+        self.trace = Some(VecDeque::with_capacity(256))
+    }
+    pub fn take_kernel_trace(&mut self) -> impl Iterator<Item = KernelCall> + '_ {
+        self.trace.iter_mut().flat_map(|q| q.drain(..))
     }
     pub fn video(&self) -> &[u32] {
         &self.video
@@ -210,7 +269,25 @@ impl XboxCore {
                 // Also charge aliases reached via jump/ret so a loop of traps is bounded.
                 self.kernel
                     .advance(&mut self.memory, HLE_CYCLES.min(end - self.kernel.cycles))?;
-                match self.kernel.dispatch(n, &mut t, &self.memory)? {
+                let result = self.kernel.dispatch(n, &mut t, &mut self.memory);
+                if let Some(history) = &mut self.trace {
+                    if history.len() == 256 {
+                        history.pop_front();
+                    }
+                    let returning =
+                        !matches!(result, Err(_) | Ok(Effect::Terminate | Effect::Halt))
+                            && t.wait.is_none();
+                    history.push_back(KernelCall {
+                        frame: self.frame,
+                        cycles: self.kernel.cycles,
+                        thread: t.id,
+                        ordinal: n,
+                        name: vektor_kernel::EXPORTS[n as usize].map_or("Unknown", |e| e.name),
+                        result,
+                        eax: returning.then_some(t.cpu.gpr[vektor_cpu::EAX]),
+                    });
+                }
+                match result? {
                     Effect::Continue | Effect::Yield => (),
                     Effect::SleepUntil(deadline) => t.wake = deadline,
                     Effect::Display {
@@ -218,6 +295,13 @@ impl XboxCore {
                         pitch,
                         physical,
                     } => self.devices.gpu.configure(format, pitch, physical)?,
+                    Effect::Terminate => {
+                        if !self.kernel.has_threads() {
+                            self.state = State::Halted;
+                            break;
+                        }
+                        continue;
+                    }
                     Effect::Halt => {
                         self.state = State::Halted;
                         break;

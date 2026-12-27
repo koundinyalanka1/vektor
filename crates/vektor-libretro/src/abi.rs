@@ -13,6 +13,7 @@ pub const GET_VARIABLE: u32 = 15;
 pub const SET_VARIABLES: u32 = 16;
 pub const GET_VARIABLE_UPDATE: u32 = 17;
 pub const SET_SUPPORT_NO_GAME: u32 = 18;
+pub const GET_SAVE_DIRECTORY: u32 = 31;
 pub const GET_LOG_INTERFACE: u32 = 27;
 pub const SET_MEMORY_MAPS: u32 = 36 | 0x10000;
 pub const SET_GEOMETRY: u32 = 37;

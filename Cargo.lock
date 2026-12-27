@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "vektor-common",
  "vektor-cpu",
+ "vektor-loader",
  "vektor-mem",
 ]
 

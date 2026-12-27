@@ -17,6 +17,7 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     kind: Kind,
+    sign: u32,
     a: u32,
     b: u32,
     r: u32,
@@ -35,14 +36,28 @@ impl Default for LazyFlags {
     }
 }
 impl LazyFlags {
-    pub(crate) fn record(&mut self, kind: Kind, a: u32, b: u32, r: u32) {
+    pub(crate) fn record(&mut self, kind: Kind, a: u32, b: u32, r: u32, width: super::Width) {
+        let sign = 1 << (width.bits() - 1);
         if matches!(kind, Kind::Inc | Kind::Dec) {
             self.materialize();
         }
-        self.pending = Some(Pending { kind, a, b, r });
+        self.pending = Some(Pending {
+            kind,
+            a,
+            b,
+            r,
+            sign,
+        });
     }
     pub fn materialize(&mut self) -> u32 {
-        if let Some(Pending { kind, a, b, r }) = self.pending.take() {
+        if let Some(Pending {
+            kind,
+            a,
+            b,
+            r,
+            sign,
+        }) = self.pending.take()
+        {
             let mut f = self.bits & !MASK;
             if r == 0 {
                 f |= ZF
@@ -50,7 +65,7 @@ impl LazyFlags {
             if (r as u8).count_ones() % 2 == 0 {
                 f |= PF
             }
-            if (r as i32) < 0 {
+            if r & sign != 0 {
                 f |= SF
             }
             if !matches!(kind, Kind::Logic) {
@@ -59,7 +74,7 @@ impl LazyFlags {
                     Kind::Sub | Kind::Dec => (a ^ b) & (a ^ r),
                     _ => !(a ^ b) & (a ^ r),
                 };
-                if overflow >> 31 != 0 {
+                if overflow & sign != 0 {
                     f |= OF
                 }
                 f |= match kind {
@@ -71,6 +86,15 @@ impl LazyFlags {
             self.bits = f;
         }
         self.bits
+    }
+    pub(crate) fn carry_overflow(&mut self, cf: bool, of: bool) {
+        self.bits = (self.materialize() & !(CF | OF)) | u32::from(cf) | (u32::from(of) << 11);
+    }
+    pub(crate) fn direction(&self) -> bool {
+        self.bits & 0x400 != 0
+    }
+    pub(crate) fn set_direction(&mut self, neg: bool) {
+        self.bits = (self.bits & !0x400) | (u32::from(neg) << 10)
     }
     pub fn condition(&mut self, cc: u8) -> bool {
         let f = self.materialize();
@@ -94,13 +118,43 @@ mod tests {
     #[test]
     fn overflow_parity_and_preserved_carry() {
         let mut f = LazyFlags::default();
-        f.record(Kind::Sub, 0, 1, u32::MAX);
-        f.record(Kind::Inc, 0x7fffffff, 1, 0x80000000);
+        f.record(Kind::Sub, 0, 1, u32::MAX, crate::Width::Dword);
+        f.record(Kind::Inc, 0x7fffffff, 1, 0x80000000, crate::Width::Dword);
         assert_eq!(f.materialize() & MASK, CF | OF | SF | PF | AF);
         assert!(!f.condition(12));
-        f.record(Kind::Add, u32::MAX, 1, 0);
+        f.record(Kind::Add, u32::MAX, 1, 0, crate::Width::Dword);
         assert!(f.condition(4) && f.condition(2));
-        f.record(Kind::Logic, 1, 1, 1);
+        f.record(Kind::Logic, 1, 1, 1, crate::Width::Dword);
         assert_eq!(f.materialize() & MASK, 0);
+    }
+
+    #[test]
+    fn all_byte_add_sub_pairs() {
+        let mut flags = LazyFlags::default();
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                for (kind, r, cf, of) in [
+                    (
+                        Kind::Add,
+                        a.wrapping_add(b),
+                        a.overflowing_add(b).1,
+                        (a as i8).overflowing_add(b as i8).1,
+                    ),
+                    (
+                        Kind::Sub,
+                        a.wrapping_sub(b),
+                        a.overflowing_sub(b).1,
+                        (a as i8).overflowing_sub(b as i8).1,
+                    ),
+                ] {
+                    flags.record(kind, a as u32, b as u32, r as u32, crate::Width::Byte);
+                    let f = flags.materialize();
+                    assert_eq!(
+                        (f & CF != 0, f & OF != 0, f & SF != 0, f & ZF != 0),
+                        (cf, of, r >= 128, r == 0)
+                    );
+                }
+            }
+        }
     }
 }

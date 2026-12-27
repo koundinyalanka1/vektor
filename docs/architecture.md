@@ -4,7 +4,7 @@
 
 Vektor boots a title at its XBE entry point. Native Rust services supply the kernel ABI. The guest CPU always interprets data. The graphics boundary is NV2A register traffic, so titles built with different graphics libraries see the same device. There is no guest D3D8 library identification pass, host x86 execution mode, MCPX ROM, flash BIOS, or disk image prerequisite.
 
-**Implementation boundary.** The current workspace runs a synthetic Xbox executable from memory, a loose file, a directory, or XDVDFS all the way to software scanout. It also runs a no-content monitor. The M0 path and a subset of M1–M3 work today. Descriptions marked **Planned** are contracts for subsequent development. No general homebrew or commercial compatibility is claimed. See the [acceptance criteria](#11-milestones-and-exit-criteria).
+**Implementation boundary.** The controller monitor, a synthetic color-band probe and [Dusk](../homebrew/dusk/README.md) run today. Dusk is a separately compiled Rust guest linked with NXDK import definitions and packaged with CXBE. It exercises the M2 boot, display, worker, file and save paths without the NXDK runtime. Descriptions marked **Planned** are contracts for subsequent work. General homebrew and commercial compatibility remain unverified. See the [acceptance criteria](#11-milestones-and-exit-criteria).
 
 1. [Workspace and ownership](#1-workspace-and-ownership)
 2. [Host boundary](#2-host-boundary)
@@ -24,29 +24,30 @@ Vektor boots a title at its XBE entry point. Native Rust services supply the ker
 ```text
 Cargo.toml   Cargo.lock   LICENSE   README.md   vektor_libretro.info
 .github/workflows/ci.yml
-docs/architecture.md   docs/monitor.png
+docs/{architecture.md,monitor.png,dusk.png}
+homebrew/dusk/       README.md   {art,main,package}.rs
 crates/
   vektor-common/    src/lib.rs
   vektor-mem/       src/lib.rs
   vektor-cpu/       src/{lib,decode,flags}.rs
-  vektor-loader/    src/lib.rs
-  vektor-kernel/    src/lib.rs
+  vektor-loader/    src/{lib,media}.rs
+  vektor-kernel/    src/{lib,memory,storage,threads}.rs
   vektor-nv2a/      src/lib.rs
   vektor-apu/       src/lib.rs
-  vektor-core/      src/{lib,monitor,probe}.rs   tests/boot.rs
+  vektor-core/      src/{lib,monitor,probe}.rs   tests/{boot,dusk}.rs
   vektor-libretro/  src/{lib,abi}.rs
   vektor-cli/       src/main.rs
 ```
 
-Every crate has its own `Cargo.toml`. All dependencies are workspace paths. Only Rust's standard library and the platform toolchain are needed for the current code.
+Every crate has its own `Cargo.toml`. All dependencies are workspace paths. The emulator needs Rust's standard library and the platform toolchain. The separate Dusk fixture build uses the external CXBE packaging tool.
 
 | Crate | Direct Vektor dependencies | Owns |
 |---|---|---|
 | common | none | Bus contract, faults, clocks, RAM size, pad reports |
 | mem | common | Physical arena, translations, dirty stamps, MMIO routing |
 | cpu | common | Architectural context, decoder, lazy flags and reusable code cache |
-| loader | common, mem | Checked image views and installation, read-only disc extraction |
-| kernel | common, cpu, mem | Export signatures, scheduler, allocation and system time |
+| loader | common, mem | Checked image views and installation, bounded asset reads from disc and loose files |
+| kernel | common, cpu, mem, loader | Export signatures, scheduler, allocation and system time |
 | nv2a | common, mem | PCRTC, PFIFO parser, draws, scanout and backend contract |
 | apu | common | Voice state and mixer |
 | core | all seven above | Machine lifecycle, time ordering and device adapters |
@@ -68,12 +69,12 @@ The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API 
 - Reset reloads the path, preserves the arena address and drops all derived state. Unload drops the session. Serialization returns size zero and failure until M5. Unsupported special loading and cheats have no effect.
 - Callbacks must obey the public ABI, including valid pointers and no concurrent modification of RAM. `try_lock` rejects recursive machine entry. `catch_unwind` fences mutable entry points. Constant-return and simple C-struct writes have no fallible Rust operations. Host aborts and invalid caller pointers cannot be recovered by a panic fence.
 
-**Safety and W^X.** Every crate outside Libretro forbids unsafe Rust. Only the adapter dereferences foreign pointers or invokes callbacks. There are no runtime code pages, executable heap allocations, mapping permission changes, guest function pointer casts, or native instruction emitters. Host GPU shader modules are submitted as data through the graphics API. Future raw host graphics calls belong to the Libretro boundary. Any future unsafe arena access or interpreter dispatch needs a documented invariant, a checked reference implementation, differential tests and profiling evidence. Safe offsets and enum dispatch remain the baseline.
+**Safety and W^X.** Every workspace crate outside Libretro forbids unsafe Rust. Only the adapter dereferences foreign pointers or invokes callbacks. There are no runtime code pages, executable heap allocations, mapping permission changes, guest function pointer casts, or native instruction emitters. Host GPU shader modules are submitted as data through the graphics API. Future raw host graphics calls belong to the Libretro boundary. Any future unsafe arena access or interpreter dispatch needs a documented invariant, a checked reference implementation, differential tests and profiling evidence. Safe offsets and enum dispatch remain the baseline.
 
 | Variable | Values | Effect and activation |
 |---|---|---|
 | `vektor_ram` | 64, 128 | Live option, requires reload. Resize arena, descriptor and page inventory together. |
-| `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. M2 reads the AV mode. |
+| `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. Reading the AV aspect flag remains planned. |
 | `vektor_fast_fpu` | disabled, enabled | Planned M3. Choose software extended precision or host f64 at boot, record in replays. |
 | `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
 | `vektor_shader_cache` | enabled, disabled | Planned M4–M5. Enable persistent shader and pipeline storage independently of in-memory reuse. |
@@ -89,6 +90,8 @@ The [actual memory type](../crates/vektor-mem/src/lib.rs) contains a fixed `Box<
 pub trait Bus {
     fn fetch8(&self, va: u32) -> GuestResult<u8>;
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
+    fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()>;
+    fn write_bytes(&mut self, va: u32, data: &[u8]) -> GuestResult<()>;
     fn read32(&mut self, va: u32) -> GuestResult<u32>;
     fn write32(&mut self, va: u32, value: u32) -> GuestResult<()>;
 }
@@ -104,61 +107,65 @@ pub trait Bus {
 
 A crossing write validates both fragments before changing RAM. CPU stores, loader copies, kernel data writes and future DMA writes go through the same physical write path. The block stamp is `(mapping epoch, physical page, generation)`. An alias store invalidates code fetched through the original VA. A changed mapping invalidates translations even when physical bytes are identical. Future DMA must validate the entire transfer and split by page. Readback of host-rendered data also bumps the affected generations. Frontend RAM inspection is read-only under the descriptor contract.
 
-**Planned.** Separate virtual reservations from committed pages. Track frame reference counts, protection, cache policy, pin count and owner per physical frame. Implement reserve, commit, decommit, release and protect as checked transactions. Maintain coalescing free extents for contiguous allocations. Search for aligned runs in the inclusive physical low/high bounds, pin them, expose kernel aliases and translate `MmGetPhysicalAddress` through the same map. Reclaim only after in-flight GPU/audio references retire. For dynamic sections merge permissions at shared page boundaries and recompute them on unload. Devices use physical addresses, never low-VA identity assumptions. Route privileged segment and paging state through a translation epoch on transitions.
+[The memory manager](../crates/vektor-kernel/src/memory.rs) maintains coalescing free extents and distinguishes internal allocations, contiguous physical runs and virtual reservations. Reserve holds a physical identity range, commit zeroes newly accessible pages, decommit revokes user access and release returns the run. Protect changes guest permissions and the translation epoch. Thread termination reclaims private context and stack regions independently of handle lifetime. Contiguous callers can request an alignment and inclusive physical bounds.
+
+**Planned.** Generalize beyond identity-backed reservations and track frame references, cache policy and active DMA pins. Reclaim only after outstanding GPU/audio work retires. For dynamic section loads merge permissions at shared page boundaries and recompute them on unload.
 
 ## 4. Boot and storage
 
 1. [Open the content](../crates/vektor-loader/src/lib.rs) as a regular XBE, a loose directory with a case-insensitive `default.xbe`, or a seekable disc. Limit the executable to 128 MiB. Probe an extracted partition at byte zero and an original Xbox game partition at `0x1830_0000`. Read sector 32 in 2,048-byte units. Check both `MICROSOFT*XBOX*MEDIA` markers at offsets 0 and `0x7EC`.
 2. Validate root table sector and byte length at `+0x14/+0x18`. Walk directory nodes iteratively with a visited set and a 256 KiB root cap. Left/right offsets are 16-bit DWORD indices relative to the table. File sector and length are 32-bit fields at `+4/+8`. Attributes and name length occupy bytes 12 and 13. Read only a validated file extent. A generic ISO9660 image is outside this format.
-3. Check `XBEH`, image base, header span, image span and the array of 56-byte section descriptors. Use checked VA-to-header subtraction for `0x118` certificate and `0x120` section pointers. Decode the title ID and up to 40 UTF-16 title characters. Bound the TLS directory at `0x12C` to 24 initialized bytes. Capture template, index, callback address, zero fill and alignment. TLS thread creation is planned for M2.
+3. Check `XBEH`, image base, header span, image span and the array of 56-byte section descriptors. Use checked VA-to-header subtraction for `0x118` certificate and `0x120` section pointers. Decode the title ID and up to 40 UTF-16 title characters. Bound the TLS directory at `0x12C` to 24 initialized bytes. Capture template, index, callback address, zero fill and alignment. Thread setup copies the template into private RAM. Nonempty callback lists currently fail loading.
 4. Pair the encoded entry at `0x128` with the import-table field at `0x158`. Retail XOR masks are `A8FC57AB / 5B6D40B6`. Debug masks are `94859D4B / EFB1F152`. Accept an executable entry and an aligned in-section thunk table or decoded zero. Validate each raw and virtual extent, sort sections, reject overlaps and zero-fill tails by installing into fresh RAM. The initial loader eagerly maps sections. Certificate parsing makes no signature authenticity claim.
 5. Bound the zero-terminated import walk to its section and 4,096 slots. Resolve high-bit ordinal tokens, reserve the stack from the top of RAM, leave a guard page and publish the initial thread. There is no execution of guest kernel bytes. Failure discards the new machine.
-6. **Planned M2.** Build a process and per-thread KPCR/TLS view, populate FS-relative thread structures, copy TLS templates with requested alignment, write the index and enter initialization callbacks in guest context. Keep dynamic section references with `XeLoadSection` and `XeUnloadSection`. Verify thread startup and return conventions against small independent guests.
+6. Create the initial thread, its FS-relative control records and the TLS template. Populate a separate stack, control records and private TLS for each worker. CPU dispatch uses the current thread's FS base, including in cached blocks. TLS callbacks, complete thread metadata, and `XeLoadSection` and `XeUnloadSection` remain planned.
 
-### Virtual storage contract, planned M2
+### Virtual storage
 
-Obtain `GET_SAVE_DIRECTORY` and `GET_SYSTEM_DIRECTORY` at load. Copy the returned paths immediately. The CLI takes explicit equivalent roots. Use the numeric certificate title ID as eight uppercase hex digits. For anonymous homebrew, derive a stable content-specific ID. Never use the display title as a host path.
+Libretro copies `GET_SAVE_DIRECTORY` at load. The CLI uses `--save-dir`. An absent root selects volatile writable storage for this session. Use the eight-digit hexadecimal title ID, with a content-derived fallback for missing or zero IDs. System-directory settings remain planned.
 
 | Guest mount | Backing and lifetime |
 |---|---|
 | `D:`, `\Device\CdRom0` | Read-only XDVDFS view or loose-content root. Maintain an open disc handle for later reads. |
 | `T:` | `<save>/vektor/TDATA/<id>/`, persistent title data |
 | `U:` | `<save>/vektor/UDATA/<id>/`, persistent user saves |
-| `X:`, `Y:`, `Z:` | `<save>/vektor/cache/<volume>/`, bounded scratch with deterministic eviction |
-| Machine settings | `<system>/vektor/` for optional configuration, with writable overrides in `<save>/vektor/` |
+| `X:`, `Y:`, `Z:` | `<save>/vektor/<volume>/<id>/`, title-scoped scratch. Automatic eviction is pending. |
+| Machine settings (planned) | `<system>/vektor/` for optional configuration, with writable overrides in `<save>/vektor/` |
 
-Resolve ANSI counted strings and object-directory handles first. Normalize separators, fold ASCII case, reject NULs, parent traversal, host prefixes, symlinks, reparse points and ambiguous case collisions. Constrain final opens to the mount root, including rename targets. Missing write roots produce a guest I/O error. Do not fall back to the process working directory. Use atomic replacement for settings. Model guest file offsets, access, sharing and completion independently of host file handles.
+[Synchronous storage](../crates/vektor-kernel/src/storage.rs) resolves counted ANSI strings, normalizes separators and folds ASCII case. Components reject NULs, traversal, alternate streams and reserved device names. Loose-content lookup rejects symlinks, reparse points and ambiguous case matches. Save writes stage a sibling file before rename. Use a trusted, dedicated mount without concurrent host-side path changes. These standard-library path checks do not provide OS-enforced containment against a racing local writer.
+
+Each handle has independent access, share flags and cursor. Calls preflight guest buffers, return NTSTATUS and fill IO_STATUS_BLOCK. The implementation caps individual transfers and save files at 8 MiB, cached writable data at 32 MiB and cached names at 1,024 per session. Relative root handles, asynchronous completions, directory enumeration, general renames and non-ASCII filenames remain open.
 
 ## 5. Interpreter
 
 [CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs)
 
-The runnable implementation is a protected-mode, flat-address integer subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 32-bit MOV, LEA, stack operations, arithmetic, XOR, CMP, TEST, INC/DEC, NOP, CALL, RET, JMP and short/near conditional branches. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
+The runnable implementation is a protected-mode, flat-address integer subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 8/16/32-bit MOV, MOVSX, MOVZX, LEA, stack operations, integer arithmetic, logic, shifts, IMUL, conditional moves, SETcc, branches and string copies/fills. REP MOVS/STOS retire one element per budget unit so they can be interrupted and resumed. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
 
 ```rust
 // Abbreviated private layouts. The linked modules are the compiled contracts.
-struct X86Cpu { eip: u32, gpr: [u32; 8], flags: LazyFlags }
+struct X86Cpu { eip: u32, fs_base: u32, gpr: [u32; 8], flags: LazyFlags }
 struct LazyFlags { bits: u32, pending: Option<Pending> }
-struct Pending { kind: Kind, a: u32, b: u32, r: u32 }
-struct Address { base: u8, index: u8, shift: u8, disp: u32 }
-struct MicroOp { op: Op, dst: Source, src: Source, next: u32 }
+struct Pending { kind: Kind, sign: u32, a: u32, b: u32, r: u32 }
+struct Address { fs: bool, base: u8, index: u8, shift: u8, disp: u32 }
+struct MicroOp { op: Op, width: Width, dst: Source, src: Source, next: u32 }
 struct DecodedBlock {
-    start: u32, last: u32, stamps: [CodeStamp; 2], ops: Box<[MicroOp]>,
+    epoch: u64, successors: [Option<Link>; 2], start: u32, last: u32, stamps: [CodeStamp; 2], ops: Box<[MicroOp]>,
 }
 struct BlockCache {
     blocks: Vec<Option<DecodedBlock>>, imports: Vec<(u32, u16)>, decodes: u64,
 }
 ```
 
-**Decode once.** A 2,048-slot direct-mapped cache compares full EIP and page stamps on every lookup. Each block holds up to 32 fixed-size micro-ops. Decode ModR/M and SIB into base, index, shift and sign-extended displacement. Register 8 denotes absent. LEA computes a wrapping 32-bit address without a read. Terminate on control flow, potential stores including pushes, or the first instruction that ends on another page. Stamp both ends of a crossing instruction. Speculative failure after a valid prefix of instructions ends the block. Report the failure only when execution reaches it.
+**Decode once.** A 2,048-slot two-way set-associative cache compares full EIP and page stamps on every lookup. Each block holds up to 32 fixed-size micro-ops. Decode ModR/M and SIB into base, index, shift and sign-extended displacement. Register 8 denotes absent. LEA computes a wrapping 32-bit address without a read. Terminate on control flow, potential stores including pushes, or the first instruction that ends on another page. Stamp both ends of a crossing instruction. Speculative failure after a valid prefix of instructions ends the block. Report the failure only when execution reaches it.
 
 **Execute.** `X86Cpu::run(bus, cache, budget)` returns retired instructions and `Exit::Budget` or `Exit::Kernel(n)`. The hot loop first checks the reserved kernel control range, obtains a valid block, executes its slice using a Rust enum match and checks the exact budget after each retirement. Instructions commit EIP after successful effects. A store always returns through cache validation before the next instruction. The caller releases the bus borrow, accounts time and dispatches any guest call. No host-stack recursion is used for guest calls or block transitions.
 
-**Flags.** Record the last operation, both inputs and the 32-bit result. Materialize CF, PF, AF, ZF, SF and OF at a reader such as Jcc. Compute parity on the low byte, use unsigned carry/borrow for CF and sign-bit tests for OF. INC/DEC preserve CF. Expand the pending record with operand width and a write mask before supporting partial flag writers, shifts and ADC/SBB. PUSHF, LAHF, exception entry and debugger reads must see fully materialized bits. Ignore architecturally undefined bits in conformance masks.
+**Flags.** Record the last operation, both inputs and the width-masked result. Materialize CF, PF, AF, ZF, SF and OF at a reader such as Jcc. Compute parity on the low byte, use unsigned carry/borrow for CF and sign-bit tests for OF. INC/DEC preserve CF. Shifts handle carry separately. Add a write mask for ADC/SBB and additional partial flag writers. PUSHF, LAHF, exception entry and debugger reads must see fully materialized bits. Ignore architecturally undefined bits in conformance masks.
 
 **Linking.** A `CALL [disp32]` at a linked import receives `Op::Import(n)` at decode. Read the current slot, push the guest return address and trap if the value is unchanged. A patched target executes normally. Indirect calls and tail jumps also trap on EIP in `0x8000_0001..=0x8000_0176`. A data slot contains an address, never an HLE code token.
 
-**Planned M3.** Store two successor handles per hot block, each with cache slot, slot epoch, expected EIP and code stamps. Revalidate all fields before following a handle. On eviction, mode switch, page remapping or dirty code, fall through to normal lookup. Store no references into a movable cache. Any store optimization that continues inside a block must test overlap with both code pages immediately. Always check the event deadline on a chained back edge.
+**Guarded chaining.** Each decoded block can remember two successor links. Each carries the expected EIP, slot and insertion epoch. A cached link is followed only if the target still has the right epoch, EIP, mapping and code generations. Misses and evictions take the ordinary two-way lookup. No guest value becomes a host pointer. Each element still checks the retirement budget.
 
 ### Completing the Pentium III
 
@@ -173,7 +180,7 @@ Use scalar integer and floating-point reference paths first. Validate rounding a
 
 ## 6. Kernel
 
-The [kernel crate](../crates/vektor-kernel/src/lib.rs) implements `KernelState { scheduler, cycles, free, limit }` and `ThreadScheduler { queue: VecDeque<Thread> }`. Each runnable record carries ID, priority, IRQL, CPU and an absolute wake cycle. Boot starts one thread. The scheduler scans for the highest ready priority and preserves FIFO order among ties. A relative delay converts negative 100 ns units to cycles with upward rounding. Idle time advances to the next wake or frame edge.
+The [kernel crate](../crates/vektor-kernel/src/lib.rs) implements `KernelState { scheduler, cycles, memory, storage, objects }` and `ThreadScheduler { queue: VecDeque<Thread> }`. Each runnable record carries ID, priority, IRQL, CPU, suspension state, optional wait handle and an absolute wake cycle. Boot starts one thread. The scheduler scans for the highest ready priority and preserves FIFO order among ties. A relative delay converts negative 100 ns units to cycles with upward rounding. Idle time advances to the next wake or frame edge.
 
 The `exports!` macro builds a constant ordinal-indexed array of optional signatures sized `0x177`, including reserved slot zero. The range accommodates build differences around the roughly 366 known exports. The table is sparse. Unknown functions fail with their ordinal. Known unsupported data imports fail at link time.
 
@@ -191,7 +198,11 @@ exports! {
 | 49 | Stop on HalReturnToFirmware, retain the last frame. |
 | 99, 103, 238 | Relative non-alertable delay, current IRQL, yield. |
 | 126, 127, 156 | Counter and frequency at 3,375,000 Hz, millisecond tick data at kernel alias + `0x800`. |
-| 165, 166, 173 | Bounded forward-only contiguous allocator, alignment and range checks, VA-to-physical lookup. No reclamation yet. |
+| 165, 166, 171, 173, 179, 180 | Contiguous allocation/free, address lookup and allocation queries. |
+| 184, 199, 204 | Virtual reserve, commit, decommit, release and basic protection changes for user allocations. |
+| 187, 190, 202, 219, 236 | Close, create, open, synchronous read and write. |
+| 186, 189, 225, 233, 234 | Clear/create/set unnamed events and wait on one event or thread. Supports auto-reset, manual reset, polling, relative and indefinite waits. |
+| 224, 254, 255, 258 | Resume, start, start with custom context, and terminate. Optional guest system routines receive the start function and context. |
 
 **Call discipline.** Read the return address at ESP and preflight stack arguments using checked addresses. For stdcall pop the return address and argument words. For cdecl pop only the return address. For fastcall consume eligible leading DWORDs in ECX and EDX, then pop remaining stack arguments and return address. Marshal 64-bit returns in EDX:EAX. Retain the raw `u32` for NTSTATUS and interpret success by signed comparison. All live functions use stdcall. Future signatures must distinguish argument widths, fastcall eligibility, input/output buffer lengths, optional pointers, guest handles and data exports. Validate every touched page and alignment before committing state. Convert ordinary bad application pointers into the specified guest status or exception. An unimplemented service remains a visible emulator fault.
 
@@ -286,17 +297,19 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | Milestone | Scope and acceptance gate | Current evidence |
 |---|---|---|
 | M0 | Ten-crate build, both library forms, headless execution, RetroArch no-content monitor at 640×480 with input and audio callbacks. | Linux RetroArch smoke and Rust lifecycle tests pass. Device runs on other operating systems remain open. |
-| M1 | 64/128 MiB bus, XBE and XISO, ordinal linker, decoded integer blocks. Require matching loose, directory and disc boot fingerprints, precise unsupported-op errors and page invalidation. | Synthetic color-band guest passes. Dynamic section loading, broader ISA coverage and independent guest validation remain. |
-| M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Single startup thread, basic scheduler, limited services and linear scanout available. NXDK gate open. |
-| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Initial lazy flags, XID report packing and standalone PCM mixing available. |
+| M1 | 64/128 MiB bus, XBE and XISO, ordinal linker, decoded integer blocks. Require matching loose, directory and disc boot fingerprints, precise unsupported-op errors and page invalidation. | Both the probe and compiler-generated Dusk run. Dynamic section loading and broader ISA coverage remain. |
+| M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
+| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, XID report packing and standalone PCM mixing available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Packet parser, quad expansion and backend interface only. |
 | M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | Future. Gate on reproducible per-title traces, save/load replay and performance reports on actual devices. |
 
 ## 12. Verification and debugging
 
-The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, checks formatting and Clippy, exercises the synthetic guest in release mode and defines separate iOS and Android library jobs. Only original generated guest bytes are used in default checks. The [CLI](../crates/vektor-cli/src/main.rs) returns failure for invalid content, guest faults or an unexpected frame fingerprint.
+The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, checks formatting and Clippy, exercises the synthetic guest in release mode and defines separate iOS and Android library jobs. A separate Linux job builds Dusk twice with pinned NXDK tooling and Rust 1.85.0, compares the generated discs and runs the dedicated 180-frame integration test. The [CLI](../crates/vektor-cli/src/main.rs) returns failure for invalid content, guest faults or an unexpected frame fingerprint.
 
 **Current regression gates**
+
+- [Dusk](../crates/vektor-core/tests/dusk.rs) checks cross-thread reads and event handoff, save persistence, active guest state and two frame fingerprints. Loose and disc paths must match at frame 180.
 
 - Check both XOR mask pairs, malformed header pointers, truncated files, mixed-case XDVDFS lookup, a directory cycle and a bad second volume signature. Validate all eight output bands and the guest termination state in [boot tests](../crates/vektor-core/tests/boot.rs).
 - Check unaligned cross-page transactions, protected writes, kernel aliases, code spanning a page, exact fault EIP, SIB addressing, rebound imports, lazy carry, scheduler ties, delay ordering, allocation and guest stack cleanup.
@@ -317,7 +330,7 @@ The [workflow](../.github/workflows/ci.yml) builds and tests desktop targets, ch
 | Homebrew | Pin an independently built, redistributable NXDK guest and its expected hardware frame. Record source revision, build recipe, license and content digest. Run loose and XISO forms with fixed settings via `vektor PATH --frames 180 --expect-video HEX` under a host timeout. Require progress markers, nonblank pixels and matching memory/audio traces. Save logs and frame captures on failure. The synthetic probe cannot satisfy this gate. |
 | Platform | On Linux, Windows, Apple Silicon, iOS and Android ARM64, run a real frontend lifecycle, verify symbol availability, no runtime executable mappings by the core, reset and context loss, and clean unload. Cross-target checking alone provides no runtime result. |
 
-For deterministic debugging, extend the CLI with a fixed-size ring of `(cycle, thread, EIP, opcode, writes, ordinal, effect)` records and a machine-state checksum at frame boundaries. Dump the ring on first failure. Include initial clock epoch, content identity, configuration, input history and build ID. Retain frame numbers in CI and bisect against the first divergent checkpoint.
+For deterministic debugging, `--trace-kernel` currently emits the last 256 kernel calls per frame with cycle, thread, ordinal, result and EAX when available. Extend the CLI with a fixed-size ring of `(cycle, thread, EIP, opcode, writes, ordinal, effect)` records and a machine-state checksum at frame boundaries. Dump the ring on first failure. Include initial clock epoch, content identity, configuration, input history and build ID. Retain frame numbers in CI and bisect against the first divergent checkpoint.
 
 ## Public interface references
 

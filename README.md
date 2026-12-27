@@ -2,11 +2,11 @@
 
 Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro, written from scratch in Rust. It uses a decoded x86 interpreter, high-level Xbox kernel services and software framebuffer scanout. It needs no BIOS, MCPX dump or virtual hard disk.
 
-**What runs today** · The controller monitor and an original test executable that paints eight color bands. The probe takes the same path as a loaded title, including instruction decode, kernel calls, RAM writes and display scanout. Its XBE and XISO forms produce identical frames.
+**What runs today** · [Dusk](homebrew/dusk/README.md), an original Rust Xbox homebrew demo, runs as a loose XBE and an XISO. It starts a worker thread, reads a scene from disc, animates a sailboat and saves a visit counter between launches. The 640×480 controller monitor and the eight-band test guest also run.
+
+![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
 **Compatibility** · The interpreter and kernel cover a small subset. General NXDK homebrew and retail games are unsupported. Guest sound, full XID/OHCI, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
-
-![Vektor running the 640 by 480 RetroPad monitor in RetroArch](docs/monitor.png)
 
 ## Run the test guest
 
@@ -26,6 +26,14 @@ cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output targ
 
 The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
 
+### Homebrew and saves
+
+[Build Dusk](homebrew/dusk/README.md) separately to test a compiler-generated guest. The CLI option `--trace-kernel` reports calls by frame, cycle, thread and ordinal. Pass `--save-dir PATH` for persistent guest files. RetroArch supplies its save directory automatically. Without a save root, writable files last for the current session. The guest sees the directory containing a loose XBE as its read-only D drive. Use a dedicated folder with trusted content.
+
+```sh
+target/release/vektor target/dusk/dusk.xiso --frames 180 --save-dir target/saves --expect-video 99ff346aa6b1c32f
+```
+
 ## Use RetroArch
 
 ```sh
@@ -35,6 +43,8 @@ retroarch -L target/release/libvektor_libretro.so target/probe.xbe
 ```
 
 The first launch needs no content. Use **Start Core** in the RetroArch menu to open the controller monitor. For a manual installation, copy the shared library into the frontend's core directory under the conventional `vektor_libretro` name with its platform extension. Copy [vektor_libretro.info](vektor_libretro.info) into the core info directory. The core advertises a 64/128 MiB option that takes effect on content reload and live Auto/4:3/16:9 aspect selection.
+
+![Vektor running the RetroPad monitor in RetroArch](docs/monitor.png)
 
 | Host | Cargo release output |
 |---|---|

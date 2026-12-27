@@ -9,7 +9,7 @@ use vektor_common::{HEIGHT, Pad, RamSize, WIDTH};
 use vektor_core::{XboxCore, probe};
 
 const HELP: &str = "vektor [PATH | --probe] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--output frame.ppm] [--expect-video HEX]
+       [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
 vektor --make-probe PATH.xbe|PATH.xiso
 
 PATH may be an XBE, an Xbox disc image, or a directory containing default.xbe.
@@ -29,9 +29,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut path = None;
     let mut frames = 1u64;
     let mut output = None;
+    let mut save = None;
     let mut ram = RamSize::Retail;
     let mut pads = [Pad::default(); 4];
     let mut builtin = false;
+    let mut trace = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -43,6 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--trace-kernel" => trace = true,
             "--frames" => frames = value()?.parse()?,
             "--ram" => {
                 ram = match value()?.as_str() {
@@ -51,6 +54,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("RAM must be 64 or 128".into()),
                 }
             }
+            "--save-dir" => save = Some(PathBuf::from(value()?)),
             "--output" => output = Some(PathBuf::from(value()?)),
             "--buttons" => {
                 pads[0].buttons = u16::from_str_radix(value()?.trim_start_matches("0x"), 16)?
@@ -79,10 +83,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut core = if builtin {
         XboxCore::boot(Some(&probe::xbe()), ram)?
     } else {
-        XboxCore::load(path.as_deref(), ram)?
+        XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref())?
     };
+    if trace {
+        core.enable_kernel_trace()
+    }
     for _ in 0..frames {
-        if let Err(f) = core.run_frame(pads) {
+        let step = core.run_frame(pads);
+        if trace {
+            for call in core.take_kernel_trace() {
+                let value = call
+                    .eax
+                    .map_or_else(|| "--------".to_string(), |v| format!("{v:08x}"));
+                eprintln!(
+                    "frame={} cycle={} thread={} ordinal={} {} eax={} {:?}",
+                    call.frame,
+                    call.cycles,
+                    call.thread,
+                    call.ordinal,
+                    call.name,
+                    value,
+                    call.result
+                );
+            }
+        }
+        if let Err(f) = step {
             return Err(format!("frame {} EIP={:08x}: {f}", core.frames(), core.eip()).into());
         }
     }
@@ -93,12 +118,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "state={:?} frames={} cycles={} eip={:08x} decodes={} video={hash:016x}",
+        "state={:?} frames={} cycles={} eip={:08x} decodes={} chains={} video={hash:016x}",
         core.state(),
         core.frames(),
         core.cycles(),
         core.eip(),
-        core.decodes()
+        core.decodes(),
+        core.chains()
     );
     if let Some(dest) = output {
         let mut file = io::BufWriter::new(File::create_new(dest)?);

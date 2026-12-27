@@ -79,6 +79,36 @@ impl XboxMemory {
         self.mapping = self.mapping.wrapping_add(1);
         Ok(())
     }
+    /// Replace (rather than union) a dynamic identity mapping, leaving the
+    /// kernel alias unchanged. This also invalidates cached execution rights.
+    pub fn map_user_page(
+        &mut self,
+        va: u32,
+        rights: Option<Permissions>,
+        zero: bool,
+    ) -> GuestResult<()> {
+        let i = va as usize / PAGE;
+        if i == 0 || i >= self.generations.len() || va as usize % PAGE != 0 {
+            return Err(Fault::Write(va));
+        }
+        if zero {
+            self.ram[i * PAGE..(i + 1) * PAGE].fill(0);
+            self.generations[i] = self.generations[i].wrapping_add(1);
+        }
+        self.read_table[i] = if rights.is_some() { va } else { UNMAPPED };
+        self.write_table[i] = if rights.is_some_and(|p| p.write) {
+            va
+        } else {
+            UNMAPPED
+        };
+        self.exec_table[i] = if rights.is_some_and(|p| p.execute) {
+            va
+        } else {
+            UNMAPPED
+        };
+        self.mapping = self.mapping.wrapping_add(1);
+        Ok(())
+    }
     pub fn physical(&self, va: u32) -> GuestResult<u32> {
         lookup(&self.read_table, va).ok_or(Fault::Read(va))
     }
@@ -93,6 +123,49 @@ impl XboxMemory {
             for g in &mut self.generations[start / PAGE..end.div_ceil(PAGE)] {
                 *g = g.wrapping_add(1);
             }
+        }
+        Ok(())
+    }
+    /// Check every guest page before an HLE call can affect a host resource.
+    pub fn validate(&self, va: u32, len: usize, write: bool) -> GuestResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let fault = if write { Fault::Write } else { Fault::Read };
+        let last = va
+            .checked_add(u32::try_from(len - 1).map_err(|_| fault(va))?)
+            .ok_or(fault(va))?;
+        let map = if write {
+            &self.write_table
+        } else {
+            &self.read_table
+        };
+        for page in va as usize / PAGE..=last as usize / PAGE {
+            if map[page] == UNMAPPED {
+                return Err(fault(va.max((page * PAGE) as u32)));
+            }
+        }
+        Ok(())
+    }
+    pub fn copy_from_guest(&self, mut va: u32, mut out: &mut [u8]) -> GuestResult<()> {
+        self.validate(va, out.len(), false)?;
+        while !out.is_empty() {
+            let pa = self.physical(va)? as usize;
+            let n = out.len().min(PAGE - pa % PAGE);
+            out[..n].copy_from_slice(&self.ram[pa..pa + n]);
+            va = va.wrapping_add(n as u32);
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+    pub fn copy_to_guest(&mut self, mut va: u32, mut data: &[u8]) -> GuestResult<()> {
+        self.validate(va, data.len(), true)?;
+        while !data.is_empty() {
+            let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
+            let n = data.len().min(PAGE - pa as usize % PAGE);
+            self.write_phys(pa, &data[..n])?;
+            va = va.wrapping_add(n as u32);
+            data = &data[n..];
         }
         Ok(())
     }
@@ -161,6 +234,12 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
             page,
             generation: self.memory.generations[page as usize],
         })
+    }
+    fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        self.memory.copy_from_guest(va, out)
+    }
+    fn write_bytes(&mut self, va: u32, data: &[u8]) -> GuestResult<()> {
+        self.memory.copy_to_guest(va, data)
     }
     fn read32(&mut self, va: u32) -> GuestResult<u32> {
         if let Some(d) = device(va) {

@@ -1,10 +1,8 @@
 //! Bounded, little-endian XBE and XDVDFS readers. No firmware or SDK required.
 #![forbid(unsafe_code)]
-use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    path::Path,
-};
+mod media;
+pub use media::{Asset, Media, from_disc, open, regular_component, valid_component};
+use std::io;
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::{Permissions, RO, XboxMemory};
 
@@ -20,87 +18,6 @@ fn slice(data: &[u8], start: usize, n: usize) -> io::Result<&[u8]> {
 }
 fn word(data: &[u8], at: usize) -> io::Result<u32> {
     Ok(u32::from_le_bytes(slice(data, at, 4)?.try_into().unwrap()))
-}
-
-pub fn open(path: &Path) -> io::Result<Vec<u8>> {
-    if path.is_dir() {
-        let entry = std::fs::read_dir(path)?
-            .filter_map(Result::ok)
-            .find(|e| e.file_name().eq_ignore_ascii_case("default.xbe"))
-            .ok_or(invalid("missing default.xbe"))?;
-        if !entry.file_type()?.is_file() {
-            return Err(invalid("expected a regular default.xbe"));
-        }
-        return open(&entry.path());
-    }
-    let mut file = File::open(path)?;
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic)?;
-    file.rewind()?;
-    if &magic == b"XBEH" {
-        let mut data = Vec::new();
-        file.take(MAX_XBE as u64 + 1).read_to_end(&mut data)?;
-        if data.len() > MAX_XBE {
-            return Err(invalid("XBE too large"));
-        }
-        return Ok(data);
-    }
-    from_disc(&mut file)
-}
-fn extent(
-    file: &mut (impl Read + Seek),
-    base: u64,
-    sector: u32,
-    size: usize,
-) -> io::Result<Vec<u8>> {
-    let offset = base + u64::from(sector) * SECTOR;
-    if offset + size as u64 > file.seek(SeekFrom::End(0))? {
-        return Err(invalid("extent outside disc"));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut data = vec![0; size];
-    file.read_exact(&mut data)?;
-    Ok(data)
-}
-/// Only read the volume, root table and default.xbe, even on a multi-GB disc.
-pub fn from_disc(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
-    for base in [0, 0x1830_0000] {
-        let Ok(v) = extent(file, base, 32, 2048) else {
-            continue;
-        };
-        if &v[..20] != MAGIC || &v[2028..] != MAGIC {
-            continue;
-        }
-        let len = word(&v, 24)? as usize;
-        if !(14..=256 * 1024).contains(&len) {
-            return Err(invalid("bad root length"));
-        }
-        let root = extent(file, base, word(&v, 20)?, len)?;
-        let mut work = vec![0];
-        let mut seen = vec![false; len.div_ceil(4)];
-        while let Some(offset) = work.pop() {
-            let node = slice(&root, offset, 14)?;
-            if std::mem::replace(&mut seen[offset / 4], true) {
-                return Err(invalid("directory cycle"));
-            }
-            let name = slice(&root, offset + 14, node[13] as usize)?;
-            if name.eq_ignore_ascii_case(b"default.xbe") && node[12] & 0x10 == 0 {
-                let size = word(node, 8)? as usize;
-                if size > MAX_XBE {
-                    return Err(invalid("XBE too large"));
-                }
-                return extent(file, base, word(node, 4)?, size);
-            }
-            for ptr in node[..4].chunks_exact(2) {
-                let child = u16::from_le_bytes(ptr.try_into().unwrap());
-                if child != 0 {
-                    work.push(child as usize * 4)
-                }
-            }
-        }
-        return Err(invalid("disc missing default.xbe"));
-    }
-    Err(invalid("expected XBE or Xbox XDVDFS disc"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

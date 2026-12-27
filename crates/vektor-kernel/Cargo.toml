@@ -13,3 +13,4 @@ workspace = true
 vektor-common.workspace = true
 vektor-cpu.workspace = true
 vektor-mem.workspace = true
+vektor-loader.workspace = true

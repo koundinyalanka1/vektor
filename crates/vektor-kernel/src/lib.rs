@@ -1,9 +1,18 @@
 //! Native, ordinal-indexed Xbox kernel services. Device effects return to the core.
 #![forbid(unsafe_code)]
-use std::collections::VecDeque;
+mod memory;
+mod storage;
+mod threads;
+use std::{collections::VecDeque, path::PathBuf};
+use vektor_loader::Media;
+const INVALID: u32 = 0xc000000d;
+const INVALID_HANDLE: u32 = 0xc0000008;
+const ACCESS: u32 = 0xc0000005;
+const NOT_SUPPORTED: u32 = 0xc00000bb;
+const NO_MEMORY: u32 = 0xc0000017;
 use vektor_common::{CPU_HZ, Fault, GuestResult};
 use vektor_cpu::{EAX, ECX, EDX, ESP, X86Cpu};
-use vektor_mem::{KERNEL, PAGE, XboxMemory};
+use vektor_mem::{KERNEL, XboxMemory};
 
 const TICK_PA: u32 = 0x800;
 const COUNTER_HZ: u64 = 3_375_000;
@@ -19,6 +28,7 @@ pub enum Effect {
     Yield,
     SleepUntil(u64),
     Halt,
+    Terminate,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Abi {
@@ -50,7 +60,27 @@ exports! {
     127=>KeQueryPerformanceFrequency(Stdcall,0),
     165=>MmAllocateContiguousMemory(Stdcall,1),
     166=>MmAllocateContiguousMemoryEx(Stdcall,5),
+    171=>MmFreeContiguousMemory(Stdcall,1),
     173=>MmGetPhysicalAddress(Stdcall,1),
+    179=>MmQueryAddressProtect(Stdcall,1),
+    180=>MmQueryAllocationSize(Stdcall,1),
+    184=>NtAllocateVirtualMemory(Stdcall,5),
+    186=>NtClearEvent(Stdcall,1),
+    187=>NtClose(Stdcall,1),
+    189=>NtCreateEvent(Stdcall,4),
+    190=>NtCreateFile(Stdcall,9),
+    199=>NtFreeVirtualMemory(Stdcall,3),
+    202=>NtOpenFile(Stdcall,6),
+    204=>NtProtectVirtualMemory(Stdcall,4),
+    219=>NtReadFile(Stdcall,8),
+    224=>NtResumeThread(Stdcall,2),
+    225=>NtSetEvent(Stdcall,2),
+    233=>NtWaitForSingleObject(Stdcall,3),
+    234=>NtWaitForSingleObjectEx(Stdcall,4),
+    236=>NtWriteFile(Stdcall,8),
+    254=>PsCreateSystemThread(Stdcall,5),
+    255=>PsCreateSystemThreadEx(Stdcall,10),
+    258=>PsTerminateSystemThread(Stdcall,1),
     238=>NtYieldExecution(Stdcall,0),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
@@ -95,6 +125,8 @@ pub struct Thread {
     pub irql: u8,
     pub cpu: X86Cpu,
     pub wake: u64,
+    pub wait: Option<u32>,
+    pub suspended: bool,
 }
 #[derive(Default)]
 pub struct ThreadScheduler {
@@ -108,12 +140,14 @@ impl ThreadScheduler {
         let mut best = None;
         let mut priority = 0;
         for (i, t) in self.queue.iter().enumerate() {
-            if t.wake <= now && (best.is_none() || t.priority > priority) {
+            if !t.suspended && t.wake <= now && (best.is_none() || t.priority > priority) {
                 best = Some(i);
                 priority = t.priority;
             }
         }
-        self.queue.remove(best?)
+        let mut thread = self.queue.remove(best?)?;
+        thread.wait = None;
+        Some(thread)
     }
     pub fn deadline(&self, now: u64) -> Option<u64> {
         self.queue.iter().map(|t| t.wake).filter(|&t| t > now).min()
@@ -123,8 +157,9 @@ impl ThreadScheduler {
 pub struct KernelState {
     pub scheduler: ThreadScheduler,
     pub cycles: u64,
-    free: u32,
-    limit: u32,
+    storage: storage::Storage,
+    objects: threads::Objects,
+    memory: memory::MemoryManager,
 }
 impl KernelState {
     pub fn boot(cpu: X86Cpu, start: u32, limit: u32) -> Self {
@@ -135,35 +170,35 @@ impl KernelState {
             irql: 0,
             cpu,
             wake: 0,
+            wait: None,
+            suspended: false,
         });
         Self {
             scheduler,
             cycles: 0,
-            free: start,
-            limit,
+            storage: storage::Storage::default(),
+            objects: threads::Objects::default(),
+            memory: memory::MemoryManager::new(start, limit),
         }
+    }
+    pub fn mount(&mut self, media: Option<Media>, save: Option<PathBuf>, title: u32) {
+        self.storage.mount(media, save, format!("{title:08X}"))
     }
     pub fn advance(&mut self, mem: &mut XboxMemory, cycles: u64) -> GuestResult<()> {
         self.cycles += cycles;
         let ms = self.cycles / (CPU_HZ / 1000);
         mem.write_phys(TICK_PA, &(ms as u32).to_le_bytes())
     }
-    fn allocate(&mut self, n: u32, low: u32, high: u32, alignment: u32) -> Option<u32> {
-        let align = alignment.max(PAGE as u32);
-        if n == 0 || !align.is_power_of_two() {
-            return None;
+    pub fn dispatch(
+        &mut self,
+        n: u16,
+        t: &mut Thread,
+        mem: &mut XboxMemory,
+    ) -> GuestResult<Effect> {
+        if n == 258 {
+            self.terminate(t.id);
+            return Ok(Effect::Terminate);
         }
-        let start = self.free.max(low).checked_next_multiple_of(align)?;
-        let end = start
-            .checked_add(n)?
-            .checked_next_multiple_of(PAGE as u32)?;
-        if end > self.limit || end - 1 > high {
-            return None;
-        }
-        self.free = end;
-        Some(KERNEL + start)
-    }
-    pub fn dispatch(&mut self, n: u16, t: &mut Thread, mem: &XboxMemory) -> GuestResult<Effect> {
         let export = EXPORTS
             .get(n as usize)
             .copied()
@@ -172,7 +207,7 @@ impl KernelState {
         let cpu = &mut t.cpu;
         let sp = cpu.gpr[ESP];
         let ret = mem.read_word(sp)?;
-        let mut a = [0; 6];
+        let mut a = [0; 10];
         let mut stack = 4;
         for (i, arg) in a.iter_mut().take(export.words).enumerate() {
             if matches!(export.abi, Abi::Fastcall) && i < 2 {
@@ -203,19 +238,17 @@ impl KernelState {
                 0
             }
             99 => {
-                let lo = mem.read_word(a[2])? as u64;
-                let hi = mem.read_word(a[2].checked_add(4).ok_or(Fault::Read(a[2]))?)? as u64;
-                let ticks = ((hi << 32) | lo) as i64;
-                if ticks > 0 || a[1] != 0 || t.irql > 1 {
-                    return Err(Fault::Unsupported("absolute, alertable or high-IRQL delay"));
+                if a[1] != 0 || t.irql > 1 {
+                    NOT_SUPPORTED
+                } else {
+                    match self.delay(mem, a[2]) {
+                        Ok(deadline) => {
+                            effect = Effect::SleepUntil(deadline);
+                            0
+                        }
+                        Err(status) => status,
+                    }
                 }
-                let delay =
-                    (u128::from(ticks.unsigned_abs()) * CPU_HZ as u128).div_ceil(10_000_000);
-                effect = Effect::SleepUntil(
-                    self.cycles
-                        .saturating_add(delay.min(u64::MAX as u128) as u64),
-                );
-                0
             }
             103 => t.irql as u32,
             126 | 127 => {
@@ -227,20 +260,39 @@ impl KernelState {
                 cpu.gpr[EDX] = (counter >> 32) as u32;
                 counter as u32
             }
-            165 => self.allocate(a[0], 0, u32::MAX, 0).unwrap_or(0),
-            166 => {
-                if !matches!(a[4], 4 | 0x204 | 0x404) {
-                    return Err(Fault::Unsupported("contiguous memory protection"));
-                }
-                self.allocate(a[0], a[1], a[2], a[3]).unwrap_or(0)
+            165 => self.memory.contiguous(a[0], 0, u32::MAX, 0, 4),
+            166 => self.memory.contiguous(a[0], a[1], a[2], a[3], a[4]),
+            171 => {
+                self.memory.free_contiguous(a[0]);
+                0
             }
             173 => mem.physical(a[0])?,
+            179 | 180 => self.memory.query(a[0], n == 180),
+            184 | 199 | 204 => self
+                .memory
+                .virtual_call(n, &a, mem)
+                .unwrap_or_else(|status| status),
+            186 | 187 | 189 | 224 | 225 | 233 | 234 | 254 | 255 => self
+                .object_call(n, &a, mem, t)
+                .unwrap_or_else(|status| status),
+            190 | 202 | 219 | 236 => {
+                let handle = if matches!(n, 190 | 202) {
+                    self.new_handle()
+                } else {
+                    Ok(a[0])
+                };
+                match handle {
+                    Ok(h) => self.storage.call(n, &a, mem, h),
+                    Err(status) => status,
+                }
+            }
             238 => {
                 effect = Effect::Yield;
                 0
             }
             _ => return Err(Fault::Ordinal(n)),
         };
+        let cpu = &mut t.cpu;
         cpu.gpr[EAX] = value;
         cpu.gpr[ESP] = new_sp;
         cpu.eip = ret;
@@ -258,6 +310,8 @@ mod tests {
                 id,
                 priority,
                 wake,
+                wait: None,
+                suspended: false,
                 cpu: X86Cpu::default(),
                 irql: 0,
             });
@@ -278,11 +332,11 @@ mod tests {
         let mut t = k.scheduler.next(0).unwrap();
         m.write_word(sp, 0x10100).unwrap();
         m.write_word(sp + 4, 0x2000).unwrap();
-        k.dispatch(165, &mut t, &m).unwrap();
+        k.dispatch(165, &mut t, &mut m).unwrap();
         assert_eq!(
             (t.cpu.eip, t.cpu.gpr[ESP], t.cpu.gpr[EAX]),
             (0x10100, sp + 8, KERNEL + 0x19000)
         );
-        assert_eq!(k.dispatch(350, &mut t, &m), Err(Fault::Ordinal(350)));
+        assert_eq!(k.dispatch(350, &mut t, &mut m), Err(Fault::Ordinal(350)));
     }
 }

@@ -56,6 +56,8 @@ pub struct CodeStamp {
 pub trait Bus {
     fn fetch8(&self, va: u32) -> GuestResult<u8>;
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
+    fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()>;
+    fn write_bytes(&mut self, va: u32, bytes: &[u8]) -> GuestResult<()>;
     fn read32(&mut self, va: u32) -> GuestResult<u32>;
     fn write32(&mut self, va: u32, value: u32) -> GuestResult<()>;
 }

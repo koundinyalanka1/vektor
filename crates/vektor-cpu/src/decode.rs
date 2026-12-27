@@ -1,12 +1,20 @@
-use super::{Address, MicroOp, Op, Source};
+use super::{Address, MicroOp, Op, Shift, Source, Width};
 use Source::{Imm, Mem, Reg};
 use vektor_common::{Bus, Fault, GuestResult};
 struct Reader<'a, B> {
     bus: &'a B,
     pc: u32,
+    start: u32,
+    fs: bool,
 }
 impl<B: Bus> Reader<'_, B> {
     fn byte(&mut self) -> GuestResult<u8> {
+        if self.pc.wrapping_sub(self.start) >= 15 {
+            return Err(Fault::Instruction {
+                eip: self.start,
+                opcode: self.bus.fetch8(self.start)?,
+            });
+        }
         let v = self.bus.fetch8(self.pc)?;
         self.pc = self.pc.wrapping_add(1);
         Ok(v)
@@ -18,6 +26,13 @@ impl<B: Bus> Reader<'_, B> {
             self.byte()?,
             self.byte()?,
         ]))
+    }
+    fn imm(&mut self, w: Width) -> GuestResult<u32> {
+        match w {
+            Width::Byte => Ok(self.byte()? as u32),
+            Width::Word => Ok(u16::from_le_bytes([self.byte()?, self.byte()?]) as u32),
+            Width::Dword => self.word(),
+        }
     }
     fn signed(&mut self) -> GuestResult<u32> {
         Ok(self.byte()? as i8 as u32)
@@ -47,6 +62,7 @@ impl<B: Bus> Reader<'_, B> {
         Ok((
             reg,
             Mem(Address {
+                fs: self.fs,
                 base,
                 index,
                 shift,
@@ -55,29 +71,66 @@ impl<B: Bus> Reader<'_, B> {
         ))
     }
 }
-
 pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResult<MicroOp> {
-    let mut r = Reader { bus, pc };
-    let opcode = r.byte()?;
+    use Width::{Byte, Dword, Word};
+    let mut r = Reader {
+        bus,
+        pc,
+        start: pc,
+        fs: false,
+    };
+    let mut width = Dword;
+    let mut repeat = false;
+    let opcode = loop {
+        match r.byte()? {
+            0x66 => width = Word,
+            0x64 => r.fs = true,
+            0xf3 => repeat = true,
+            b => break b,
+        }
+    };
     let bad = Fault::Instruction { eip: pc, opcode };
+    if repeat && !matches!(opcode, 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab) {
+        return Err(bad);
+    }
+    let alu = |ext: u8| match ext & 7 {
+        0 => Ok(Op::Add),
+        1 => Ok(Op::Or),
+        4 => Ok(Op::And),
+        5 => Ok(Op::Sub),
+        6 => Ok(Op::Xor),
+        7 => Ok(Op::Cmp),
+        _ => Err(bad),
+    };
     let mut dst = Reg(0);
     let mut src = Imm(0);
     let op = match opcode {
         0x90 => Op::Nop,
+        0xfc | 0xfd => Op::Direction(opcode == 0xfd),
+        0xa4 | 0xa5 | 0xaa | 0xab => {
+            if opcode & 1 == 0 {
+                width = Byte
+            }
+            Op::String {
+                copy: opcode < 0xaa,
+                repeat,
+                fs: r.fs,
+            }
+        }
         0x40..=0x4f => {
             dst = Reg(opcode & 7);
             src = Imm(1);
             if opcode < 0x48 { Op::Inc } else { Op::Dec }
         }
-        0x50..=0x57 => {
+        0x50..=0x57 if width == Dword => {
             src = Reg(opcode & 7);
             Op::Push
         }
-        0x58..=0x5f => {
+        0x58..=0x5f if width == Dword => {
             dst = Reg(opcode & 7);
             Op::Pop
         }
-        0x68 | 0x6a => {
+        0x68 | 0x6a if width == Dword => {
             src = Imm(if opcode == 0x68 {
                 r.word()?
             } else {
@@ -85,76 +138,148 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
             });
             Op::Push
         }
-        0xb8..=0xbf => {
+        0x69 | 0x6b => {
+            let (reg, rm) = r.modrm()?;
+            (dst, src) = (Reg(reg), rm);
+            Op::Multiply(Some(if opcode == 0x69 {
+                r.imm(width)?
+            } else {
+                r.signed()?
+            }))
+        }
+        0xb0..=0xbf => {
+            if opcode < 0xb8 {
+                width = Byte
+            }
             dst = Reg(opcode & 7);
-            src = Imm(r.word()?);
+            src = Imm(r.imm(width)?);
             Op::Mov
         }
-        0xa1 | 0xa3 => {
+        0xa0..=0xa3 => {
+            if opcode & 1 == 0 {
+                width = Byte
+            }
             src = Mem(Address {
                 base: 8,
                 index: 8,
                 shift: 0,
                 disp: r.word()?,
+                fs: r.fs,
             });
-            if opcode == 0xa3 {
+            if opcode & 2 != 0 {
                 std::mem::swap(&mut dst, &mut src)
             }
             Op::Mov
         }
-        0x89 | 0x8b | 0x8d | 0x01 | 0x03 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x85 => {
+        0x00..=0x3d if opcode & 7 <= 5 => {
+            let op = alu(opcode >> 3)?;
+            if opcode & 1 == 0 {
+                width = Byte
+            }
+            if opcode & 4 != 0 {
+                src = Imm(r.imm(width)?)
+            } else {
+                let (reg, rm) = r.modrm()?;
+                (dst, src) = (rm, Reg(reg));
+                if opcode & 2 != 0 {
+                    std::mem::swap(&mut dst, &mut src)
+                }
+            }
+            op
+        }
+        0x88..=0x8b | 0x8d | 0x84 | 0x85 => {
+            if opcode & 1 == 0 {
+                width = Byte
+            }
             let (reg, rm) = r.modrm()?;
             (dst, src) = (rm, Reg(reg));
             if opcode & 2 != 0 || opcode == 0x8d {
                 std::mem::swap(&mut dst, &mut src)
             }
             match opcode {
-                0x89 | 0x8b => Op::Mov,
+                0x88..=0x8b => Op::Mov,
                 0x8d if matches!(src, Mem(_)) => Op::Lea,
-                0x01 | 0x03 => Op::Add,
-                0x29 | 0x2b => Op::Sub,
-                0x31 | 0x33 => Op::Xor,
-                0x39 | 0x3b => Op::Cmp,
-                0x85 => Op::Test,
+                0x84 | 0x85 => Op::Test,
                 _ => return Err(bad),
             }
         }
-        0x05 | 0x2d | 0x35 | 0x3d => {
-            src = Imm(r.word()?);
-            match opcode {
-                0x05 => Op::Add,
-                0x2d => Op::Sub,
-                0x35 => Op::Xor,
-                _ => Op::Cmp,
+        0xa8 | 0xa9 => {
+            if opcode == 0xa8 {
+                width = Byte
             }
+            src = Imm(r.imm(width)?);
+            Op::Test
         }
-        0x81 | 0x83 | 0xc7 => {
+        0x80 | 0x81 | 0x83 | 0xc6 | 0xc7 => {
+            if opcode & 1 == 0 {
+                width = Byte
+            }
             let (ext, rm) = r.modrm()?;
             dst = rm;
             src = Imm(if opcode == 0x83 {
                 r.signed()?
             } else {
-                r.word()?
+                r.imm(width)?
             });
             match (opcode, ext) {
-                (0xc7, 0) => Op::Mov,
-                (0xc7, _) => return Err(bad),
-                (_, 0) => Op::Add,
-                (_, 5) => Op::Sub,
-                (_, 6) => Op::Xor,
-                (_, 7) => Op::Cmp,
+                (0xc6 | 0xc7, 0) => Op::Mov,
+                (0xc6 | 0xc7, _) => return Err(bad),
+                _ => alu(ext)?,
+            }
+        }
+        0xf6 | 0xf7 => {
+            if opcode == 0xf6 {
+                width = Byte
+            }
+            let (ext, rm) = r.modrm()?;
+            dst = rm;
+            match ext {
+                0 => {
+                    src = Imm(r.imm(width)?);
+                    Op::Test
+                }
+                2 => Op::Not,
+                3 => Op::Neg,
                 _ => return Err(bad),
             }
         }
-        0xff => {
+        0xc0 | 0xc1 | 0xd0..=0xd3 => {
+            if opcode & 1 == 0 {
+                width = Byte
+            }
+            let (ext, rm) = r.modrm()?;
+            dst = rm;
+            src = match opcode {
+                0xc0 | 0xc1 => Imm(r.byte()? as u32),
+                0xd0 | 0xd1 => Imm(1),
+                _ => Reg(1),
+            };
+            Op::Shift(match ext {
+                4 => Shift::Left,
+                5 => Shift::Right,
+                7 => Shift::Arithmetic,
+                _ => return Err(bad),
+            })
+        }
+        0xfe | 0xff => {
+            if opcode == 0xfe {
+                width = Byte
+            }
             let (ext, rm) = r.modrm()?;
             src = rm;
             match ext {
+                0 | 1 => {
+                    dst = rm;
+                    src = Imm(1);
+                    if ext == 0 { Op::Inc } else { Op::Dec }
+                }
+                _ if width != Dword => return Err(bad),
                 2 => {
                     if let Mem(Address {
                         base: 8,
                         index: 8,
                         disp,
+                        fs: false,
                         ..
                     }) = rm
                     {
@@ -164,6 +289,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                                 dst,
                                 src,
                                 next: r.pc,
+                                width,
                             });
                         }
                     }
@@ -174,33 +300,54 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 _ => return Err(bad),
             }
         }
-        0xc2 | 0xc3 => {
+        0xc9 if width == Dword => Op::Leave,
+        0xc2 | 0xc3 if width == Dword => {
             if opcode == 0xc2 {
-                src = Imm(u16::from_le_bytes([r.byte()?, r.byte()?]) as u32)
+                src = Imm(r.imm(Word)?)
             }
             Op::Return
         }
-        0xeb | 0xe9 | 0xe8 => {
-            let rel = if opcode == 0xeb {
-                r.signed()?
-            } else {
+        0xeb | 0xe9 | 0xe8 | 0x70..=0x7f if width == Dword => {
+            let rel = if matches!(opcode, 0xe9 | 0xe8) {
                 r.word()?
-            };
-            src = Imm(r.pc.wrapping_add(rel));
-            if opcode == 0xe8 { Op::Call } else { Op::Jump }
-        }
-        0x70..=0x7f | 0x0f => {
-            let (cc, rel) = if opcode == 0x0f {
-                let second = r.byte()?;
-                if !(0x80..=0x8f).contains(&second) {
-                    return Err(bad);
-                }
-                (second & 15, r.word()?)
             } else {
-                (opcode & 15, r.signed()?)
+                r.signed()?
             };
             src = Imm(r.pc.wrapping_add(rel));
-            Op::Branch(cc)
+            match opcode {
+                0xe8 => Op::Call,
+                0xe9 | 0xeb => Op::Jump,
+                _ => Op::Branch(opcode & 15),
+            }
+        }
+        0x0f => {
+            let second = r.byte()?;
+            match second {
+                0x80..=0x8f if width == Dword => {
+                    let rel = r.word()?;
+                    src = Imm(r.pc.wrapping_add(rel));
+                    Op::Branch(second & 15)
+                }
+                0x90..=0x9f => {
+                    width = Byte;
+                    dst = r.modrm()?.1;
+                    Op::Set(second & 15)
+                }
+                0x1f => {
+                    r.modrm()?;
+                    Op::Nop
+                }
+                0x40..=0x4f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => {
+                    let (reg, rm) = r.modrm()?;
+                    (dst, src) = (Reg(reg), rm);
+                    match second {
+                        0x40..=0x4f => Op::Cmov(second & 15),
+                        0xaf => Op::Multiply(None),
+                        _ => Op::Extend(if second & 1 == 0 { Byte } else { Word }, second & 8 != 0),
+                    }
+                }
+                _ => return Err(bad),
+            }
         }
         _ => return Err(bad),
     };
@@ -209,5 +356,6 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         dst,
         src,
         next: r.pc,
+        width,
     })
 }

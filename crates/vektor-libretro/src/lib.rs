@@ -13,6 +13,7 @@ use vektor_core::{State, XboxCore};
 struct Session {
     machine: XboxCore,
     path: Option<PathBuf>,
+    save: Option<PathBuf>,
     ram: RamSize,
 }
 #[derive(Default)]
@@ -84,7 +85,18 @@ impl Frontend {
         } else {
             RamSize::Retail
         };
-        let mut machine = match XboxCore::load(path.as_deref(), ram) {
+        let mut root: *const c_char = null();
+        let save = if self.environment(GET_SAVE_DIRECTORY, &mut root) && !root.is_null() {
+            // SAFETY: Copy the frontend's path before the next environment call.
+            unsafe { CStr::from_ptr(root) }
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let mut machine = match XboxCore::load_with_saves(path.as_deref(), ram, save.as_deref()) {
             Ok(m) => m,
             Err(e) => {
                 self.message(3, &format!("load failed: {e}"));
@@ -101,7 +113,12 @@ impl Frontend {
             len: machine.ram().len(),
             addrspace: null(),
         };
-        self.session = Some(Session { machine, path, ram });
+        self.session = Some(Session {
+            machine,
+            path,
+            ram,
+            save,
+        });
         self.environment(
             SET_MEMORY_MAPS,
             &mut MemoryMap {
@@ -296,8 +313,12 @@ extern "C" fn retro_unload_game() {
 extern "C" fn retro_reset() {
     guard(|f| {
         if let Some(session) = &mut f.session {
-            let result = XboxCore::load(session.path.as_deref(), session.ram)
-                .and_then(|m| session.machine.reset(m));
+            let result = XboxCore::load_with_saves(
+                session.path.as_deref(),
+                session.ram,
+                session.save.as_deref(),
+            )
+            .and_then(|m| session.machine.reset(m));
             if let Err(e) = result {
                 f.message(3, &format!("reset failed: {e}"))
             }
