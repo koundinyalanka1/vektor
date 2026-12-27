@@ -62,6 +62,9 @@ impl<B> Watch<'_, B> {
     }
 }
 impl<B: Bus> Bus for Watch<'_, B> {
+    fn set_paging(&mut self, config: Option<vektor_common::Paging>) {
+        self.inner.set_paging(config);
+    }
     fn page_present(&self, p: u32) -> bool {
         self.inner.page_present(p)
     }

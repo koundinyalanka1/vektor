@@ -154,11 +154,7 @@ fn depth_blend_pitch_padding_shared_edge_and_code_visibility() {
         },
     )
     .unwrap();
-    let mut bus = CpuBus {
-        memory: &mut mem,
-        devices: &mut NoDevices,
-    };
-    let before = bus.stamp(0x2000).unwrap();
+    let before = CpuBus::new(&mut mem, &mut NoDevices).stamp(0x2000).unwrap();
     let mut stream = setup();
     stream.extend([method(0x30c, 1), 1, method(0x354, 3), 0x201, 0x0101_0101, 1]);
     quad(&mut stream, 0xff00_00ff, 10.);
@@ -173,7 +169,9 @@ fn depth_blend_pitch_padding_shared_edge_and_code_visibility() {
         0x8006,
     ]);
     quad(&mut stream, 0x80ff_0000, 5.);
-    send(&mut gpu, bus.memory, &stream).unwrap();
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    let mut devices = NoDevices;
+    let mut bus = CpuBus::new(&mut mem, &mut devices);
     assert_ne!(bus.stamp(0x2000).unwrap(), before);
     assert_eq!(gpu.triangles(), 6);
     for row in 0..4 {

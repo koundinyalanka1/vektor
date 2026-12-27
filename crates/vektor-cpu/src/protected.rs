@@ -317,6 +317,16 @@ impl X86Cpu {
         self.install(1, cs, base);
         Ok((lo & 65535) | (hi & 0xffff0000))
     }
+    pub(super) fn configure_pages(&self, bus: &mut impl Bus) {
+        let cr = self.system.cr;
+        let active = cr[3] & !31 != 0;
+        bus.set_paging(active.then_some(vektor_common::Paging {
+            cr3: cr[3],
+            cr4: cr[4],
+            user: self.system.selectors[1] & 3 == 3,
+            write_protect: cr[0] & (1 << 16) != 0,
+        }));
+    }
     pub fn interruptible(&self) -> bool {
         self.system.shadow == 0 && self.flags.interrupts()
     }
@@ -407,6 +417,11 @@ impl X86Cpu {
                 error = Some(code);
                 13
             }
+            Fault::Page { address, code } => {
+                self.system.cr[2] = address;
+                error = Some(code);
+                14
+            }
             Fault::Read(va) | Fault::Write(va) | Fault::Execute(va) => {
                 self.system.cr[2] = va;
                 // Coppermine predates the instruction-fetch error bit.
@@ -489,6 +504,7 @@ impl X86Cpu {
             SysOp::Rdpmc => self.rdpmc()?,
             SysOp::ClearTs => self.system.cr[0] &= !8,
             SysOp::Special { debug, write, id } => {
+                let pae = self.system.cr[4] & 32 != 0;
                 let slot = if debug {
                     let mut n = id as usize;
                     if matches!(n, 4 | 5) {
@@ -519,6 +535,7 @@ impl X86Cpu {
                             }
                             (value & 0xe005003f) | 16
                         }
+                        (false, 3) if pae => value & !31,
                         (false, 3) => value & 0xfffff018,
                         (false, 4) if value & !0x7ff != 0 => return Err(Fault::Protection(0)),
                         (true, 4 | 6) => (value & 0xe00f) | 0xffff0ff0,

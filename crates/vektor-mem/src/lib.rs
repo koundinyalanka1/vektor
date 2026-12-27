@@ -1,6 +1,8 @@
 //! Guest address translation. Only this crate owns the physical RAM allocation.
 #![forbid(unsafe_code)]
-use vektor_common::{Bus, CodeStamp, Fault, GuestResult, RamSize};
+mod paging;
+use paging::Access;
+use vektor_common::{Bus, CodeStamp, Fault, GuestResult, Paging, RamSize};
 
 pub const PAGE: usize = 4096;
 pub const KERNEL: u32 = 0x8000_0000;
@@ -301,12 +303,26 @@ pub trait Mmio {
     fn write(&mut self, device: Device, va: u32, value: u32) -> GuestResult<()>;
 }
 pub struct CpuBus<'a, D> {
-    pub memory: &'a mut XboxMemory,
-    pub devices: &'a mut D,
+    // Page walks on instruction fetches may set the descriptor accessed bit.
+    memory: std::cell::RefCell<&'a mut XboxMemory>,
+    devices: &'a mut D,
+    paging: Option<Paging>,
+}
+impl<'a, D> CpuBus<'a, D> {
+    pub fn new(memory: &'a mut XboxMemory, devices: &'a mut D) -> Self {
+        Self {
+            memory: std::cell::RefCell::new(memory),
+            devices,
+            paging: None,
+        }
+    }
 }
 impl<D: Mmio> Bus for CpuBus<'_, D> {
+    fn set_paging(&mut self, paging: Option<Paging>) {
+        self.paging = paging;
+    }
     fn page_present(&self, va: u32) -> bool {
-        device(va).is_some() || lookup(&self.memory.read_table, va).is_some()
+        device(va).is_some() || lookup(&self.memory.borrow().read_table, va).is_some()
     }
     fn io_read(&mut self, port: u16, bytes: usize) -> GuestResult<u32> {
         self.devices.io_read(port, bytes)
@@ -324,47 +340,85 @@ impl<D: Mmio> Bus for CpuBus<'_, D> {
         self.devices.device_work()
     }
     fn fetch8(&self, va: u32) -> GuestResult<u8> {
-        let pa = lookup(&self.memory.exec_table, va).ok_or(Fault::Execute(va))?;
-        Ok(self.memory.ram[pa as usize])
+        let mut mem = self.memory.borrow_mut();
+        let pa = if let Some(c) = self.paging {
+            mem.translate(c, va, Access::Fetch)?
+        } else {
+            lookup(&mem.exec_table, va).ok_or(Fault::Execute(va))?
+        };
+        Ok(mem.ram[pa as usize])
     }
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp> {
-        let page = lookup(&self.memory.exec_table, va).ok_or(Fault::Execute(va))? / PAGE as u32;
+        let mut mem = self.memory.borrow_mut();
+        let pa = if let Some(c) = self.paging {
+            mem.translate(c, va, Access::Fetch)?
+        } else {
+            lookup(&mem.exec_table, va).ok_or(Fault::Execute(va))?
+        };
+        let page = pa / PAGE as u32;
         Ok(CodeStamp {
-            mapping: self.memory.mapping,
+            mapping: mem.mapping,
             page,
-            generation: self.memory.generations[page as usize],
+            generation: mem.generations[page as usize],
         })
     }
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
+        if let Some(c) = self.paging {
+            return self.paged_read(c, va, out);
+        }
         if let Some(d) = device(va) {
             return self.devices.read_bytes(d, va, out);
         }
-        self.memory.copy_from_guest(va, out)
+        self.memory.borrow().copy_from_guest(va, out)
     }
     fn write_bytes(&mut self, va: u32, data: &[u8]) -> GuestResult<()> {
+        if let Some(c) = self.paging {
+            return self.paged_write(c, va, data);
+        }
         if let Some(d) = device(va) {
             return self.devices.write_bytes(d, va, data);
         }
-        self.memory.copy_to_guest(va, data)
+        self.memory.get_mut().copy_to_guest(va, data)
     }
     fn validate_write(&self, va: u32, len: usize) -> GuestResult<()> {
-        self.memory.validate(va, len, true)
-    }
-
-    fn read32(&mut self, va: u32) -> GuestResult<u32> {
-        if let Some(d) = device(va) {
-            return self.devices.read(d, va);
+        if let Some(c) = self.paging {
+            return self.paged_validate(c, va, len);
         }
-        self.memory.read_word(va)
+        self.memory.borrow().validate(va, len, true)
+    }
+    fn read32(&mut self, va: u32) -> GuestResult<u32> {
+        let addr = if let Some(c) = self.paging {
+            if va & 4095 > 4092 {
+                let mut bytes = [0; 4];
+                self.paged_read(c, va, &mut bytes)?;
+                return Ok(u32::from_le_bytes(bytes));
+            }
+            let pa = self.memory.get_mut().translate(c, va, Access::Read)?;
+            if pa < KERNEL { pa | KERNEL } else { pa }
+        } else {
+            va
+        };
+        if let Some(d) = device(addr) {
+            return self.devices.read(d, addr);
+        }
+        self.memory.get_mut().read_word(addr)
     }
     fn write32(&mut self, va: u32, value: u32) -> GuestResult<()> {
-        if let Some(d) = device(va) {
-            return self.devices.write(d, va, value);
+        let addr = if let Some(c) = self.paging {
+            if va & 4095 > 4092 {
+                return self.paged_write(c, va, &value.to_le_bytes());
+            }
+            let pa = self.memory.get_mut().translate(c, va, Access::Write)?;
+            if pa < KERNEL { pa | KERNEL } else { pa }
+        } else {
+            va
+        };
+        if let Some(d) = device(addr) {
+            return self.devices.write(d, addr, value);
         }
-        self.memory.write_word(va, value)
+        self.memory.get_mut().write_word(addr, value)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,10 +459,8 @@ mod tests {
         )
         .unwrap();
         mem.map_image(0x2000, 4096, RO).unwrap();
-        let mut b = CpuBus {
-            memory: &mut mem,
-            devices: &mut Port,
-        };
+        let mut port = Port;
+        let mut b = CpuBus::new(&mut mem, &mut port);
         let stamp = b.stamp(0x1000).unwrap();
         b.write32(KERNEL + 0x1fff, 0x12345678).unwrap();
         assert_ne!(b.stamp(0x1000).unwrap(), stamp);

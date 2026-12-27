@@ -456,10 +456,7 @@ impl XboxCore {
                 self.kernel.start_dpc(&mut t, &mut self.memory)?;
             }
             self.kernel.start_apc(&mut t, &mut self.memory)?;
-            let mut bus = CpuBus {
-                memory: &mut self.memory,
-                devices: &mut self.devices,
-            };
+            let mut bus = CpuBus::new(&mut self.memory, &mut self.devices);
             // Guest TSC includes sleep, idle and other threads' elapsed cycles.
             t.cpu.tsc = now;
             let started = profile.as_ref().map(|_| Instant::now());

@@ -40,6 +40,7 @@ pub enum Fault {
     FloatingPoint,
     Simd,
     Protection(u32),
+    Page { address: u32, code: u32 },
     Divide { eip: u32 },
     Ordinal(u16),
     Display,
@@ -62,7 +63,16 @@ pub struct CodeStamp {
     pub generation: u64,
 }
 
+/// IA-32 translation state for a guest-installed page hierarchy.
+#[derive(Clone, Copy, Debug)]
+pub struct Paging {
+    pub cr3: u32,
+    pub cr4: u32,
+    pub user: bool,
+    pub write_protect: bool,
+}
 pub trait Bus {
+    fn set_paging(&mut self, _config: Option<Paging>) {}
     /// Whether a failed access hit a mapped page. No device reads or other side effects.
     fn page_present(&self, _va: u32) -> bool {
         false

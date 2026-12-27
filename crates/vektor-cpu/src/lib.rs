@@ -386,6 +386,7 @@ impl X86Cpu {
         cache: &mut BlockCache,
         budget: u32,
     ) -> GuestResult<(u32, Exit)> {
+        self.configure_pages(bus);
         let mut count = 0;
         let mut last = None;
         while count < budget {
@@ -475,7 +476,10 @@ impl X86Cpu {
         };
         match i.op {
             Op::Nop => (),
-            Op::System(op) => self.system_op(op, i, bus, &mut next)?,
+            Op::System(op) => {
+                self.system_op(op, i, bus, &mut next)?;
+                self.configure_pages(bus);
+            }
             Op::Numeric(op) => self.execute_numeric(op, i.src, bus, fast_fpu)?,
             Op::Integer(op) => self.execute_integer(op, i, b, bus)?,
             Op::Loop(kind, mode) => {

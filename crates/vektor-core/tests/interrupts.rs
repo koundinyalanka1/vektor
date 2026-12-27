@@ -200,3 +200,57 @@ fn debug_extension_port_breakpoint_reports_completed_in_instruction() {
         assert_eq!(return_pc, 0x11022 * u32::from(want));
     }
 }
+
+#[test]
+fn guest_paging_rebinds_cached_code_and_retries_faulting_store() {
+    let mut file = probe::xbe();
+    let mut code = vec![
+        0x89, 0xe7, 0xbc, 0, 0x80, 0, 0, // preserve original ESP, use identity stack
+        0x0f, 1, 0x1d, 0, 0x13, 1, 0,
+    ]; // LIDT
+    let store = |code: &mut Vec<u8>, addr: u32, v: u32| {
+        code.extend([0xc7, 5]);
+        code.extend(addr.to_le_bytes());
+        code.extend(v.to_le_bytes());
+    };
+    for (pa, v) in [
+        (0x20000, 0x83),
+        (0x20004, 0x21003),
+        (0x20008, 0x22003),
+        (0x21000, 0x23003),
+        (0x23000, 0x00c311b0),
+        (0x24000, 0x00c322b0),
+    ] {
+        store(&mut code, 0x80000000 | pa, v);
+    }
+    code.extend([
+        0x0f, 0x20, 0xe0, 0x83, 0xc8, 0x10, 0x0f, 0x22, 0xe0, // CR4.PSE
+        0xb8, 0, 0, 2, 0, 0x0f, 0x22, 0xd8, // CR3
+        0xbb, 0, 0, 0x40, 0, 0xff, 0xd3, 0xa2, 0, 0x50, 0, 0,
+    ]); // CALL EBX
+    store(&mut code, 0x21000, 0x24003);
+    code.extend([0x0f, 1, 0x3b, 0xff, 0xd3, 0xa2, 1, 0x50, 0, 0]); // INVLPG, call again
+    store(&mut code, 0x800124, 0x12345678);
+    code.extend([0x31, 0xc0, 0x0f, 0x22, 0xd8, 0x89, 0xfc]);
+    code.extend(STOP);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    file[0x1300..0x1306].copy_from_slice(&[255, 0, 0, 0x14, 1, 0]);
+    file[0x1470..0x1478].copy_from_slice(&[0, 0x12, 8, 0, 0, 0x8e, 1, 0]);
+    let mut handler = vec![
+        0x58, 0xa3, 4, 0x50, 0, 0, // pop and store error
+        0x0f, 0x20, 0xd0, 0xa3, 8, 0x50, 0, 0,
+    ]; // CR2
+    store(&mut handler, 0x22000, 0x25003);
+    handler.push(0xcf);
+    file[0x1200..0x1200 + handler.len()].copy_from_slice(&handler);
+    let mut c = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    let word = |p: usize| u32::from_le_bytes(c.ram()[p..p + 4].try_into().unwrap());
+    assert_eq!(c.state(), State::Halted);
+    assert_eq!(word(0x5000), 0x2211);
+    assert_eq!(word(0x5004), 2);
+    assert_eq!(word(0x5008), 0x800124);
+    assert_eq!(word(0x25124), 0x12345678);
+    assert_eq!(word(0x22000), 0x25063);
+    assert_eq!(word(0x21000), 0x24023);
+}
