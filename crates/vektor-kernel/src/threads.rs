@@ -388,6 +388,7 @@ impl KernelState {
         self.deferred.save(out);
         self.storage.save(out);
         self.console.encode(out);
+        self.sections.save(out);
     }
     pub fn restore(
         &self,
@@ -586,6 +587,7 @@ impl KernelState {
             cycles,
             storage,
             console,
+            sections: self.sections.restore(input)?,
             objects,
             memory,
         })

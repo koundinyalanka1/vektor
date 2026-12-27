@@ -163,7 +163,7 @@ impl XboxCore {
     ) -> io::Result<Self> {
         let mut memory = XboxMemory::new(size);
         let limit = size.bytes() as u32;
-        let (state, cpu, slots, free, ceiling, tls, title) = if let Some(bytes) = data {
+        let (state, cpu, slots, free, ceiling, image, title) = if let Some(bytes) = data {
             let image = Xbe::parse(bytes)?;
             let stack_bytes = image
                 .stack
@@ -183,31 +183,41 @@ impl XboxCore {
             memory
                 .map_image(bottom, stack_bytes, RW)
                 .map_err(io::Error::other)?;
+            let title = image
+                .certificate
+                .as_ref()
+                .map(|c| c.title_id)
+                .filter(|&id| id != 0)
+                .unwrap_or_else(|| {
+                    bytes.iter().fold(0x811c9dc5u32, |a, &v| {
+                        (a ^ u32::from(v)).wrapping_mul(0x01000193)
+                    })
+                });
             (
                 State::Running,
                 X86Cpu::new(image.entry, limit - 16),
                 slots,
                 end,
                 bottom - PAGE as u32,
-                image.tls,
-                image
-                    .certificate
-                    .map(|c| c.title_id)
-                    .filter(|&id| id != 0)
-                    .unwrap_or_else(|| {
-                        bytes.iter().fold(0x811c9dc5u32, |a, &v| {
-                            (a ^ u32::from(v)).wrapping_mul(0x01000193)
-                        })
-                    }),
+                Some(image),
+                title,
             )
         } else {
             (State::Monitor, X86Cpu::default(), vec![], 0, limit, None, 0)
         };
         let last_eip = cpu.eip;
         let mut kernel = KernelState::boot(cpu, free, ceiling);
-        if state == State::Running {
+        if let Some(image) = image {
             kernel
-                .prepare_main(&mut memory, tls.as_ref(), ceiling + PAGE as u32, limit)
+                .prepare_main(
+                    &mut memory,
+                    image.tls.as_ref(),
+                    ceiling + PAGE as u32,
+                    limit,
+                )
+                .map_err(io::Error::other)?;
+            kernel
+                .install_sections(&mut memory, &image)
                 .map_err(io::Error::other)?;
             kernel.mount(media, save.map(Path::to_path_buf), title);
         }

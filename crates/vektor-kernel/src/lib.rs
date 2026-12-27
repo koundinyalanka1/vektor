@@ -7,6 +7,7 @@ mod console;
 mod deferred;
 mod memory;
 mod rtl;
+mod sections;
 mod storage;
 mod threads;
 use std::{collections::VecDeque, path::PathBuf};
@@ -237,6 +238,8 @@ exports! {
     317=>RtlUpperString(Stdcall,2),
     318=>RtlUshortByteSwap(Fastcall,1),
     320=>RtlZeroMemory(Stdcall,2),
+    327=>XeLoadSection(Stdcall,1),
+    328=>XeUnloadSection(Stdcall,1),
     329=>READ_PORT_BUFFER_UCHAR(Stdcall,3),
     330=>READ_PORT_BUFFER_USHORT(Stdcall,3),
     331=>READ_PORT_BUFFER_ULONG(Stdcall,3),
@@ -361,6 +364,7 @@ pub struct KernelState {
     pub scheduler: ThreadScheduler,
     pub cycles: u64,
     storage: storage::Storage,
+    sections: sections::Sections,
     console: console::Console,
     objects: threads::Objects,
     deferred: deferred::Deferred,
@@ -383,6 +387,7 @@ impl KernelState {
             scheduler,
             cycles: 0,
             storage: storage::Storage::default(),
+            sections: Default::default(),
             console: console::Console::default(),
             objects: threads::Objects::default(),
             deferred: deferred::Deferred::default(),
@@ -627,6 +632,7 @@ impl KernelState {
                 cpu.gpr[EDX] = (v >> 32) as u32;
                 v as u32
             }
+            327 | 328 => self.sections.change(mem, a[0], n == 327)?,
             329..=334 => {
                 let width = 1u8 << ((n - 329) % 3);
                 let len = a[2]

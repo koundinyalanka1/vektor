@@ -49,6 +49,8 @@ pub struct Tls {
 }
 #[derive(Debug)]
 pub struct Section<'a> {
+    /// Guest address of the original 56-byte descriptor, before sorting by VA.
+    pub header: u32,
     pub address: u32,
     pub size: u32,
     pub flags: u32,
@@ -101,7 +103,7 @@ impl<'a> Xbe<'a> {
         }
         let table = slice(header, relative(word(header, 0x120)?)?, count * 56)?;
         let mut sections = Vec::with_capacity(count);
-        for s in table.chunks_exact(56) {
+        for (index, s) in table.chunks_exact(56).enumerate() {
             let address = word(s, 4)?;
             let length = word(s, 8)?;
             let raw_size = word(s, 16)?;
@@ -115,6 +117,7 @@ impl<'a> Xbe<'a> {
             }
             let data = slice(file, word(s, 12)? as usize, raw_size as usize)?;
             sections.push(Section {
+                header: word(header, 0x120)? + index as u32 * 56,
                 address,
                 size: length,
                 data,
@@ -202,6 +205,9 @@ impl<'a> Xbe<'a> {
             tls,
             header,
         })
+    }
+    pub fn header_end(&self) -> u32 {
+        self.base + self.header.len() as u32
     }
     /// Install into freshly zeroed RAM. The caller discards the entire machine on error.
     pub fn install(&self, mem: &mut XboxMemory) -> GuestResult<()> {
