@@ -87,6 +87,16 @@ impl LazyFlags {
         }
         self.bits
     }
+    pub(crate) fn float_compare(&mut self, order: Option<std::cmp::Ordering>) {
+        use std::cmp::Ordering::*;
+        let bits = match order {
+            Some(Less) => CF,
+            Some(Equal) => ZF,
+            Some(Greater) => 0,
+            None => CF | PF | ZF,
+        };
+        self.bits = (self.materialize() & !MASK) | bits;
+    }
     pub(crate) fn carry_overflow(&mut self, cf: bool, of: bool) {
         self.bits = (self.materialize() & !(CF | OF)) | u32::from(cf) | (u32::from(of) << 11);
     }

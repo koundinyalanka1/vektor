@@ -1,0 +1,113 @@
+//! Coppermine floating-point and packed execution. The current x87 backend
+//! uses host f64. MMX shares its physical register file. No host SIMD required.
+mod extended;
+mod mmx;
+use extended::Extended;
+mod sse;
+mod x87;
+
+use super::{Source, Width, X86Cpu};
+use vektor_common::{Bus, Fault, GuestResult};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NumericOp {
+    X87 {
+        opcode: u8,
+        reg: u8,
+    },
+    Mmx {
+        opcode: u8,
+        reg: u8,
+    },
+    Emms,
+    Sse {
+        opcode: u8,
+        reg: u8,
+        scalar: bool,
+        imm: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct NumericState {
+    slots: [Extended; 8],
+    valid: u8,
+    top: u8,
+    mmx: bool,
+    control: u16,
+    status: u16,
+    /// Lane zero is the least significant dword. Preserve bit patterns on moves.
+    pub xmm: [[u32; 4]; 8],
+    pub mxcsr: u32,
+}
+impl Default for NumericState {
+    fn default() -> Self {
+        Self {
+            slots: [Extended::default(); 8],
+            valid: 0,
+            top: 0,
+            mmx: false,
+            control: 0x037f,
+            status: 0,
+            xmm: [[0; 4]; 8],
+            mxcsr: 0x1f80,
+        }
+    }
+}
+impl NumericState {
+    pub fn status_word(&self) -> u16 {
+        self.status | ((self.top as u16) << 11)
+    }
+    pub fn st(&self, index: u8) -> Option<f64> {
+        let slot = self.top.wrapping_add(index) & 7;
+        (!self.mmx && index < 8 && self.valid & (1 << slot) != 0)
+            .then(|| self.slots[slot as usize].to_f64())
+    }
+}
+fn read<const N: usize>(bus: &impl Bus, va: u32) -> GuestResult<[u8; N]> {
+    let mut bytes = [0; N];
+    bus.read_bytes(va, &mut bytes)?;
+    Ok(bytes)
+}
+fn rounded(x: f64, mode: u32) -> f64 {
+    match mode & 3 {
+        0 => x.round_ties_even(),
+        1 => x.floor(),
+        2 => x.ceil(),
+        _ => x.trunc(),
+    }
+}
+fn to_integer(x: f64, bits: u32, mode: u32) -> i64 {
+    Extended::from_f64(x).integer(bits, mode)
+}
+
+impl X86Cpu {
+    fn invalid_numeric(&self, opcode: u8) -> Fault {
+        Fault::Instruction {
+            eip: self.eip,
+            opcode,
+        }
+    }
+    pub(super) fn execute_numeric(
+        &mut self,
+        op: NumericOp,
+        rm: Source,
+        bus: &mut impl Bus,
+    ) -> GuestResult<()> {
+        match op {
+            NumericOp::X87 { opcode, reg } => self.x87(opcode, reg, rm, bus),
+            NumericOp::Mmx { opcode, reg } => self.mmx(opcode, reg as usize, rm, bus),
+            NumericOp::Emms => {
+                self.numeric.valid = 0;
+                self.numeric.mmx = false;
+                Ok(())
+            }
+            NumericOp::Sse {
+                opcode,
+                reg,
+                scalar,
+                imm,
+            } => self.sse(opcode, reg as usize, rm, scalar, imm, bus),
+        }
+    }
+}

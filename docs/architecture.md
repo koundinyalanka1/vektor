@@ -75,7 +75,7 @@ The [adapter](../crates/vektor-libretro/src/lib.rs) exports all 25 Libretro API 
 |---|---|---|
 | `vektor_ram` | 64, 128 | Live option, requires reload. Resize arena, descriptor and page inventory together. |
 | `vektor_aspect` | Auto, 4:3, 16:9 | Live option, update geometry during run. Auto currently uses 4:3. Reading the AV aspect flag remains planned. |
-| `vektor_fast_fpu` | disabled, enabled | Planned M3. Choose software extended precision or host f64 at boot, record in replays. |
+| `vektor_fast_fpu` | disabled, enabled | Planned M3. Only the host f64 arithmetic path exists today. Expose the choice when software extended precision works. |
 | `vektor_scale` | 1x–4x | Planned M4. Change only internal render targets after a fence. Preserve guest pitch and output geometry. |
 | `vektor_shader_cache` | enabled, disabled | Planned M4–M5. Enable persistent shader and pipeline storage independently of in-memory reuse. |
 | `vektor_dsp` | disabled, enabled | Planned M5. Select DSP path on reset. |
@@ -138,13 +138,13 @@ Each handle has independent access, share flags and cursor. Calls preflight gues
 
 ## 5. Interpreter
 
-[CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs)
+[CPU state and cache](../crates/vektor-cpu/src/lib.rs) · [decoder](../crates/vektor-cpu/src/decode.rs) · [flags](../crates/vektor-cpu/src/flags.rs) · [numeric execution](../crates/vektor-cpu/src/numeric/mod.rs)
 
-The runnable implementation is a protected-mode, flat-address integer subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 8/16/32-bit MOV, MOVSX, MOVZX, LEA, stack operations, integer arithmetic, logic, shifts, IMUL, conditional moves, SETcc, branches and string copies/fills. REP MOVS/STOS retire one element per budget unit so they can be interrupted and resumed. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
+The runnable implementation is a protected-mode, flat-address subset. Register order is EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI. It supports selected 8/16/32-bit MOV, MOVSX, MOVZX, LEA, stack operations, integer arithmetic, logic, shifts, IMUL, conditional moves, SETcc, branches and string copies/fills. REP MOVS/STOS retire one element per budget unit so they can be interrupted and resumed. Unsupported prefixes, widths and opcodes stop at the faulting EIP. Each thread holds a separate architectural context. The machine shares the block cache across threads.
 
 ```rust
 // Abbreviated private layouts. The linked modules are the compiled contracts.
-struct X86Cpu { eip: u32, fs_base: u32, gpr: [u32; 8], flags: LazyFlags }
+struct X86Cpu { eip: u32, fs_base: u32, gpr: [u32; 8], flags: LazyFlags, numeric: NumericState }
 struct LazyFlags { bits: u32, pending: Option<Pending> }
 struct Pending { kind: Kind, sign: u32, a: u32, b: u32, r: u32 }
 struct Address { fs: bool, base: u8, index: u8, shift: u8, disp: u32 }
@@ -166,6 +166,18 @@ struct BlockCache {
 **Linking.** A `CALL [disp32]` at a linked import receives `Op::Import(n)` at decode. Read the current slot, push the guest return address and trap if the value is unchanged. A patched target executes normally. Indirect calls and tail jumps also trap on EIP in `0x8000_0001..=0x8000_0176`. A data slot contains an address, never an HLE code token.
 
 **Guarded chaining.** Each decoded block can remember two successor links. Each carries the expected EIP, slot and insertion epoch. A cached link is followed only if the target still has the right epoch, EIP, mapping and code generations. Misses and evictions take the ordinary two-way lookup. No guest value becomes a host pointer. Each element still checks the retirement budget.
+
+### Current numeric execution
+
+Each thread owns eight x87 slots with explicit 64-bit significands and 16-bit sign/exponents, a nonempty mask, TOP, control and status, eight four-lane XMM registers and MXCSR. Decode identifies the instruction family, primary operation, register field, r/m location and optional immediate. Numeric memory operands end the block conservatively. A faulting store leaves the x87 stack intact.
+
+| Family | Working subset | Limits |
+|---|---|---|
+| x87 | FLD, FST(P), FILD, FIST(P), stack and control operations, constants, basic arithmetic, compare, square root and rounding. Ten-byte loads, moves and stores preserve all bits. FIST(P) uses integer rounding directly on the stored significand. | Arithmetic uses host binary64. Extended arithmetic, precision control, exception delivery and transcendental operations remain open. Unsupported stack states halt at the guest EIP. |
+| MMX | MOVD, MOVQ, comparisons, wrapping and saturating add/subtract, word multiplication and logic. MMX writes set the physical slot exponent to all ones. EMMS empties the tag mask. | Unpack, pack and shifts remain open. |
+| SSE1 | Packed and scalar moves, arithmetic, square root, comparisons, min/max, logic, shuffle, unpack, mask extraction, conversions and MXCSR transfer. MOVSS reads only four bytes. MOVAPS checks alignment before the bus access. | Host binary32 arithmetic. MXCSR rounding is applied to integer conversion. Exception flags, FTZ and arithmetic rounding controls remain open. SSE2 prefixes fault. |
+
+[Instruction tests](../crates/vektor-cpu/src/tests/numeric.rs) execute raw guest bytes through the decoder and cache. A [mixed guest](../crates/vektor-core/tests/boot.rs) computes pixels using all three families and checks the scanout after a kernel halt. Hardware differential testing is still needed.
 
 ### Completing the Pentium III
 
@@ -299,7 +311,7 @@ Measure release builds on physical ARM64 devices, including sustained runs after
 | M0 | Ten-crate build, both library forms, headless execution, RetroArch no-content monitor at 640×480 with input and audio callbacks. | Linux RetroArch smoke and Rust lifecycle tests pass. Device runs on other operating systems remain open. |
 | M1 | 64/128 MiB bus, XBE and XISO, ordinal linker, decoded integer blocks. Require matching loose, directory and disc boot fingerprints, precise unsupported-op errors and page invalidation. | Both the probe and compiler-generated Dusk run. Dynamic section loading and broader ISA coverage remain. |
 | M2 | Create and switch guest threads, TLS, Mm/Nt/Av, VFS and vblank. Boot a pinned 2D NXDK sample from both sources, read an asset and persist a save through reload. | Dusk passes both boot paths and persists a visit counter. It uses direct kernel imports. Stock NXDK runtime startup, TLS callbacks and guest vblank ISRs are unverified or pending. |
-| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, XID report packing and standalone PCM mixing available. |
+| M3 | Protected-mode instruction matrix including x87/MMX/SSE1, guarded block chaining, XID and HLE PCM/ADPCM. Verify hardware vectors, controller traces and 48 kHz output. | Width-aware flags, guarded block chaining, x87/MMX/SSE1 subsets, XID report packing and standalone PCM mixing available. |
 | M4 | PFIFO DMA, PGRAPH, vertex/combiner translation, textures and hardware presentation on Vulkan and Apple portability. Require a 3D NXDK reference scene with depth, blending, textures and primitive expansion. | Packet parser, quad expansion and backend interface only. |
 | M5 | Commercial bring-up readiness. Broader kernel behavior, coherent feedback, persistent pipelines, DSP interpreter, portable states and mobile profiling. | Future. Gate on reproducible per-title traces, save/load replay and performance reports on actual devices. |
 

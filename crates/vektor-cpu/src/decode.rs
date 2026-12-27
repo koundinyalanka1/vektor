@@ -1,4 +1,4 @@
-use super::{Address, MicroOp, Op, Shift, Source, Width};
+use super::{Address, MicroOp, Op, Shift, Source, Width, numeric::NumericOp};
 use Source::{Imm, Mem, Reg};
 use vektor_common::{Bus, Fault, GuestResult};
 struct Reader<'a, B> {
@@ -90,7 +90,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
         }
     };
     let bad = Fault::Instruction { eip: pc, opcode };
-    if repeat && !matches!(opcode, 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab) {
+    if repeat && !matches!(opcode, 0x0f | 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab) {
         return Err(bad);
     }
     let alu = |ext: u8| match ext & 7 {
@@ -105,7 +105,7 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
     let mut dst = Reg(0);
     let mut src = Imm(0);
     let op = match opcode {
-        0x90 => Op::Nop,
+        0x90 | 0x9b => Op::Nop, // FWAIT has no pending exceptions in fast mode.
         0xfc | 0xfd => Op::Direction(opcode == 0xfd),
         0xa4 | 0xa5 | 0xaa | 0xab => {
             if opcode & 1 == 0 {
@@ -320,9 +320,92 @@ pub(super) fn decode(bus: &impl Bus, pc: u32, slots: &[(u32, u16)]) -> GuestResu
                 _ => Op::Branch(opcode & 15),
             }
         }
+        0xd8..=0xdf if width == Dword => {
+            let (reg, rm) = r.modrm()?;
+            src = rm;
+            Op::Numeric(NumericOp::X87 { opcode, reg })
+        }
         0x0f => {
             let second = r.byte()?;
             match second {
+                0x10
+                | 0x11
+                | 0x2a
+                | 0x2c
+                | 0x2d
+                | 0x51
+                | 0x58
+                | 0x59
+                | 0x5c..=0x5f
+                | 0x14
+                | 0x15
+                | 0x28
+                | 0x29
+                | 0x2e
+                | 0x2f
+                | 0x50
+                | 0x54..=0x57
+                | 0xc2
+                | 0xc6
+                | 0xae
+                    if width == Dword =>
+                {
+                    if repeat
+                        && !matches!(
+                            second,
+                            0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x51 | 0x58 | 0x59 | 0x5c
+                                ..=0x5f | 0xc2
+                        )
+                    {
+                        return Err(bad);
+                    }
+                    let (reg, rm) = r.modrm()?;
+                    src = rm;
+                    let imm = if matches!(second, 0xc2 | 0xc6) {
+                        r.byte()?
+                    } else {
+                        0
+                    };
+                    Op::Numeric(NumericOp::Sse {
+                        opcode: second,
+                        reg,
+                        scalar: repeat,
+                        imm,
+                    })
+                }
+                _ if repeat => return Err(bad),
+                0x77 if width == Dword => Op::Numeric(NumericOp::Emms),
+                0x6e
+                | 0x6f
+                | 0x7e
+                | 0x7f
+                | 0x74..=0x76
+                | 0x64..=0x66
+                | 0xdb
+                | 0xdf
+                | 0xeb
+                | 0xef
+                | 0xd5
+                | 0xe5
+                | 0xfc..=0xfe
+                | 0xf8..=0xfa
+                | 0xec
+                | 0xed
+                | 0xdc
+                | 0xdd
+                | 0xe8
+                | 0xe9
+                | 0xd8
+                | 0xd9
+                    if width == Dword =>
+                {
+                    let (reg, rm) = r.modrm()?;
+                    src = rm;
+                    Op::Numeric(NumericOp::Mmx {
+                        opcode: second,
+                        reg,
+                    })
+                }
                 0x80..=0x8f if width == Dword => {
                     let rel = r.word()?;
                     src = Imm(r.pc.wrapping_add(rel));

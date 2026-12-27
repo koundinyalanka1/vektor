@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 mod decode;
 mod flags;
+mod numeric;
 use flags::Kind;
 pub use flags::LazyFlags;
+use numeric::NumericOp;
+pub use numeric::NumericState;
 use vektor_common::{Bus, CodeStamp, Fault, GuestResult};
 
 pub const EAX: usize = 0;
@@ -118,6 +121,7 @@ enum Shift {
 }
 #[derive(Debug, Clone, Copy)]
 enum Op {
+    Numeric(NumericOp),
     And,
     Or,
     Not,
@@ -169,6 +173,7 @@ impl MicroOp {
                 | Op::Return
                 | Op::Branch(_)
         ) || matches!(self.dst, Source::Mem(_))
+            || matches!((self.op, self.src), (Op::Numeric(_), Source::Mem(_)))
     }
 }
 #[derive(Clone, Copy)]
@@ -295,6 +300,7 @@ pub struct X86Cpu {
     pub fs_base: u32,
     pub gpr: [u32; 8],
     pub flags: LazyFlags,
+    pub numeric: NumericState,
 }
 impl X86Cpu {
     pub fn new(eip: u32, esp: u32) -> Self {
@@ -345,6 +351,7 @@ impl X86Cpu {
         let width = i.width;
         let mask = width.mask();
         let b = match (i.op, i.src) {
+            (Op::Numeric(_), _) => 0,
             (Op::Lea, Source::Mem(a)) => a.offset(self),
             (Op::Extend(src, signed), operand) => {
                 let raw = operand.read(self, bus, src)?;
@@ -355,6 +362,7 @@ impl X86Cpu {
         };
         match i.op {
             Op::Nop => (),
+            Op::Numeric(op) => self.execute_numeric(op, i.src, bus)?,
             Op::Mov | Op::Lea | Op::Extend(..) => i.dst.write(b, self, bus, width)?,
             Op::Set(cc) => {
                 let v = self.flags.condition(cc);
@@ -491,6 +499,7 @@ impl X86Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod numeric;
     struct Flat(Vec<u8>, u64);
     impl Bus for Flat {
         fn fetch8(&self, va: u32) -> GuestResult<u8> {
@@ -503,23 +512,30 @@ mod tests {
             })
         }
         fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()> {
-            out.copy_from_slice(&self.0[va as usize..][..out.len()]);
+            let data = self
+                .0
+                .get(va as usize..)
+                .and_then(|tail| tail.get(..out.len()))
+                .ok_or(Fault::Read(va))?;
+            out.copy_from_slice(data);
             Ok(())
         }
         fn write_bytes(&mut self, va: u32, data: &[u8]) -> GuestResult<()> {
-            self.0[va as usize..][..data.len()].copy_from_slice(data);
+            self.0
+                .get_mut(va as usize..)
+                .and_then(|tail| tail.get_mut(..data.len()))
+                .ok_or(Fault::Write(va))?
+                .copy_from_slice(data);
             self.1 += 1;
             Ok(())
         }
         fn read32(&mut self, va: u32) -> GuestResult<u32> {
-            Ok(u32::from_le_bytes(
-                self.0[va as usize..][..4].try_into().unwrap(),
-            ))
+            let mut value = [0; 4];
+            self.read_bytes(va, &mut value)?;
+            Ok(u32::from_le_bytes(value))
         }
         fn write32(&mut self, va: u32, v: u32) -> GuestResult<()> {
-            self.0[va as usize..][..4].copy_from_slice(&v.to_le_bytes());
-            self.1 += 1;
-            Ok(())
+            self.write_bytes(va, &v.to_le_bytes())
         }
     }
     #[test]

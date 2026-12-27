@@ -65,3 +65,33 @@ fn fault_is_sticky() {
         );
     }
 }
+
+#[test]
+fn mixed_numeric_guest_writes_scanout_through_the_kernel_alias() {
+    let mut file = probe::xbe();
+    // Keep the probe's AvSetDisplayMode call and EDI setup. Compute four
+    // pixels in the guest using the same memory as the display controller.
+    let entry = 0x1000 + 6 * 5 + 6 + 5;
+    let code = [
+        0xd9, 0xe8, // FLD1
+        0xd9, 0xc0, // FLD st(0)
+        0xde, 0xc1, // FADDP
+        0xd9, 0x1f, // FSTP dword [edi]
+        0xf3, 0x0f, 0x10, 0x07, // MOVSS xmm0,[edi]
+        0x0f, 0xc6, 0xc0, 0, // SHUFPS broadcast
+        0x0f, 0x59, 0xc0, // MULPS
+        0x0f, 0x2c, 0xc0, // CVTTPS2PI mm0,xmm0
+        0x0f, 0xfe, 0xc0, // PADDD mm0,mm0
+        0x0f, 0x7f, 0x07, // MOVQ [edi],mm0
+        0x0f, 0xef, 0xc0, // PXOR mm0,mm0
+        0x0f, 0x7f, 0x47, 8, // MOVQ [edi+8],mm0
+        0x0f, 0x77, // EMMS
+        0xd9, 0xe8, 0xdb, 0x5f, 12, // FLD1 and FISTP
+        0x6a, 0, 0xff, 0x15, 4, 0x18, 1, 0, // HalReturnToFirmware
+    ];
+    file[entry..entry + code.len()].copy_from_slice(&code);
+    let mut core = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.state(), State::Halted);
+    assert_eq!(&core.video()[..4], &[8, 8, 0, 1]);
+}
