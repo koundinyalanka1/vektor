@@ -1,7 +1,7 @@
 //! One physical inventory for contiguous regions, private thread data and
 //! identity-mapped user reservations. Endpoints in the free map are exclusive.
 use super::{ACCESS, INVALID, NO_MEMORY, NOT_SUPPORTED};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vektor_mem::{KERNEL, PAGE, Permissions, XboxMemory};
 const STEP: u32 = PAGE as u32;
 const RESERVE: u32 = 0x2000;
@@ -12,6 +12,7 @@ const CONFLICT: u32 = 0xc0000018;
 const UNCOMMITTED: u32 = 0xc000002d;
 enum Kind {
     Internal,
+    Pool { stride: u32, tags: Vec<Option<u32>> },
     Physical(u32),
     Virtual(Vec<u32>),
 }
@@ -23,6 +24,7 @@ pub(super) struct MemoryManager {
     initial: (u32, u32),
     free: BTreeMap<u32, u32>,
     used: BTreeMap<u32, Region>,
+    available: BTreeSet<(u32, u32)>,
 }
 fn permissions(protect: u32) -> Result<Option<Permissions>, u32> {
     if protect & !0x6ff != 0 {
@@ -50,6 +52,7 @@ impl MemoryManager {
             initial: (start, limit),
             free,
             used: BTreeMap::new(),
+            available: BTreeSet::new(),
         }
     }
     fn claim(&mut self, n: u32, low: u32, high: u32, alignment: u32, kind: Kind) -> Option<u32> {
@@ -90,6 +93,70 @@ impl MemoryManager {
             end = next
         }
         self.free.insert(start, end);
+    }
+    // Small blocks share a size-class page, large blocks own an entire
+    // contiguous run. Host metadata cannot be forged by guest writes.
+    pub fn pool(&mut self, bytes: u32, tag: u32) -> Option<u32> {
+        let stride = if bytes <= STEP {
+            bytes.max(32).next_power_of_two()
+        } else {
+            bytes.checked_next_multiple_of(STEP)?
+        };
+        if let Some(&(size, base)) = self.available.range((stride, 0)..).next() {
+            if size == stride {
+                let Kind::Pool { tags, .. } = &mut self.used.get_mut(&base)?.kind else {
+                    return None;
+                };
+                let i = tags.iter().position(Option::is_none)?;
+                tags[i] = Some(tag);
+                if tags.iter().all(Option::is_some) {
+                    self.available.remove(&(size, base));
+                }
+                return Some(KERNEL + base + stride * i as u32);
+            }
+        }
+        let count = STEP.max(stride) / stride;
+        let mut tags = vec![None; count as usize];
+        tags[0] = Some(tag);
+        let base = self.claim(stride, 0, u32::MAX, STEP, Kind::Pool { stride, tags })?;
+        if count > 1 {
+            self.available.insert((stride, base));
+        }
+        Some(KERNEL + base)
+    }
+    pub fn pool_size(&self, addr: u32) -> Option<u32> {
+        let pa = addr.checked_sub(KERNEL)?;
+        let (&base, r) = self.used.range(..=pa).next_back()?;
+        let Kind::Pool { stride, tags } = &r.kind else {
+            return None;
+        };
+        let offset = pa - base;
+        if offset % stride != 0 {
+            return None;
+        }
+        tags.get((offset / stride) as usize)?.map(|_| *stride)
+    }
+    pub fn free_pool(&mut self, addr: u32) -> bool {
+        let Some(stride) = self.pool_size(addr) else {
+            return false;
+        };
+        let pa = addr - KERNEL;
+        let base = pa & !(STEP - 1);
+        let Some(Region {
+            kind: Kind::Pool { tags, .. },
+            ..
+        }) = self.used.get_mut(&base)
+        else {
+            return false;
+        };
+        tags[((pa - base) / stride) as usize] = None;
+        if tags.iter().all(Option::is_none) {
+            self.available.remove(&(stride, base));
+            self.release(base);
+        } else {
+            self.available.insert((stride, base));
+        }
+        true
     }
     pub fn private(&mut self, n: u32) -> Option<u32> {
         self.claim(n, 0, u32::MAX, STEP, Kind::Internal)
@@ -251,6 +318,13 @@ impl MemoryManager {
             r.size.encode(out);
             match &r.kind {
                 Kind::Internal => out.push(0),
+                Kind::Pool { stride, tags } => {
+                    out.push(3);
+                    stride.encode(out);
+                    for tag in tags {
+                        tag.encode(out);
+                    }
+                }
                 Kind::Physical(protect) => {
                     out.push(1);
                     protect.encode(out);
@@ -302,6 +376,26 @@ impl MemoryManager {
                         pages.push(p);
                     }
                     Kind::Virtual(pages)
+                }
+                3 if input.version() >= 12 => {
+                    let stride = input.read::<u32>()?;
+                    if stride < 32
+                        || stride.max(STEP) != size
+                        || (stride < STEP && !stride.is_power_of_two())
+                    {
+                        return Err(Corrupt);
+                    }
+                    let mut tags = Vec::new();
+                    for _ in 0..size / stride {
+                        tags.push(input.read::<Option<u32>>()?);
+                    }
+                    if tags.iter().all(Option::is_none) {
+                        return Err(Corrupt);
+                    }
+                    if tags.iter().any(Option::is_none) {
+                        result.available.insert((stride, base));
+                    }
+                    Kind::Pool { stride, tags }
                 }
                 _ => return Err(Corrupt),
             };
@@ -358,4 +452,30 @@ mod tests {
         m.virtual_call(199, &[p, len, RELEASE], &mut ram).unwrap();
         assert_eq!(m.contiguous(0x4000, 0, u32::MAX, 0, 4), KERNEL + base);
     }
+}
+
+#[test]
+fn tagged_pool_reclaims_partial_pages_and_survives_restore() {
+    use vektor_common::snapshot::Decoder;
+    let mut m = MemoryManager::new(0x3000, 0x6000);
+    let a = m.pool(21, 0x12345678).unwrap();
+    let b = m.pool(32, 0).unwrap();
+    assert_eq!(b, a + 32);
+    let big = m.pool(4097, 1).unwrap();
+    assert_eq!(m.pool_size(big), Some(8192));
+    assert_eq!(m.pool(1024, 1), None);
+    m.free_contiguous(a);
+    assert_eq!(m.pool_size(a), Some(32));
+    assert!(!m.free_pool(b + 4));
+    assert!(m.free_pool(a));
+    assert!(!m.free_pool(a));
+    let mut state = Vec::new();
+    m.save(&mut state);
+    let mut restored = m.restore(&mut Decoder::new(&state)).unwrap();
+    assert_eq!(restored.pool(1, 0), Some(a));
+    assert!(!restored.free_pool(big + 4096));
+    for p in [b, big, a] {
+        assert!(restored.free_pool(p));
+    }
+    assert_eq!(restored.contiguous(12288, 0, u32::MAX, 0, 4), a);
 }

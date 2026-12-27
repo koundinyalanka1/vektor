@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod deferred;
 mod memory;
+mod rtl;
 mod storage;
 mod threads;
 use std::{collections::VecDeque, path::PathBuf};
@@ -70,6 +71,10 @@ macro_rules! exports {
 }
 exports! {
     3=>AvSetDisplayMode(Stdcall,6),
+    14=>ExAllocatePool(Stdcall,1),
+    15=>ExAllocatePoolWithTag(Stdcall,2),
+    17=>ExFreePool(Stdcall,1),
+    23=>ExQueryPoolBlockSize(Stdcall,1),
     46=>HalReadWritePCISpace(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
@@ -122,16 +127,60 @@ exports! {
     234=>NtWaitForSingleObjectEx(Stdcall,4),
     235=>NtWaitForMultipleObjectsEx(Stdcall,6),
     236=>NtWriteFile(Stdcall,8),
+    238=>NtYieldExecution(Stdcall,0),
     254=>PsCreateSystemThread(Stdcall,5),
     255=>PsCreateSystemThreadEx(Stdcall,10),
     258=>PsTerminateSystemThread(Stdcall,1),
-    238=>NtYieldExecution(Stdcall,0),
+    260=>RtlAnsiStringToUnicodeString(Stdcall,3),
+    261=>RtlAppendStringToString(Stdcall,2),
+    262=>RtlAppendUnicodeStringToString(Stdcall,2),
+    263=>RtlAppendUnicodeToString(Stdcall,2),
+    267=>RtlCharToInteger(Stdcall,3),
+    268=>RtlCompareMemory(Stdcall,3),
+    269=>RtlCompareMemoryUlong(Stdcall,3),
+    270=>RtlCompareString(Stdcall,3),
+    271=>RtlCompareUnicodeString(Stdcall,3),
+    272=>RtlCopyString(Stdcall,2),
+    273=>RtlCopyUnicodeString(Stdcall,2),
+    274=>RtlCreateUnicodeString(Stdcall,2),
+    275=>RtlDowncaseUnicodeChar(Stdcall,1),
+    276=>RtlDowncaseUnicodeString(Stdcall,3),
     277=>RtlEnterCriticalSection(Stdcall,1),
     278=>RtlEnterCriticalSectionAndRegion(Stdcall,1),
+    279=>RtlEqualString(Stdcall,3),
+    280=>RtlEqualUnicodeString(Stdcall,3),
+    281=>RtlExtendedIntegerMultiply(Stdcall,3),
+    282=>RtlExtendedLargeIntegerDivide(Stdcall,4),
+    283=>RtlExtendedMagicDivide(Stdcall,5),
+    284=>RtlFillMemory(Stdcall,3),
+    285=>RtlFillMemoryUlong(Stdcall,3),
+    286=>RtlFreeAnsiString(Stdcall,1),
+    287=>RtlFreeUnicodeString(Stdcall,1),
+    289=>RtlInitAnsiString(Stdcall,2),
+    290=>RtlInitUnicodeString(Stdcall,2),
     291=>RtlInitializeCriticalSection(Stdcall,1),
+    292=>RtlIntegerToChar(Stdcall,4),
+    293=>RtlIntegerToUnicodeString(Stdcall,3),
     294=>RtlLeaveCriticalSection(Stdcall,1),
     295=>RtlLeaveCriticalSectionAndRegion(Stdcall,1),
+    296=>RtlLowerChar(Stdcall,1),
+    297=>RtlMapGenericMask(Stdcall,2),
+    298=>RtlMoveMemory(Stdcall,3),
+    299=>RtlMultiByteToUnicodeN(Stdcall,5),
+    300=>RtlMultiByteToUnicodeSize(Stdcall,3),
     306=>RtlTryEnterCriticalSection(Stdcall,1),
+    307=>RtlUlongByteSwap(Fastcall,1),
+    308=>RtlUnicodeStringToAnsiString(Stdcall,3),
+    309=>RtlUnicodeStringToInteger(Stdcall,3),
+    310=>RtlUnicodeToMultiByteN(Stdcall,5),
+    311=>RtlUnicodeToMultiByteSize(Stdcall,3),
+    313=>RtlUpcaseUnicodeChar(Stdcall,1),
+    314=>RtlUpcaseUnicodeString(Stdcall,3),
+    315=>RtlUpcaseUnicodeToMultiByteN(Stdcall,5),
+    316=>RtlUpperChar(Stdcall,1),
+    317=>RtlUpperString(Stdcall,2),
+    318=>RtlUshortByteSwap(Fastcall,1),
+    320=>RtlZeroMemory(Stdcall,2),
 }
 pub fn link(mem: &mut XboxMemory, slots: &[(u32, u16)]) -> GuestResult<()> {
     for &(va, n) in slots {
@@ -310,6 +359,17 @@ impl KernelState {
                 };
                 0
             }
+            14 | 15 => self
+                .memory
+                .pool(a[0], if n == 15 { a[1] } else { 0 })
+                .unwrap_or(0),
+            17 => {
+                if !self.memory.free_pool(a[0]) {
+                    return Err(Fault::Write(a[0]));
+                }
+                0
+            }
+            23 => self.memory.pool_size(a[0]).unwrap_or(0),
             46 => {
                 effect = Effect::Pci([a[0], a[1], a[2], a[3], a[4], a[5]]);
                 0
@@ -410,6 +470,41 @@ impl KernelState {
                     Ok(h) => self.storage.call(n, &a, mem, h),
                     Err(status) => status,
                 }
+            }
+            260..=263
+            | 267..=276
+            | 279
+            | 280
+            | 284..=287
+            | 289
+            | 290
+            | 292
+            | 293
+            | 296..=300
+            | 307..=311
+            | 313..=318
+            | 320 => self.rtl(n, &a, mem)?,
+            281..=283 => {
+                let x = u64::from(a[0]) | (u64::from(a[1]) << 32);
+                let y = u64::from(a[2]);
+                let v = match n {
+                    281 => x.wrapping_mul(a[2] as i32 as u64),
+                    282 => {
+                        let quotient = x.checked_div(y).ok_or(Fault::Divide { eip: cpu.eip })?;
+                        if a[3] != 0 {
+                            mem.write_word(a[3], (x % y) as u32)?;
+                        }
+                        quotient
+                    }
+                    _ => {
+                        let m = y | (u64::from(a[3]) << 32);
+                        let product = u128::from((x as i64).unsigned_abs()) * u128::from(m);
+                        let q = (product >> (64 + (a[4] & 63))) as u64;
+                        if (x as i64) < 0 { q.wrapping_neg() } else { q }
+                    }
+                };
+                cpu.gpr[EDX] = (v >> 32) as u32;
+                v as u32
             }
             238 => {
                 effect = Effect::Yield;
