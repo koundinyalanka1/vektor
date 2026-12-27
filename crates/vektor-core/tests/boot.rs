@@ -161,3 +161,47 @@ fn gp_scratch_to_ep_fifo_matches_each_half_volume_sample_and_replays() {
     }
     assert_eq!(dma.state(), State::Halted);
 }
+
+#[test]
+fn disc_and_mounted_folder_listings_preserve_names_and_reject_ambiguity() {
+    use std::fs;
+    use vektor_loader::Media;
+    let root = std::env::temp_dir().join(format!("vektor-disc-list-{}", std::process::id()));
+    fs::create_dir_all(root.join("Art")).unwrap();
+    let image = root.join("guest.xiso");
+    let mut disc = probe::xiso();
+    let table = 34 * 2048;
+    disc[table] = 8;
+    disc[table + 32 + 12] = 0x10;
+    disc[table + 32 + 13] = 3;
+    disc[table + 32 + 14..table + 32 + 17].copy_from_slice(b"Art");
+    fs::write(&image, &disc).unwrap();
+    let (xbe, mut media) = Media::load(&image).unwrap();
+    let entries = media.list(&[]).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "Art");
+    assert!(entries[0].directory);
+    assert!(media.list(&["art"]).unwrap().is_empty());
+    assert!(media.open(&["Art"]).is_err());
+    assert_eq!(entries[1].name, "DeFaUlT.XbE");
+    assert_eq!(entries[1].size, xbe.len() as u64);
+    assert!(media.list(&["default.xbe"]).is_err());
+    drop(media);
+    fs::remove_file(image).unwrap();
+    fs::write(root.join("DeFaUlT.XbE"), &xbe).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&root, root.join("recursive")).unwrap();
+    let (_, mut folder) = Media::load(&root).unwrap();
+    assert_eq!(entries, folder.list(&[]).unwrap());
+    assert!(folder.list(&[".."]).is_err());
+    assert!(folder.list(&["recursive"]).is_err());
+    assert!(folder.list(&["ART"]).unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+    disc[table + 32 + 12] = 0;
+    disc[table + 32 + 13] = 11;
+    disc[table + 32 + 14..table + 32 + 25].copy_from_slice(b"default.xbe");
+    assert!(from_disc(&mut Cursor::new(&disc)).is_err());
+    disc[table + 32 + 14] = b'x';
+    disc[table + 32 + 4..table + 32 + 8].fill(255);
+    assert!(from_disc(&mut Cursor::new(&disc)).is_err());
+}

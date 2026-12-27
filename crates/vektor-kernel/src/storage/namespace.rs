@@ -26,7 +26,7 @@ impl Default for Namespace {
     }
 }
 
-fn counted(mem: &XboxMemory, ptr: u32) -> Nt<String> {
+pub(super) fn counted(mem: &XboxMemory, ptr: u32) -> Nt<String> {
     let mut name = [0; 8];
     mem.copy_from_guest(ptr, &mut name).map_err(|_| ACCESS)?;
     let len = u16::from_le_bytes([name[0], name[1]]);
@@ -123,6 +123,18 @@ impl Storage {
         Ok(format!("/??/{s}"))
     }
     pub(super) fn key(&self, mem: &XboxMemory, attrs: u32) -> Nt<String> {
+        let (parent, name) = attributes(mem, attrs)?;
+        if let Some(file) = self.files.get(&parent) {
+            if !file.key.ends_with('/') {
+                return Err(INVALID_HANDLE);
+            }
+            let part = counted(mem, name)?;
+            if part.starts_with('/') {
+                return Err(INVALID_NAME);
+            }
+            let key = format!("{}{}", file.key, part.strip_suffix('/').unwrap_or(&part));
+            return valid_key(&key).then_some(key).ok_or(INVALID_NAME);
+        }
         let path = self.object_name(mem, attrs)?;
         if path.starts_with("/device/") {
             return device(&path, &self.title);
@@ -130,10 +142,17 @@ impl Storage {
         let path = path.strip_prefix("/??/").unwrap_or(&path);
         let (drive, tail) = path.split_once('/').unwrap_or((path, ""));
         let base = self.namespace.links.get(&letter(drive)?).ok_or(MISSING)?;
+        if tail.starts_with('/') {
+            return Err(INVALID_NAME);
+        }
         let key = if tail.is_empty() {
             base.clone()
         } else {
-            format!("{}/{tail}", base.trim_end_matches('/'))
+            format!(
+                "{}/{}",
+                base.trim_end_matches('/'),
+                tail.strip_suffix('/').unwrap_or(tail)
+            )
         };
         valid_key(&key).then_some(key).ok_or(INVALID_NAME)
     }

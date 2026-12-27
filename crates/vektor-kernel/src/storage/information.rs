@@ -201,6 +201,19 @@ impl Storage {
         }
     }
     fn attributes(&mut self, key: &str) -> Nt<Metadata> {
+        match self.file_attributes(key) {
+            Err(code @ (DENIED | MISSING)) if key.len() < 1024 => {
+                let path = format!("{key}/");
+                if self.folder_exists(&path)? {
+                    Ok(Metadata::new(&path, 0))
+                } else {
+                    Err(code)
+                }
+            }
+            result => result,
+        }
+    }
+    fn file_attributes(&mut self, key: &str) -> Nt<Metadata> {
         let size = if key.ends_with('/') {
             0
         } else if let Some(path) = key.strip_prefix("d/") {

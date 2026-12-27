@@ -185,6 +185,7 @@ exports! {
     204=>NtProtectVirtualMemory(Stdcall,4),
     205=>NtPulseEvent(Stdcall,2),
     206=>NtQueueApcThread(Stdcall,5),
+    207=>NtQueryDirectoryFile(Stdcall,10),
     208=>NtQueryDirectoryObject(Stdcall,6),
     209=>NtQueryEvent(Stdcall,2),
     210=>NtQueryFullAttributesFile(Stdcall,2),
@@ -671,6 +672,7 @@ impl KernelState {
             219 | 236 if a[1] != 0 || a[2] != 0 => {
                 self.submit_io(t, n, &a, mem).unwrap_or_else(|e| e)
             }
+            207 => self.query_directory(t, &a, mem).unwrap_or_else(|e| e),
             196 => self.device_control(t, &a, mem).unwrap_or_else(|e| e),
             198 | 210 | 211 | 218 | 226 => {
                 self.storage.information(n, &a, mem).unwrap_or_else(|e| e)

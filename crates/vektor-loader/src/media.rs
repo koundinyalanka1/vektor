@@ -56,40 +56,57 @@ impl Volume {
         }
         Err(invalid("expected XBE or Xbox XDVDFS disc"))
     }
-    fn lookup(&self, file: &mut (impl Read + Seek), parts: &[&str]) -> io::Result<Extent> {
-        let mut current = self.root;
-        for (i, part) in parts.iter().enumerate() {
-            let data = current.bytes(file, 256 * 1024)?;
-            let mut work = vec![0];
-            let mut seen = vec![false; data.len().div_ceil(4)];
-            let mut found = None;
-            while let Some(offset) = work.pop() {
-                let node = slice(&data, offset, 14)?;
-                if std::mem::replace(&mut seen[offset / 4], true) {
-                    return Err(invalid("directory cycle"));
-                }
-                let name = slice(&data, offset + 14, node[13] as usize)?;
-                if name.eq_ignore_ascii_case(part.as_bytes()) {
-                    if (node[12] & 0x10 != 0) != (i + 1 < parts.len()) {
-                        return Err(invalid("incorrect directory type"));
-                    }
-                    if found.is_some() {
-                        return Err(invalid("ambiguous disc name"));
-                    }
-                    found = Some(Extent::new(
-                        self.base,
-                        word(node, 4)?,
-                        word(node, 8)?,
-                        self.total,
-                    )?);
-                }
-                for ptr in node[..4].chunks_exact(2) {
-                    let child = u16::from_le_bytes(ptr.try_into().unwrap());
-                    if child != 0 {
-                        work.push(child as usize * 4)
-                    }
+    /// XDVDFS directory nodes form a tree of four-byte offsets. Share
+    /// cycle, extent and name checks between lookup and enumeration.
+    fn visit(
+        &self,
+        file: &mut (impl Read + Seek),
+        dir: Extent,
+        mut f: impl FnMut(&[u8], bool, Extent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let data = dir.bytes(file, 256 * 1024)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut work = vec![0];
+        let mut seen = vec![false; data.len().div_ceil(4)];
+        while let Some(offset) = work.pop() {
+            let node = slice(&data, offset, 14)?;
+            if std::mem::replace(&mut seen[offset / 4], true) {
+                return Err(invalid("directory cycle"));
+            }
+            let name = slice(&data, offset + 14, node[13] as usize)?;
+            let entry = Extent::new(self.base, word(node, 4)?, word(node, 8)?, self.total)?;
+            f(name, node[12] & 0x10 != 0, entry)?;
+            for ptr in node[..4].chunks_exact(2) {
+                let child = u16::from_le_bytes(ptr.try_into().unwrap());
+                if child != 0 {
+                    work.push(child as usize * 4)
                 }
             }
+        }
+        Ok(())
+    }
+    fn lookup(
+        &self,
+        file: &mut (impl Read + Seek),
+        parts: &[&str],
+        directory: bool,
+    ) -> io::Result<Extent> {
+        let mut current = self.root;
+        for (i, part) in parts.iter().enumerate() {
+            let mut found = None;
+            self.visit(file, current, |name, is_dir, extent| {
+                if name.eq_ignore_ascii_case(part.as_bytes()) {
+                    if is_dir != (directory || i + 1 < parts.len()) {
+                        return Err(invalid("incorrect directory type"));
+                    }
+                    if found.replace(extent).is_some() {
+                        return Err(invalid("ambiguous disc name"));
+                    }
+                }
+                Ok(())
+            })?;
             current = found.ok_or(io::ErrorKind::NotFound)?;
         }
         Ok(current)
@@ -97,7 +114,7 @@ impl Volume {
 }
 pub fn from_disc(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
     Volume::mount(file)?
-        .lookup(file, &["default.xbe"])?
+        .lookup(file, &["default.xbe"], false)?
         .bytes(file, MAX_XBE)
 }
 
@@ -136,7 +153,7 @@ pub fn regular_component(path: &Path) -> io::Result<fs::Metadata> {
     }
     Ok(meta)
 }
-fn loose(root: &Path, parts: &[&str]) -> io::Result<PathBuf> {
+fn loose(root: &Path, parts: &[&str], directory: bool) -> io::Result<PathBuf> {
     let mut path = root.to_owned();
     for (i, part) in parts.iter().enumerate() {
         let mut found = None;
@@ -151,7 +168,7 @@ fn loose(root: &Path, parts: &[&str]) -> io::Result<PathBuf> {
         }
         path = found.ok_or(io::ErrorKind::NotFound)?;
         let meta = regular_component(&path)?;
-        if meta.is_file() != (i + 1 == parts.len()) {
+        if meta.is_file() != (!directory && i + 1 == parts.len()) {
             return Err(invalid("incorrect path type"));
         }
     }
@@ -166,6 +183,52 @@ enum Source {
     Disc(File, Volume),
 }
 pub struct Media(Source);
+
+/// Guest-visible metadata only. A listing never exposes host paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub directory: bool,
+    pub size: u64,
+}
+
+pub fn list_folder(path: &Path) -> io::Result<Vec<DirectoryEntry>> {
+    if !regular_component(path)?.is_dir() {
+        return Err(invalid("expected a directory"));
+    }
+    let mut entries = Vec::new();
+    for (n, item) in fs::read_dir(path)?.enumerate() {
+        if n >= 16384 {
+            return Err(invalid("directory entry limit"));
+        }
+        let item = item?;
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        if !valid_component(&name) {
+            continue;
+        }
+        let Ok(meta) = regular_component(&item.path()) else {
+            continue;
+        };
+        entries.push(DirectoryEntry {
+            name,
+            directory: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+        });
+    }
+    sorted(entries)
+}
+fn sorted(mut entries: Vec<DirectoryEntry>) -> io::Result<Vec<DirectoryEntry>> {
+    entries.sort_by_cached_key(|e| e.name.to_ascii_lowercase());
+    if entries
+        .windows(2)
+        .any(|w| w[0].name.eq_ignore_ascii_case(&w[1].name))
+    {
+        return Err(invalid("ambiguous filename"));
+    }
+    Ok(entries)
+}
 pub struct Asset {
     file: File,
     range: Extent,
@@ -201,7 +264,7 @@ impl Media {
     pub fn load(path: &Path) -> io::Result<(Vec<u8>, Self)> {
         let path = path.canonicalize()?;
         let path = if path.is_dir() {
-            loose(&path, &["default.xbe"])?
+            loose(&path, &["default.xbe"], false)?
         } else {
             path
         };
@@ -224,9 +287,38 @@ impl Media {
         } else {
             let volume = Volume::mount(&mut file)?;
             let data = volume
-                .lookup(&mut file, &["default.xbe"])?
+                .lookup(&mut file, &["default.xbe"], false)?
                 .bytes(&mut file, MAX_XBE)?;
             Ok((data, Self(Source::Disc(file, volume))))
+        }
+    }
+    pub fn list(&mut self, parts: &[&str]) -> io::Result<Vec<DirectoryEntry>> {
+        if parts.len() > 32 || !parts.iter().all(|s| valid_component(s)) {
+            return Err(invalid("invalid directory path"));
+        }
+        match &mut self.0 {
+            Source::Folder(root) => list_folder(&loose(root, parts, true)?),
+            Source::Disc(file, volume) => {
+                let dir = volume.lookup(file, parts, true)?;
+                let mut entries = Vec::new();
+                volume.visit(file, dir, |raw, directory, extent| {
+                    let Ok(name) = std::str::from_utf8(raw) else {
+                        return Ok(());
+                    };
+                    if valid_component(name) {
+                        if entries.len() >= 16384 {
+                            return Err(invalid("directory entry limit"));
+                        }
+                        entries.push(DirectoryEntry {
+                            name: name.to_string(),
+                            directory,
+                            size: if directory { 0 } else { extent.size },
+                        });
+                    }
+                    Ok(())
+                })?;
+                sorted(entries)
+            }
         }
     }
     pub fn open(&mut self, parts: &[&str]) -> io::Result<Asset> {
@@ -235,7 +327,7 @@ impl Media {
         }
         match &mut self.0 {
             Source::Folder(root) => {
-                let file = File::open(loose(root, parts)?)?;
+                let file = File::open(loose(root, parts, false)?)?;
                 let range = Extent {
                     offset: 0,
                     size: file.metadata()?.len(),
@@ -243,7 +335,7 @@ impl Media {
                 Ok(Asset { file, range })
             }
             Source::Disc(file, volume) => {
-                let range = volume.lookup(file, parts)?;
+                let range = volume.lookup(file, parts, false)?;
                 Ok(Asset {
                     file: file.try_clone()?,
                     range,

@@ -1,7 +1,9 @@
 //! Bounded, little-endian XBE and XDVDFS readers. No firmware or SDK required.
 #![forbid(unsafe_code)]
 mod media;
-pub use media::{Asset, Media, from_disc, open, regular_component, valid_component};
+pub use media::{
+    Asset, DirectoryEntry, Media, from_disc, list_folder, open, regular_component, valid_component,
+};
 use std::io;
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::{Permissions, RO, XboxMemory};
