@@ -1,4 +1,4 @@
-//! Flat 32-bit privilege changes, interrupt stack selection and I/O checks.
+//! Protected-mode privilege changes, interrupt stack selection and I/O checks.
 use super::*;
 
 pub(super) fn pair(bus: &impl Bus, address: u32) -> GuestResult<[u32; 2]> {
@@ -18,9 +18,6 @@ fn fault(selector: u16, vector: u8) -> Fault {
     }
 }
 impl Descriptor {
-    fn flat(self) -> bool {
-        self.base == 0 && self.limit == u32::MAX && self.rights & 0x400000 != 0
-    }
     fn dpl(self) -> u16 {
         ((self.rights >> 13) & 3) as u16
     }
@@ -82,12 +79,7 @@ impl X86Cpu {
                         sel & 3 <= self.cpl() && d.dpl() == self.cpl()
                     }
             }
-            2 => {
-                d.flat()
-                    && d.dpl() == self.cpl()
-                    && sel & 3 == self.cpl()
-                    && d.accessible(sel, true)
-            }
+            2 => d.dpl() == self.cpl() && sel & 3 == self.cpl() && d.accessible(sel, true),
             _ => d.accessible(self.effective_selector(sel), false),
         };
         if !ok {
@@ -130,26 +122,67 @@ impl X86Cpu {
         }
         Ok(())
     }
-    fn check_stack(&self, bus: &impl Bus, ss: u16, level: u16, from_task: bool) -> GuestResult<()> {
+    fn check_stack(
+        &self,
+        bus: &impl Bus,
+        ss: u16,
+        level: u16,
+        from_task: bool,
+    ) -> GuestResult<Descriptor> {
         let bad = fault(ss, if from_task { 10 } else { 13 });
         let d = self.descriptor(bus, ss)?.ok_or(bad)?;
-        if !d.flat() || d.dpl() != level || ss & 3 != level || !d.accessible(ss, true) {
+        if d.dpl() != level || ss & 3 != level || !d.accessible(ss, true) {
             return Err(bad);
         }
         if !d.present() {
             return Err(fault(ss, 12));
         }
-        Ok(())
+        Ok(d)
     }
-    fn task_stack(&self, bus: &impl Bus, level: u16) -> GuestResult<(u32, u16)> {
+    fn task_stack(&self, bus: &impl Bus, level: u16) -> GuestResult<(u32, u16, Descriptor)> {
         let at = 4 + u32::from(level) * 8;
         let t = self
             .task(bus)?
             .filter(|t| t.limit >= at + 7)
             .ok_or_else(|| fault(self.system.tr, 10))?;
         let [sp, ss] = pair(bus, t.base.wrapping_add(at))?;
-        self.check_stack(bus, ss as u16, level, true)?;
-        Ok((sp, ss as u16))
+        let d = self.check_stack(bus, ss as u16, level, true)?;
+        Ok((sp, ss as u16, d))
+    }
+    // Temporarily select the target stack bounds for the entire write.
+    // Neither a page fault nor #SS may commit a partial switch.
+    fn switch_frame(
+        &mut self,
+        bus: &mut impl Bus,
+        level: u16,
+        (sp, ss, d): (u32, u16, Descriptor),
+        width: Width,
+        slots: &[u32],
+    ) -> GuestResult<()> {
+        let old = (
+            self.gpr[ESP],
+            self.system.selectors[2],
+            self.system.bases[2],
+            self.system.bounds[2],
+            self.system.shadow,
+        );
+        self.set_access(bus, level);
+        self.install(2, ss, d.base);
+        self.system.bounds[2] = d.into();
+        self.system.shadow = 0;
+        self.gpr[ESP] = sp;
+        if let Err(e) = self.save_frame(bus, width, slots) {
+            (
+                self.gpr[ESP],
+                self.system.selectors[2],
+                self.system.bases[2],
+                self.system.bounds[2],
+                self.system.shadow,
+            ) = old;
+            self.configure_pages(bus);
+            return Err(e);
+        }
+        Ok(())
     }
     /// A call gate fixes the destination offset and operand size. Its selector
     /// privilege governs access to the gate, separately from the target code.
@@ -201,26 +234,19 @@ impl X86Cpu {
                     if level == self.cpl() {
                         self.save_frame(bus, w, &return_address)?;
                     } else {
-                        let (sp, ss) = self.task_stack(bus, level)?;
+                        let stack = self.task_stack(bus, level)?;
                         let count = (hi & 31) as usize;
                         let old_sp = self.gpr[ESP];
                         let mut frame = [0u32; 35];
                         frame[..2].copy_from_slice(&return_address);
                         // Capture arguments under the caller's page permissions.
                         for (i, param) in frame[2..2 + count].iter_mut().enumerate() {
-                            *param = word_at(bus, old_sp.wrapping_add((i * w.bytes()) as u32), w)?;
+                            let at = self.stack_adjust(old_sp, (i * w.bytes()) as u32);
+                            *param = word_at(bus, self.stack_address(at, w.bytes(), false)?, w)?;
                         }
                         frame[count + 2] = old_sp;
                         frame[count + 3] = u32::from(self.system.selectors[2]);
-                        self.set_access(bus, level);
-                        self.gpr[ESP] = sp;
-                        if let Err(e) = self.save_frame(bus, w, &frame[..count + 4]) {
-                            self.gpr[ESP] = old_sp;
-                            self.configure_pages(bus);
-                            return Err(e);
-                        }
-                        self.install(2, ss, 0);
-                        self.system.shadow = 0;
+                        self.switch_frame(bus, level, stack, w, &frame[..count + 4])?;
                     }
                 }
                 self.install(1, (cs & !3) | level, d.base);
@@ -285,11 +311,6 @@ impl X86Cpu {
         }
         let switch = level < self.cpl();
         let old_sp = self.gpr[ESP];
-        let (sp, ss) = if switch {
-            self.task_stack(bus, level)?
-        } else {
-            (old_sp, self.system.selectors[2])
-        };
         let flags = self.flags.materialize();
         let frame = [
             error.unwrap_or(0),
@@ -300,16 +321,11 @@ impl X86Cpu {
             u32::from(self.system.selectors[2]),
         ];
         let slots = &frame[usize::from(error.is_none())..if switch { 6 } else { 4 }];
-        // No selector, stack, or privilege change can survive a failed push.
-        self.set_access(bus, level);
-        self.gpr[ESP] = sp;
-        if let Err(e) = self.save_frame(bus, w, slots) {
-            self.gpr[ESP] = old_sp;
-            self.configure_pages(bus);
-            return Err(e);
-        }
         if switch {
-            self.install(2, ss, 0);
+            let stack = self.task_stack(bus, level)?;
+            self.switch_frame(bus, level, stack, w, slots)?;
+        } else {
+            self.save_frame(bus, w, slots)?;
         }
         self.install(1, (cs & !3) | level, d.base);
         self.system.bounds[1] = d.into();
@@ -322,6 +338,13 @@ impl X86Cpu {
         Ok(target)
     }
 
+    fn return_pair(&self, bus: &impl Bus, sp: u32, w: Width) -> GuestResult<(u32, u16)> {
+        let n = w.bytes();
+        let pc = word_at(bus, self.stack_address(sp, n, false)?, w)?;
+        let next = self.stack_adjust(sp, n as u32);
+        let selector = word_at(bus, self.stack_address(next, n, false)?, w)?;
+        Ok((pc, selector as u16))
+    }
     pub(super) fn return_far(
         &mut self,
         bus: &impl Bus,
@@ -331,7 +354,7 @@ impl X86Cpu {
     ) -> GuestResult<u32> {
         let sp = self.gpr[ESP];
         let n = w.bytes() as u32;
-        let (pc, cs) = self.pointer(bus, sp, w)?;
+        let (pc, cs) = self.return_pair(bus, sp, w)?;
         let level = cs & 3;
         let d = self.descriptor(bus, cs)?.ok_or_else(|| fault(cs, 13))?;
         if level < self.cpl()
@@ -351,32 +374,38 @@ impl X86Cpu {
             return Err(Fault::Protection(0));
         }
         let word = if flags {
-            word_at(bus, sp.wrapping_add(2 * n), w)?
+            word_at(
+                bus,
+                self.stack_address(self.stack_adjust(sp, 2 * n), w.bytes(), false)?,
+                w,
+            )?
         } else {
             0
         };
         if word & 0x20000 != 0 {
             return Err(Fault::Unsupported("virtual-8086 IRET"));
         }
-        let cursor = sp.wrapping_add((2 + u32::from(flags)) * n + u32::from(pop));
+        let cursor = self.stack_adjust(sp, (2 + u32::from(flags)) * n + u32::from(pop));
         let outer = level > self.cpl();
         let mut clear = [false; 6];
-        let (new_sp, ss) = if outer {
-            let (esp, ss) = self.pointer(bus, cursor, w)?;
-            self.check_stack(bus, ss, level, false)?;
+        let (mut new_sp, stack) = if outer {
+            let (esp, ss) = self.return_pair(bus, cursor, w)?;
+            let ss_d = self.check_stack(bus, ss, level, false)?;
             for i in [0, 3, 4, 5] {
                 clear[i] = self.system.bounds[i].clear_on_return(level);
             }
-            (esp.wrapping_add(u32::from(pop)), ss)
+            (esp, Some((ss, ss_d)))
         } else {
-            (cursor, self.system.selectors[2])
+            (cursor, None)
         };
         if flags {
             self.restore_flags(word, w);
             self.flags.set_resume(w == Dword && word & 0x10000 != 0);
         }
-        if outer {
-            self.install(2, ss, 0);
+        if let Some((ss, ss_d)) = stack {
+            self.install(2, ss, ss_d.base);
+            self.system.bounds[2] = ss_d.into();
+            new_sp = self.stack_adjust(new_sp, u32::from(pop));
             self.system.shadow = 0;
             for (i, reset) in clear.into_iter().enumerate() {
                 if reset {

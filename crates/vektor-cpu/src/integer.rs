@@ -96,11 +96,11 @@ impl X86Cpu {
             {
                 chunk.copy_from_slice(&value.to_le_bytes()[..width.bytes()]);
             }
-            let next = sp.wrapping_sub(size as u32);
-            bus.write_bytes(next, data)?;
+            let next = self.stack_adjust(sp, (size as u32).wrapping_neg());
+            bus.write_bytes(self.stack_address(next, size, true)?, data)?;
             self.gpr[ESP] = next;
         } else {
-            bus.read_bytes(sp, data)?;
+            bus.read_bytes(self.stack_address(sp, size, false)?, data)?;
             for (index, chunk) in data.chunks_exact(width.bytes()).rev().enumerate() {
                 if index == ESP {
                     continue;
@@ -109,7 +109,7 @@ impl X86Cpu {
                 bytes[..width.bytes()].copy_from_slice(chunk);
                 self.gpr[index] = u32::from_le_bytes(bytes);
             }
-            self.gpr[ESP] = sp.wrapping_add(size as u32);
+            self.gpr[ESP] = self.stack_adjust(sp, size as u32);
         }
         Ok(())
     }
@@ -169,13 +169,14 @@ impl X86Cpu {
     ) -> GuestResult<()> {
         let n = width.bytes();
         let sp = self.gpr[ESP];
-        let frame = sp.wrapping_sub(n as u32);
+        let frame = self.stack_adjust(sp, (n as u32).wrapping_neg());
         let count = usize::from(nesting) + 1;
         let bytes = count * n;
-        let start = sp.wrapping_sub(bytes as u32);
-        let next = start.wrapping_sub(locals);
-        bus.validate_write(start, bytes)?;
-        bus.validate_write(next, n)?;
+        let start = self.stack_adjust(sp, (bytes as u32).wrapping_neg());
+        let next = self.stack_adjust(start, locals.wrapping_neg());
+        let dest = self.stack_address(start, bytes, true)?;
+        bus.validate_write(dest, bytes)?;
+        bus.validate_write(self.stack_address(next, n, true)?, n)?;
         let mut display = [0; 128];
         let mut parent = self.gpr[5];
         display[bytes - n..bytes].copy_from_slice(&parent.to_le_bytes()[..n]);
@@ -183,9 +184,10 @@ impl X86Cpu {
             let end = bytes - n * level;
             parent = parent.wrapping_sub(n as u32) & width.mask();
             let mut data = [0; 4];
-            bus.read_bytes(parent, &mut data[..n])?;
+            let source = self.data_address(2, parent, n, false)?;
+            bus.read_bytes(source, &mut data[..n])?;
             for (offset, value) in data[..n].iter_mut().enumerate() {
-                let index = parent.wrapping_add(offset as u32).wrapping_sub(start) as usize;
+                let index = source.wrapping_add(offset as u32).wrapping_sub(dest) as usize;
                 if (end..bytes).contains(&index) {
                     *value = display[index];
                 }
@@ -195,7 +197,7 @@ impl X86Cpu {
         if nesting != 0 {
             display[..n].copy_from_slice(&frame.to_le_bytes()[..n]);
         }
-        bus.write_bytes(start, &display[..bytes])?;
+        bus.write_bytes(dest, &display[..bytes])?;
         self.gpr[5] = (self.gpr[5] & !width.mask()) | (frame & width.mask());
         self.gpr[ESP] = next;
         Ok(())
@@ -418,14 +420,15 @@ impl X86Cpu {
             }
             PushFlags => {
                 let value = self.flags.materialize() & !0x30000;
-                let next = self.gpr[ESP].wrapping_sub(width.bytes() as u32);
-                bus.write_bytes(next, &value.to_le_bytes()[..width.bytes()])?;
-                self.gpr[ESP] = next;
+                self.push(value, width, bus)?;
             }
             PopFlags => {
                 let mut data = [0; 4];
-                bus.read_bytes(self.gpr[ESP], &mut data[..width.bytes()])?;
-                self.gpr[ESP] = self.gpr[ESP].wrapping_add(width.bytes() as u32);
+                bus.read_bytes(
+                    self.stack_address(self.gpr[ESP], width.bytes(), false)?,
+                    &mut data[..width.bytes()],
+                )?;
+                self.gpr[ESP] = self.stack_adjust(self.gpr[ESP], width.bytes() as u32);
                 self.restore_flags(u32::from_le_bytes(data), width);
             }
             PushAll | PopAll => self.stack_registers(bus, width, matches!(op, PushAll))?,

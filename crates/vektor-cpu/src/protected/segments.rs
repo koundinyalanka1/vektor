@@ -100,3 +100,33 @@ impl X86Cpu {
         }
     }
 }
+
+impl X86Cpu {
+    /// SS.B selects the implicit pointer width independently of CS.D and
+    /// the instruction's operand size. A 16-bit update retains high ESP.
+    #[inline]
+    fn stack_mask(&self) -> u32 {
+        if self.system.bounds[2].rights & 0x400000 != 0 {
+            u32::MAX
+        } else {
+            0xffff
+        }
+    }
+    #[inline]
+    pub(super) fn stack_offset(&self, sp: u32) -> u32 {
+        sp & self.stack_mask()
+    }
+    #[inline]
+    pub(crate) fn stack_set(&self, old: u32, value: u32) -> u32 {
+        let mask = self.stack_mask();
+        (old & !mask) | (value & mask)
+    }
+    #[inline]
+    pub fn stack_adjust(&self, sp: u32, delta: u32) -> u32 {
+        self.stack_set(sp, sp.wrapping_add(delta))
+    }
+    #[inline]
+    pub fn stack_address(&self, sp: u32, bytes: usize, write: bool) -> GuestResult<u32> {
+        self.data_address(2, self.stack_offset(sp), bytes, write)
+    }
+}

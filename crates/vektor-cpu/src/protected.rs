@@ -263,15 +263,20 @@ impl X86Cpu {
     }
     fn save_frame(&mut self, bus: &mut impl Bus, w: Width, values: &[u32]) -> GuestResult<()> {
         // A privilege-changing CALL may copy up to 31 parameters.
-        let mut buf = [0u8; (31 + 4) * 4];
+        let mut addresses = [0u32; 35];
         let n = w.bytes();
-        for (slot, value) in buf.chunks_exact_mut(n).zip(values) {
-            slot.copy_from_slice(&value.to_le_bytes()[..n]);
+        let mut sp = self.gpr[ESP];
+        // Push slots from high to low. The stack pointer can wrap between
+        // slots, but a single slot must fit within the segment.
+        for i in (0..values.len()).rev() {
+            sp = self.stack_adjust(sp, (n as u32).wrapping_neg());
+            let addr = self.stack_address(sp, n, true)?;
+            bus.validate_write(addr, n)?;
+            addresses[i] = addr;
         }
-        let size = values.len() * n;
-        let sp = self.gpr[ESP].wrapping_sub(size as u32);
-        bus.validate_write(sp, size)?;
-        bus.write_bytes(sp, &buf[..size])?;
+        for i in (0..values.len()).rev() {
+            bus.write_bytes(addresses[i], &values[i].to_le_bytes()[..n])?;
+        }
         self.gpr[ESP] = sp;
         Ok(())
     }
@@ -602,8 +607,11 @@ impl X86Cpu {
                 target,
             )?,
             SysOp::Stack(s, true) => {
-                self.load_segment(bus, s, word_at(bus, sp, w)? as u16)?;
-                self.gpr[ESP] = sp.wrapping_add(n);
+                // POP SS reads and advances with the original SS.B bit.
+                let value = word_at(bus, self.stack_address(sp, w.bytes(), false)?, w)?;
+                let next_sp = self.stack_adjust(sp, n);
+                self.load_segment(bus, s, value as u16)?;
+                self.gpr[ESP] = next_sp;
             }
             SysOp::Stack(s, false) => {
                 self.push(u32::from(self.system.selectors[s as usize]), w, bus)?

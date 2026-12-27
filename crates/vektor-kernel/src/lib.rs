@@ -437,15 +437,17 @@ impl KernelState {
             .ok_or(Fault::Ordinal(n))?;
         let cpu = &mut t.cpu;
         let sp = cpu.gpr[ESP];
-        let ret = mem.stack_word(cpu.paging(), sp)?;
+        let ret = mem.stack_word(cpu.paging(), cpu.stack_address(sp, 4, false)?)?;
         let mut a = [0; 10];
         let mut stack = 4;
         for (i, arg) in a.iter_mut().take(export.words).enumerate() {
             if matches!(export.abi, Abi::Fastcall) && i < 2 {
                 *arg = cpu.gpr[[ECX, EDX][i]];
             } else {
-                *arg =
-                    mem.stack_word(cpu.paging(), sp.checked_add(stack).ok_or(Fault::Read(sp))?)?;
+                *arg = mem.stack_word(
+                    cpu.paging(),
+                    cpu.stack_address(cpu.stack_adjust(sp, stack), 4, false)?,
+                )?;
                 stack += 4;
             }
         }
@@ -454,7 +456,7 @@ impl KernelState {
         } else {
             stack
         };
-        let new_sp = sp.checked_add(pop).ok_or(Fault::Read(sp))?;
+        let new_sp = cpu.stack_adjust(sp, pop);
         let mut effect = Effect::Continue;
         let value = match n {
             1 | 2 | 4 | 9 | 24 | 29 | 45 | 50 | 366 => self.console_call(n, &a, mem)?,

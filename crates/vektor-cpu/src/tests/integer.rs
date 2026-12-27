@@ -973,3 +973,126 @@ fn short_code_accepts_32bit_overrides_and_far_return_to_original_segment() {
     c.run(&mut m, &mut cache, 3).unwrap();
     assert_eq!((c.eip, c.gpr[ESP], c.gpr[EAX]), (15, 512, 0x12345679));
 }
+
+fn segmented_stack(code: &[u8], big: bool) -> (X86Cpu, Flat, BlockCache) {
+    let (mut c, mut m, mut cache) = program(&[0x0f, 1, 0x15, 100, 0, 0, 0, 0x8e, 0xd0]); // LGDT, MOV SS, AX
+    m.write_bytes(9, code).unwrap();
+    m.write_bytes(100, &[23, 0, 128, 0, 0, 0]).unwrap();
+    m.write_bytes(136, &[255, 255, 0, 0, 0, 0x9b, 0xcf, 0])
+        .unwrap();
+    m.write_bytes(144, &[127, 0, 0, 1, 0, 0x93, if big { 0x40 } else { 0 }, 0])
+        .unwrap();
+    c.gpr[ESP] = if big { 128 } else { 0xabcd0080 };
+    c.gpr[EAX] = 16;
+    c.run(&mut m, &mut cache, 2).unwrap();
+    (c, m, cache)
+}
+
+#[test]
+fn stack_segment_base_and_pointer_size_are_independent_of_operand_width() {
+    for big in [true, false] {
+        let (mut c, mut m, mut cache) = segmented_stack(
+            &[
+                0x68, 0x78, 0x56, 0x34, 0x12, 0x59, // push imm, pop ECX
+                0x66, 0x51, 0x66, 0x5a, // push CX, pop DX
+                0x60, 0x31, 0xc9, 0x61, // save registers, clear ECX, restore
+                0x9c, 0x9d, // flags
+                0x9a, 64, 0, 0, 0, 8, 0, // far call to RETF
+            ],
+            big,
+        );
+        m.0[64] = 0xcb;
+        let sp = c.gpr[ESP];
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!(m.read32(380), Ok(0x12345678));
+        assert_eq!(c.gpr[ESP], sp - 4);
+        c.run(&mut m, &mut cache, 8).unwrap();
+        assert_eq!(
+            (c.gpr[ECX], c.gpr[EDX], c.gpr[ESP]),
+            (0x12345678, 0x5678, sp)
+        );
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (64, sp - 8));
+        assert_eq!(m.read32(376), Ok(32));
+        c.run(&mut m, &mut cache, 1).unwrap();
+        assert_eq!((c.eip, c.gpr[ESP]), (32, sp));
+    }
+}
+#[test]
+fn stack_segment_fault_restarts_without_accessing_a_flat_alias() {
+    for (op, sp) in [
+        (&[0x50][..], 2),
+        (&[0x59][..], 126),
+        (&[0x60][..], 16),
+        (&[0xe8, 0, 0, 0, 0][..], 3),
+    ] {
+        let (mut c, mut m, mut cache) = segmented_stack(op, false);
+        c.gpr[ESP] = 0xcafe0000 | sp;
+        let before = m.0.clone();
+        let regs = c.gpr;
+        assert_eq!(
+            c.run(&mut m, &mut cache, 1),
+            Err(Fault::Segment {
+                vector: 12,
+                code: 0
+            })
+        );
+        assert_eq!((c.eip, c.gpr), (9, regs));
+        assert_eq!(m.0, before);
+    }
+}
+
+#[test]
+fn failed_call_gate_stack_switch_restores_hidden_stack_before_retry() {
+    let (mut c, mut m, mut cache) = program(&[
+        0x0f, 1, 0x15, 100, 0, 0, 0, 0x0f, 0, 0xd8, 0xcf, // LGDT, LTR, IRET
+    ]);
+    m.write_bytes(100, &[55, 0, 128, 0, 0, 0]).unwrap();
+    for (i, descriptor) in [
+        [255, 255, 0, 0, 0, 0x9b, 0xcf, 0], // kernel CS
+        [63, 0, 48, 1, 0, 0x93, 0x40, 0],   // stack base 304
+        [255, 255, 0, 0, 0, 0xfb, 0xcf, 0], // user CS
+        [63, 0, 112, 1, 0, 0xf3, 0x40, 0],  // stack base 368
+        [103, 0, 192, 0, 0, 0x89, 0, 0],    // TSS
+        [80, 0, 8, 0, 0, 0xec, 0, 0],       // DPL 3 call gate
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        m.write_bytes(136 + i as u32 * 8, &descriptor).unwrap();
+    }
+    m.write32(196, 80).unwrap(); // too high for the kernel stack
+    m.write32(200, 16).unwrap();
+    m.write_bytes(
+        480,
+        [32u32, 27, 0x202, 64, 35]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+    )
+    .unwrap();
+    m.write_bytes(32, &[0x9a, 0, 0, 0, 0, 51, 0]).unwrap();
+    m.0[80] = 0xcb;
+    c.gpr[EAX] = 40;
+    c.gpr[ESP] = 480;
+    c.run(&mut m, &mut cache, 3).unwrap();
+    assert_eq!(
+        c.run(&mut m, &mut cache, 1),
+        Err(Fault::Segment {
+            vector: 12,
+            code: 0
+        })
+    );
+    assert_eq!((c.eip, c.gpr[ESP]), (32, 64));
+    assert_eq!(c.stack_address(60, 4, true), Ok(428));
+    assert_eq!(&m.0[304..432], &[0; 128]);
+    m.write32(196, 64).unwrap();
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (80, 48));
+    assert_eq!(
+        &m.0[352..368],
+        [39u32, 27, 64, 35].map(u32::to_le_bytes).as_flattened()
+    );
+    c.run(&mut m, &mut cache, 1).unwrap();
+    assert_eq!((c.eip, c.gpr[ESP]), (39, 64));
+    assert_eq!(c.stack_address(60, 4, true), Ok(428));
+}

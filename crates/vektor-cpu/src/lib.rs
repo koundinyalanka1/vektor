@@ -498,11 +498,12 @@ impl X86Cpu {
         Ok((count, Exit::Budget))
     }
     fn push(&mut self, value: u32, width: Width, bus: &mut impl Bus) -> GuestResult<()> {
-        let sp = self.gpr[ESP].wrapping_sub(width.bytes() as u32);
+        let sp = self.stack_adjust(self.gpr[ESP], (width.bytes() as u32).wrapping_neg());
+        let address = self.stack_address(sp, width.bytes(), true)?;
         if width == Width::Word {
-            bus.write_bytes(sp, &(value as u16).to_le_bytes())?;
+            bus.write_bytes(address, &(value as u16).to_le_bytes())?;
         } else {
-            bus.write32(sp, value)?;
+            bus.write32(address, value)?;
         }
         self.gpr[ESP] = sp;
         Ok(())
@@ -567,18 +568,24 @@ impl X86Cpu {
             }
             Op::Push => self.push(b, width, bus)?,
             Op::Leave => {
-                let bp = self.gpr[5];
+                let bp = self.stack_set(self.gpr[ESP], self.gpr[5]);
                 let mut bytes = [0; 4];
-                bus.read_bytes(bp, &mut bytes[..width.bytes()])?;
+                bus.read_bytes(
+                    self.stack_address(bp, width.bytes(), false)?,
+                    &mut bytes[..width.bytes()],
+                )?;
                 Source::Reg(5).write(u32::from_le_bytes(bytes), self, bus, width)?;
-                self.gpr[ESP] = bp.wrapping_add(width.bytes() as u32);
+                self.gpr[ESP] = self.stack_adjust(bp, width.bytes() as u32);
             }
             Op::Pop => {
                 let sp = self.gpr[ESP];
                 let mut bytes = [0; 4];
-                bus.read_bytes(sp, &mut bytes[..width.bytes()])?;
+                bus.read_bytes(
+                    self.stack_address(sp, width.bytes(), false)?,
+                    &mut bytes[..width.bytes()],
+                )?;
                 // POP [esp+disp] computes its address after the increment.
-                self.gpr[ESP] = sp.wrapping_add(width.bytes() as u32);
+                self.gpr[ESP] = self.stack_adjust(sp, width.bytes() as u32);
                 if let Err(e) = i.dst.write(u32::from_le_bytes(bytes), self, bus, width) {
                     self.gpr[ESP] = sp;
                     return Err(e);
@@ -596,9 +603,12 @@ impl X86Cpu {
             }
             Op::Return => {
                 let mut bytes = [0; 4];
-                bus.read_bytes(self.gpr[ESP], &mut bytes[..width.bytes()])?;
+                bus.read_bytes(
+                    self.stack_address(self.gpr[ESP], width.bytes(), false)?,
+                    &mut bytes[..width.bytes()],
+                )?;
                 next = self.near_target(u32::from_le_bytes(bytes))?;
-                self.gpr[ESP] = self.gpr[ESP].wrapping_add(width.bytes() as u32 + b);
+                self.gpr[ESP] = self.stack_adjust(self.gpr[ESP], width.bytes() as u32 + b);
             }
             Op::Jump => next = self.near_target(b)?,
             Op::Branch(cc) => {
