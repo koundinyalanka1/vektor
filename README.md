@@ -2,7 +2,7 @@
 
 Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro, written from scratch in Rust. It uses a decoded x86 interpreter, high-level Xbox kernel services and software framebuffer scanout. It needs no BIOS, MCPX dump or virtual hard disk.
 
-**What runs today** · [Dusk](homebrew/dusk/README.md), an original Rust Xbox homebrew demo, runs as a loose XBE and an XISO. It starts a worker thread, reads a scene from disc, animates a sailboat and saves a visit counter between launches. [Prism](crates/vektor-core/src/prism.rs) uses the NV2A command processor to draw a rotating crystal with depth testing, color interpolation and alpha blending. The 640×480 controller monitor and the eight-band test guest also run.
+**What runs today** · [Dusk](homebrew/dusk/README.md), an original Rust Xbox homebrew demo, runs as a loose XBE and an XISO. It starts a worker thread, reads a scene from disc, animates a sailboat and saves a visit counter between launches. [Prism](crates/vektor-core/src/prism.rs) uses the NV2A command processor to draw a rotating crystal with depth testing, color interpolation and alpha blending. [Orbit](homebrew/orbit/README.md) builds its 3D scene on the guest CPU and renders a textured planet with translucent rings. The 640×480 controller monitor and the eight-band test guest also run.
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
@@ -10,7 +10,7 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ## Download a test build
 
-Open a successful [GitHub Actions run on main](https://github.com/koundinyalanka1/vektor/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) while signed in. Download the artifact for your platform and `vektor-Dusk`. Extract both archives into one directory. Build artifacts expire after 14 days.
+Open a successful [GitHub Actions run on main](https://github.com/koundinyalanka1/vektor/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) while signed in. Download the artifact for your platform and `vektor-Dusk-and-Orbit`. Extract both archives into one directory. Build artifacts expire after 14 days.
 
 On a desktop, load the `vektor_libretro` core in RetroArch and open `dusk.xiso`. For a headless check on Linux or macOS, run `chmod +x vektor` after extracting the Actions archive, then run the following command. On Windows use `.\vektor.exe`.
 
@@ -39,6 +39,14 @@ cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output targ
 The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
 
 ### Test NV2A drawing
+
+![Orbit rendered by the Libretro core in RetroArch](docs/orbit.png)
+
+[Build Orbit](homebrew/orbit/README.md) or use `orbit.xiso` in the homebrew artifact. On each vertical blank the guest submits 2,498 triangles through PFIFO. A full rotation takes 256 guest frames. The software implementation can take much longer than real time.
+
+```sh
+./vektor orbit.xiso --frames 257 --profile --expect-video 8e2041f7d0e312d3
+```
 
 ![Prism captured at frame 45 in RetroArch](docs/prism.png)
 

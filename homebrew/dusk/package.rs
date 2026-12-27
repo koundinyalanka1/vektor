@@ -29,15 +29,17 @@ fn pack(xbe: &[u8], image: &[u8]) -> Vec<u8> {
     put(desc, 24, SECTOR);
     let root = &mut out[34 * SECTOR..35 * SECTOR];
     entry(root, "default.xbe", false, 36, xbe.len());
-    root[0] = 8;
-    entry(&mut root[32..], "Art", true, 35, SECTOR);
-    entry(
-        &mut out[35 * SECTOR..],
-        "dusk.raw",
-        false,
-        start,
-        image.len(),
-    );
+    if !image.is_empty() {
+        root[0] = 8;
+        entry(&mut root[32..], "Art", true, 35, SECTOR);
+        entry(
+            &mut out[35 * SECTOR..],
+            "dusk.raw",
+            false,
+            start,
+            image.len(),
+        );
+    }
     out[36 * SECTOR..36 * SECTOR + xbe.len()].copy_from_slice(xbe);
     out[start * SECTOR..start * SECTOR + image.len()].copy_from_slice(image);
     out
@@ -49,19 +51,31 @@ fn run(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 fn main() -> io::Result<()> {
-    let nxdk = env::args_os()
-        .nth(1)
+    let mut args = env::args_os().skip(1).peekable();
+    let orbit = args.peek().is_some_and(|a| a == "--orbit");
+    let (name, title, id) = if orbit {
+        args.next();
+        ("orbit", "Orbit", 0x564b0004)
+    } else {
+        ("dusk", "Dusk", 0x564b0002)
+    };
+    let nxdk = args
+        .next()
         .map(PathBuf::from)
         .map(fs::canonicalize)
         .transpose()?;
-    let source = Path::new("homebrew/dusk/main.rs").canonicalize()?;
-    let dist = Path::new(if nxdk.is_some() {
-        "target/dusk-nxdk"
-    } else {
-        "target/dusk"
-    });
-    fs::create_dir_all(dist.join("disc/Art"))?;
+    if args.next().is_some() {
+        return Err(io::Error::other(
+            "usage: package-dusk [--orbit] [path-to-nxdk]",
+        ));
+    }
+    let source = Path::new(&format!("homebrew/{name}/main.rs")).canonicalize()?;
+    let suffix = if nxdk.is_some() { "-nxdk" } else { "" };
+    let dist = PathBuf::from(format!("target/{name}{suffix}"));
+    fs::create_dir_all(dist.join("disc"))?;
     env::set_current_dir(dist)?;
+    let obj = format!("{name}.obj");
+    let exe = format!("{name}.exe");
     // Use a pinned IA-32 backend with a Pentium III instruction ceiling.
     let rustc = || {
         let mut cmd = Command::new("rustc");
@@ -92,7 +106,7 @@ fn main() -> io::Result<()> {
             "-Cno-vectorize-loops",
             "-Cno-vectorize-slp",
             "-o",
-            "dusk.obj",
+            &obj,
         ])
         .arg(source))?;
     let defs = if let Some(nxdk) = &nxdk {
@@ -131,15 +145,15 @@ fn main() -> io::Result<()> {
         "/fixed:no",
         "/base:0x10000",
         "/safeseh:no",
-        "/out:dusk.exe",
-        "dusk.obj",
+        &format!("/out:{exe}"),
+        &obj,
         "xboxkrnl.lib",
     ]))?;
     let xbe = if let Some(nxdk) = nxdk {
         run(Command::new(nxdk.join("tools/cxbe/cxbe")).args([
             "-OUT:disc/default.xbe",
-            "-TITLE:Dusk",
-            "dusk.exe",
+            &format!("-TITLE:{title}"),
+            &exe,
         ]))?;
         let mut xbe = fs::read("disc/default.xbe")?;
         // Set this homebrew's own title ID and deterministic package timestamps.
@@ -153,12 +167,16 @@ fn main() -> io::Result<()> {
         xbe[tag + 6..tag + 8].fill(0);
         put(&mut xbe, 0x114, 0);
         put(&mut xbe, cert + 4, 0);
-        put(&mut xbe, cert + 8, 0x564b0002);
+        put(&mut xbe, cert + 8, id);
         xbe
     } else {
-        xbe::build(&fs::read("dusk.exe")?)?
+        xbe::build(&fs::read(&exe)?, title, id)?
     };
     fs::write("disc/default.xbe", &xbe)?;
+    if orbit {
+        return fs::write("orbit.xiso", pack(&xbe, &[]));
+    }
+    fs::create_dir_all("disc/Art")?;
     let image = art::render();
     fs::write("disc/Art/dusk.raw", &image)?;
     fs::write("dusk.xiso", pack(&xbe, &image))

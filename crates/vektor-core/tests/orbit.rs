@@ -1,0 +1,63 @@
+//! The standalone IA-32 guest in homebrew/orbit builds its own pushbuffer.
+#![forbid(unsafe_code)]
+use std::{fs, path::Path};
+use vektor_common::{Pad, RamSize};
+use vektor_core::{State, XboxCore};
+use vektor_loader::Xbe;
+
+#[test]
+#[ignore = "build the Orbit fixture using homebrew/dusk/package.rs --orbit"]
+fn rust_packaged_orbit() {
+    verify("orbit");
+}
+#[test]
+#[ignore = "build the optional NXDK reference version of Orbit"]
+fn nxdk_packaged_orbit() {
+    verify("orbit-nxdk");
+}
+
+fn verify(folder: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(folder);
+    let data = fs::read(root.join("disc/default.xbe")).unwrap();
+    let image = Xbe::parse(&data).unwrap();
+    let cert = image.certificate.unwrap();
+    assert_eq!(cert.title_id, 0x564b0004);
+    assert_eq!(cert.name, "Orbit");
+    for (file, ram, frames) in [
+        ("disc/default.xbe", RamSize::Debug, 17),
+        ("orbit.xiso", RamSize::Retail, 257),
+    ] {
+        let mut machine = XboxCore::load(Some(&root.join(file)), ram).unwrap();
+        let mut first = Vec::new();
+        for n in 1..=frames {
+            machine.run_frame([Pad::default(); 4]).unwrap();
+            assert_eq!(machine.state(), State::Running);
+            assert_eq!(machine.gpu_work(), (12021 * n, 2498 * n), "frame {n}");
+            if n == 1 {
+                first.extend_from_slice(machine.video());
+            }
+            if n == 257 {
+                assert_eq!(machine.video(), first);
+            }
+            if n == 1 || n == 17 {
+                let hash = machine
+                    .video()
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .fold(0xcbf29ce484222325u64, |h, b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                    });
+                assert_eq!(
+                    hash,
+                    if n == 1 {
+                        0x8e2041f7d0e312d3
+                    } else {
+                        0x824640b08fa02cdd
+                    }
+                );
+            }
+        }
+    }
+}

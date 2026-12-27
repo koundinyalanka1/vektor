@@ -1,5 +1,5 @@
 //! Write an unsigned homebrew XBE for the fixed-base PE32 produced by our
-//! guest build. Only the Dusk layout is supported. Never modify host binaries.
+//! guest build. Supports only the Dusk and Orbit layouts. Never modify host binaries.
 //! Format references: https://xboxdevwiki.net/Xbe and Microsoft's PE/COFF spec.
 use super::put;
 use std::io;
@@ -39,7 +39,10 @@ pub fn definitions() -> String {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "unsupported Dusk PE32 layout")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unsupported homebrew PE32 layout",
+    )
 }
 fn read<const N: usize>(data: &[u8], offset: usize) -> io::Result<[u8; N]> {
     data.get(offset..)
@@ -54,7 +57,12 @@ fn short(data: &[u8], offset: usize) -> io::Result<usize> {
     Ok(u16::from_le_bytes(read(data, offset)?) as usize)
 }
 
-pub fn build(pe: &[u8]) -> io::Result<Vec<u8>> {
+pub fn build(pe: &[u8], title: &str, title_id: usize) -> io::Result<Vec<u8>> {
+    let expected = match title {
+        "Dusk" => IMPORTS.len(),
+        "Orbit" => 5,
+        _ => return Err(invalid()),
+    };
     let offset = word(pe, 0x3c)?;
     let coff = pe.get(offset..).ok_or_else(invalid)?;
     if read::<2>(pe, 0)? != *b"MZ"
@@ -77,7 +85,7 @@ pub fn build(pe: &[u8]) -> io::Result<Vec<u8>> {
         || entry >= size
         || iat >= size
         || iat % 4 != 0
-        || word(opt, 196)? != 4 * (IMPORTS.len() + 1)
+        || word(opt, 196)? != 4 * (expected + 1)
         || word(opt, 168)? != 0
     {
         return Err(invalid());
@@ -101,13 +109,13 @@ pub fn build(pe: &[u8]) -> io::Result<Vec<u8>> {
         (0x140, size),
         (0x158, (BASE + iat) ^ 0x5b6d40b6),
         (CERT, 0x1d0),
-        (CERT + 8, 0x564b0002),
+        (CERT + 8, title_id),
         (CERT + 0x9c, 0x000000ff),
         (CERT + 0xa0, 7),
     ] {
         put(&mut image, at, value);
     }
-    for (n, c) in "Dusk".encode_utf16().enumerate() {
+    for (n, c) in title.encode_utf16().enumerate() {
         let pos = CERT + 12 + n * 2;
         image[pos..pos + 2].copy_from_slice(&c.to_le_bytes());
     }
@@ -131,7 +139,7 @@ pub fn build(pe: &[u8]) -> io::Result<Vec<u8>> {
         let code = characteristics & 0x2000_0000 != 0;
         let writable = characteristics & 0x8000_0000 != 0;
         executable |= code && (rva..rva + raw).contains(&entry);
-        imports |= iat >= rva && iat + 4 * (IMPORTS.len() + 1) <= rva + raw;
+        imports |= iat >= rva && iat + 4 * (expected + 1) <= rva + raw;
         let src = pe
             .get(from..)
             .and_then(|s| s.get(..raw))
@@ -147,13 +155,13 @@ pub fn build(pe: &[u8]) -> io::Result<Vec<u8>> {
             put(&mut image, TABLE + 56 * i + 4 * field, value);
         }
     }
-    if !executable || !imports || word(&image, iat + 4 * IMPORTS.len())? != 0 {
+    if !executable || !imports || word(&image, iat + 4 * expected)? != 0 {
         return Err(invalid());
     }
     let mut seen = [false; IMPORTS.len()];
-    for i in 0..IMPORTS.len() {
+    for i in 0..expected {
         let value = word(&image, iat + 4 * i)?;
-        let index = IMPORTS
+        let index = IMPORTS[..expected]
             .iter()
             .position(|&(_, _, ord)| value == 0x8000_0000 | ord)
             .ok_or_else(invalid)?;
@@ -170,6 +178,7 @@ mod tests {
     #[test]
     fn rejects_truncated_wrong_machine_and_out_of_range_imports() {
         let pe = std::fs::read("target/dusk/dusk.exe").unwrap();
+        let build = |data: &[u8]| super::build(data, "Dusk", 0x564b0002);
         assert!(build(&pe).is_ok());
         for n in 0..pe.len() {
             assert!(build(&pe[..n]).is_err(), "accepted {n} bytes");
