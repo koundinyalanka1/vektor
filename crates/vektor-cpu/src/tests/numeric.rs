@@ -657,3 +657,112 @@ fn sse_division_trap_uses_vector_19_and_preserves_destination() {
     assert_eq!(cpu.numeric.mxcsr & 63, 4);
     assert_eq!(cpu.numeric.xmm[0], [1f32.to_bits(); 4]);
 }
+
+/// AMD EPYC 7763 hardware results. Each reference loaded MM0 and MM1,
+/// executed 0F op C1, stored MM0 and cleared the multimedia state with EMMS.
+/// Keep the reference in data so this runs on ARM hosts without native x86.
+#[test]
+fn mmx_hardware_fingerprints() {
+    fn digest(op: u8, mut eval: impl FnMut(u64, u64) -> u64) -> u64 {
+        let mut state = 0xc797_3a2e_1265_981bu64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut result = 0u64;
+        let edges = [
+            0,
+            1,
+            u64::MAX,
+            0x8080_8080_8080_8080,
+            0x7fff_7fff_8000_8000,
+            0x8000_8000_8000_8000,
+            0x8000_0000_7fff_ffff,
+            0x00ff_ff00_aaaa_5555,
+        ];
+        for i in 0..8192 {
+            let (x, mut y) = if i < 64 {
+                (edges[i % 8], edges[i / 8])
+            } else {
+                (random(), random())
+            };
+            if matches!(op,0xd1..=0xd3|0xe1|0xe2|0xf1..=0xf3) && i % 5 != 0 {
+                y = i as u64 % 70;
+            }
+            result = (result.rotate_left(13) ^ eval(x, y)).wrapping_mul(0x100000001b3);
+        }
+        result
+    }
+    let cases: [(u8, u64); 52] = [
+        (0x60, 0xbb4442d3f7cbc6ed),
+        (0x61, 0x4298fa44a4821d5a),
+        (0x62, 0x515667a3dd07c21c),
+        (0x63, 0x7024fdc618eccdff),
+        (0x64, 0x4b09ac5580e4efe0),
+        (0x65, 0x559f2c121550990f),
+        (0x66, 0x0a0a02a86b8df2c1),
+        (0x67, 0xea039e0e9080fdd8),
+        (0x68, 0x0112bdd478e82dc4),
+        (0x69, 0x57f383f0c78f4ec1),
+        (0x6a, 0xb2c3ba9323a1544e),
+        (0x6b, 0x4f76651fcb3c1f96),
+        (0x74, 0x9f62864046607b13),
+        (0x75, 0xbc8d8b919ba9ad02),
+        (0x76, 0xeef511b36588b1df),
+        (0xd1, 0xba0a707e040cd7a6),
+        (0xd2, 0xd6b7dff6916c8998),
+        (0xd3, 0x347a2e70159b6908),
+        (0xd5, 0x3779fc9356a6620d),
+        (0xd8, 0x2c7401ff8f000247),
+        (0xd9, 0x9f1a6d6fecf30643),
+        (0xda, 0x8734bd8118c03036),
+        (0xdb, 0x598ae6b0f541e3e5),
+        (0xdc, 0xb47977fdedd91206),
+        (0xdd, 0x3323466f05671101),
+        (0xde, 0xc5f17439a2b0e954),
+        (0xdf, 0xe65d5282088ee6a2),
+        (0xe0, 0xfb1ae888a5bd2521),
+        (0xe1, 0x173502208be6091f),
+        (0xe2, 0xeefc5403f3c59aeb),
+        (0xe3, 0x48c13d722ba6398c),
+        (0xe4, 0x2e4004fa9649e221),
+        (0xe5, 0xa5fb218928234e15),
+        (0xe8, 0x83cf87ce9b70c0fc),
+        (0xe9, 0x7fbcc1b1a9731f96),
+        (0xea, 0xb0b134cafc86fda3),
+        (0xeb, 0x789801be9a28122e),
+        (0xec, 0x60d0cb31a7c6b498),
+        (0xed, 0xc2267898f43aa382),
+        (0xee, 0x1fa74df6081bd59b),
+        (0xef, 0xd673e0d7ddb9926f),
+        (0xf1, 0xbe6b19f9de979b9d),
+        (0xf2, 0x44f809f7dbb4b2fa),
+        (0xf3, 0x9f98e52d11389169),
+        (0xf5, 0x3bd1341b7755d9b6),
+        (0xf6, 0xd924d91c39025241),
+        (0xf8, 0x1e9bc10f2015e949),
+        (0xf9, 0x187da6a36d04a56a),
+        (0xfa, 0x888ee0b3b79c0f7b),
+        (0xfc, 0x504490e62e2c3ec8),
+        (0xfd, 0x47662fd073b9e1d5),
+        (0xfe, 0x6806556b6d8e4942),
+    ];
+    for (op, expected) in cases {
+        let (mut cpu, mut bus, mut cache) = program(&[
+            0x0f, 0x6f, 0x03, // MOVQ MM0,[EBX]
+            0x0f, 0x6f, 0x4b, 8, // MOVQ MM1,[EBX+8]
+            0x0f, op, 0xc1, 0x0f, 0x7f, 0x43, 16, // MOVQ [EBX+16],MM0
+            0x0f, 0x77, // EMMS
+        ]);
+        let got = digest(op, |a, b| {
+            cpu.eip = 0;
+            bus.0[256..264].copy_from_slice(&a.to_le_bytes());
+            bus.0[264..272].copy_from_slice(&b.to_le_bytes());
+            cpu.run(&mut bus, &mut cache, 5).unwrap();
+            u64::from_le_bytes(bus.0[272..280].try_into().unwrap())
+        });
+        assert_eq!(got, expected, "MMX opcode 0F {op:02X}");
+    }
+}

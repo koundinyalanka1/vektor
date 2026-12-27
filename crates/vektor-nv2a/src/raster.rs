@@ -246,7 +246,7 @@ impl Target {
         vertices: [Vertex; 3],
         budget: &mut usize,
     ) -> GuestResult<()> {
-        if self.fragment.is_some() {
+        if self.fragment.as_ref().is_some_and(|p| !p.diffuse_only()) {
             self.draw::<true>(state, mem, vertices, budget)
         } else {
             self.draw::<false>(state, mem, vertices, budget)

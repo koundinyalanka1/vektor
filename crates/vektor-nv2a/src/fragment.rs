@@ -7,7 +7,9 @@ use vektor_common::{
 };
 use vektor_mem::XboxMemory;
 mod operations;
+mod simplify;
 use operations::{Arithmetic, Scalar};
+use simplify::Plan;
 type Color = [u8; 4];
 type Rgba = [f32; 4];
 pub(super) const FACTORS: usize = 18;
@@ -75,6 +77,7 @@ fn rgba([b, g, r, a]: Color) -> Rgba {
     [r, g, b, a].map(|x| f32::from(x) / 255.)
 }
 pub(super) struct Fragment {
+    plan: Plan,
     pub(super) program: FinalCombiner,
     factors: [Rgba; FACTORS],
     pub image: Option<Texture>,
@@ -93,29 +96,23 @@ impl Fragment {
             return Err(Fault::Unsupported("missing stage zero texture"));
         }
         Ok(Some(Self {
+            plan: Plan::compile(&program),
             program,
             factors: g.combiners.uniforms(g.factors),
             image,
         }))
     }
+    pub fn diffuse_only(&self) -> bool {
+        self.plan == Plan::Color
+    }
+    #[inline]
     pub fn apply(&self, diffuse: Color, uv: [f64; 3]) -> Color {
         let texel = self
             .image
             .as_ref()
             .map_or([0; 4], |t| t.sample([uv[0] / uv[2], uv[1] / uv[2]]));
-        if self.program.stages.is_empty() {
-            match self.program.final_words {
-                [8, 0x1800] => return texel,
-                [4, 0x1400] => return diffuse,
-                [0x08040000, 0x1400] => {
-                    let mut out = diffuse;
-                    for i in 0..3 {
-                        out[i] = ((u32::from(texel[i]) * u32::from(diffuse[i]) + 127) / 255) as u8
-                    }
-                    return out;
-                }
-                _ => {}
-            }
+        if let Some(c) = self.plan.apply(diffuse, texel) {
+            return c;
         }
         let [r, g, b, a] = self
             .program
@@ -345,6 +342,7 @@ mod tests {
         factors[2] = [1., 0., 0., 0.];
         factors[3] = [0., 0., 1., 1.];
         let fragment = Fragment {
+            plan: Plan::compile(&program),
             program,
             factors,
             image: None,
