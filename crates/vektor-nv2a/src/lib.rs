@@ -1,5 +1,11 @@
-//! Software scanout, PCRTC and the input boundary of the future PGRAPH renderer.
+//! Software scanout, PCRTC, PFIFO DMA and a scalar NV097 reference renderer.
 #![forbid(unsafe_code)]
+mod dma;
+mod graph;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod pipeline_tests;
+mod raster;
 use vektor_common::{Fault, GuestResult, HEIGHT, WIDTH};
 use vektor_mem::XboxMemory;
 
@@ -78,6 +84,8 @@ pub fn expand_quads(input: &[u32]) -> GuestResult<Vec<u32>> {
 #[derive(Default)]
 pub struct Nv2aState {
     pub fifo: PfifoCommandProcessor,
+    dma: dma::Dma,
+    graph: graph::Kelvin,
     pub cycles: u64,
     start: u32,
     pitch: u32,
@@ -85,6 +93,9 @@ pub struct Nv2aState {
     enable: u32,
 }
 impl Nv2aState {
+    pub fn triangles(&self) -> u64 {
+        self.graph.triangles
+    }
     pub fn configure(&mut self, format: u32, pitch: u32, physical: u32) -> GuestResult<()> {
         if !matches!(format, LIN_X8R8G8B8 | LIN_A8R8G8B8)
             || pitch < WIDTH as u32 * 4
@@ -101,7 +112,7 @@ impl Nv2aState {
             START => Ok(self.start),
             INTR => Ok(self.intr),
             ENABLE => Ok(self.enable),
-            _ => Err(Fault::Mmio(va)),
+            _ => self.dma.read(va, &self.fifo),
         }
     }
     pub fn write(&mut self, va: u32, v: u32) -> GuestResult<()> {
@@ -114,11 +125,12 @@ impl Nv2aState {
             }
             INTR => self.intr &= !v,
             ENABLE => self.enable = v & 1,
-            _ => return Err(Fault::Mmio(va)),
+            _ => return self.dma.write(va, v, &mut self.fifo),
         }
         Ok(())
     }
     pub fn vblank(&mut self, elapsed: u64) -> bool {
+        self.dma.vblank();
         self.cycles += elapsed;
         self.intr |= 1;
         self.enable & self.intr != 0

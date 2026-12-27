@@ -4,15 +4,16 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    time::{Duration, Instant},
 };
 use vektor_common::{AUDIO_FRAMES, AUDIO_HZ, HEIGHT, Pad, RamSize, WIDTH};
-use vektor_core::{XboxCore, probe};
+use vektor_core::{XboxCore, prism, probe};
 
 const HELP: &str =
-    "vektor [PATH | --probe | --audio-probe] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
+    "vektor [PATH | --probe | --audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
+       [--profile] [--trace-kernel] [--save-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--audio-output sound.wav] [--expect-audio HEX]
-vektor --make-probe PATH.xbe|PATH.xiso
+vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
 
 PATH may be an XBE, an Xbox disc image, or a directory containing default.xbe.
 Omit content for the RetroPad monitor. Default duration is one 60 Hz frame.";
@@ -61,6 +62,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio_path = None;
     let mut expected_audio = None;
     let mut trace = false;
+    let mut profile = false;
     let mut expected = None;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -73,6 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--trace-kernel" => trace = true,
+            "--profile" => profile = true,
             "--frames" => frames = value()?.parse()?,
             "--ram" => {
                 ram = match value()?.as_str() {
@@ -93,16 +96,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--expect-audio" => {
                 expected_audio = Some(u64::from_str_radix(value()?.trim_start_matches("0x"), 16)?)
             }
-            "--probe" | "--audio-probe" if builtin.is_none() && path.is_none() => {
-                builtin = Some(if arg == "--probe" {
+            "--probe" | "--prism" | "--audio-probe" if builtin.is_none() && path.is_none() => {
+                builtin = Some(if arg == "--prism" {
+                    prism::xbe()
+                } else if arg == "--probe" {
                     probe::xbe()
                 } else {
                     probe::audio_xbe()
                 });
             }
-            "--make-probe" => {
+            "--make-probe" | "--make-prism" => {
                 let dest = PathBuf::from(value()?);
                 let bytes = match dest.extension().and_then(|s| s.to_str()) {
+                    Some("xbe") if arg == "--make-prism" => prism::xbe(),
+                    Some("iso" | "xiso") if arg == "--make-prism" => prism::xiso(),
                     Some("xbe") => probe::xbe(),
                     Some("iso" | "xiso") => probe::xiso(),
                     _ => return Err("use .xbe, .iso, or .xiso".into()),
@@ -129,8 +136,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sound = audio_path.map(|p| wave(p, frames)).transpose()?;
     let mut audio_hash = 0xcbf29ce484222325u64;
+    let mut timings = Vec::new();
+    if profile {
+        timings.try_reserve_exact(usize::try_from(frames)?)?;
+    }
     for _ in 0..frames {
+        let start = profile.then(Instant::now);
         let step = core.run_frame(pads);
+        if let Some(start) = start {
+            timings.push(start.elapsed());
+        }
         if trace {
             for call in core.take_kernel_trace() {
                 let value = call
@@ -178,6 +193,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         core.decodes(),
         core.chains()
     );
+    if profile {
+        report_timings(&mut timings);
+    }
+    let (words, triangles) = core.gpu_work();
+    if words != 0 {
+        println!("dma_words={words} triangles={triangles}");
+    }
     if let Some(dest) = output {
         let mut file = io::BufWriter::new(File::create_new(dest)?);
         writeln!(file, "P6\n{WIDTH} {HEIGHT}\n255")?;
@@ -197,4 +219,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Includes guest execution, mixing and software scanout. File I/O by the
+/// runner, hashing and host video presentation are outside this interval.
+fn report_timings(samples: &mut [Duration]) {
+    let first = samples[0];
+    samples.sort_unstable();
+    let percentile =
+        |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
+    let missed = samples
+        .iter()
+        .filter(|d| d.as_nanos() * 60 > 1_000_000_000)
+        .count();
+    println!(
+        "host={}-{} samples={} first_ms={:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} over_budget={missed}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        samples.len(),
+        first.as_secs_f64() * 1000.,
+        percentile(50),
+        percentile(95),
+        percentile(99)
+    );
 }

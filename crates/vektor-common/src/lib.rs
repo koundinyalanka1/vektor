@@ -55,6 +55,10 @@ pub struct CodeStamp {
 }
 
 pub trait Bus {
+    /// A device submission must retire before the next block can see RAM.
+    fn device_work(&self) -> bool {
+        false
+    }
     fn fetch8(&self, va: u32) -> GuestResult<u8>;
     fn stamp(&self, va: u32) -> GuestResult<CodeStamp>;
     fn read_bytes(&self, va: u32, out: &mut [u8]) -> GuestResult<()>;

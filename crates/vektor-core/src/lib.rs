@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod monitor;
 mod ohci;
+pub mod prism;
 pub mod probe;
 use std::{collections::VecDeque, io, path::Path};
 use vektor_apu::{Mixer, aci::Aci};
@@ -32,6 +33,9 @@ struct Devices {
     usb: ohci::Ohci,
 }
 impl Mmio for Devices {
+    fn device_work(&self) -> bool {
+        self.gpu.pending()
+    }
     fn read_bytes(&self, d: Device, va: u32, out: &mut [u8]) -> GuestResult<()> {
         match d {
             Device::Aci => self.aci.read(va, out),
@@ -247,6 +251,9 @@ impl XboxCore {
     pub fn usb_irq(&self) -> bool {
         self.devices.usb.irq()
     }
+    pub fn gpu_work(&self) -> (u64, u64) {
+        (self.devices.gpu.dma_words(), self.devices.gpu.triangles())
+    }
     pub fn aci_irq(&self) -> bool {
         self.devices.aci.irq()
     }
@@ -276,6 +283,7 @@ impl XboxCore {
             .usb
             .advance(end, &mut self.memory, &self.devices.xid);
         self.service_audio(end);
+        self.devices.gpu.service(&mut self.memory)?;
         self.devices.gpu.vblank(self.gpu_clock.frame(GPU_HZ));
         if self.state == State::Monitor {
             monitor::render(
@@ -345,6 +353,9 @@ impl XboxCore {
             let (used, exit) = result?;
             self.kernel
                 .advance(&mut self.memory, used as u64 * OP_CYCLES)?;
+            if let Exit::Device = exit {
+                self.devices.gpu.service(&mut self.memory)?;
+            }
             if let Exit::Kernel(n) = exit {
                 // Also charge aliases reached via jump/ret so a loop of traps is bounded.
                 self.kernel

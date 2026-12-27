@@ -2,11 +2,11 @@
 
 Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro, written from scratch in Rust. It uses a decoded x86 interpreter, high-level Xbox kernel services and software framebuffer scanout. It needs no BIOS, MCPX dump or virtual hard disk.
 
-**What runs today** · [Dusk](homebrew/dusk/README.md), an original Rust Xbox homebrew demo, runs as a loose XBE and an XISO. It starts a worker thread, reads a scene from disc, animates a sailboat and saves a visit counter between launches. The 640×480 controller monitor and the eight-band test guest also run.
+**What runs today** · [Dusk](homebrew/dusk/README.md), an original Rust Xbox homebrew demo, runs as a loose XBE and an XISO. It starts a worker thread, reads a scene from disc, animates a sailboat and saves a visit counter between launches. [Prism](crates/vektor-core/src/prism.rs) uses the NV2A command processor to draw a rotating crystal with depth testing, color interpolation and alpha blending. The 640×480 controller monitor and the eight-band test guest also run.
 
 ![Dusk at frame 180 in RetroArch](docs/dusk.png)
 
-**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. MCPX voice programming, interrupt delivery, 3D rendering and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
+**Compatibility** · The interpreter handles selected IA-32, x87, MMX and SSE1 instructions. x87 arithmetic currently uses host `f64`. Kernel coverage is partial. General NXDK homebrew and retail games are unsupported. Guest programs can poll USB0 for gamepad input and send dual-motor rumble. Direct AC’97 PCM playback works. MCPX voice programming, CPU interrupt delivery, programmable shaders, hardware acceleration and save states remain in development. The [architecture and roadmap](docs/architecture.md) distinguish implemented behavior from planned work.
 
 ## Download a test build
 
@@ -37,6 +37,19 @@ cargo run --release -p vektor-cli -- target/probe.xiso --frames 60 --output targ
 ```
 
 The runner also accepts a directory containing `default.xbe`. Omit content to display the monitor. `--buttons 0x0100` holds RetroPad A, `--ram 128` selects debug memory and `--help` lists options. Output files must have new names. A guest fault returns a failing exit code with the frame and guest EIP.
+
+### Test NV2A drawing
+
+![Prism captured at frame 45 in RetroArch](docs/prism.png)
+
+Prism is an original test XBE with a three-second loop of precomputed, screen-space vertices. Its guest code sets up DMA objects, submits one pushbuffer at a time, polls GET and sleeps. The software renderer writes to shared Xbox color and depth surfaces. The desktop artifacts include `prism.xiso`. To create your own copy or run the scene directly, use the commands below.
+
+```sh
+cargo run --release -p vektor-cli -- --make-prism target/prism.xiso
+cargo run --release -p vektor-cli -- --prism --frames 181 --profile --expect-video 8c2ddd779d23f6fd
+```
+
+`--profile` measures each machine step and prints first-frame time, median, p95, p99 and the number over 16.67 ms. It excludes presentation, file capture and hashing. The 60 Hz guest clock is independent of achievable host frame rate.
 
 ### Test guest audio
 

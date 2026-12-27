@@ -217,6 +217,9 @@ fn device(va: u32) -> Option<Device> {
     }
 }
 pub trait Mmio {
+    fn device_work(&self) -> bool {
+        false
+    }
     // ACI packs independent 8- and 16-bit registers into each dword. Device
     // writes must preserve untouched lanes, especially write-one-to-clear bits.
     fn read_bytes(&self, _device: Device, va: u32, _out: &mut [u8]) -> GuestResult<()> {
@@ -233,6 +236,9 @@ pub struct CpuBus<'a, D> {
     pub devices: &'a mut D,
 }
 impl<D: Mmio> Bus for CpuBus<'_, D> {
+    fn device_work(&self) -> bool {
+        self.devices.device_work()
+    }
     fn fetch8(&self, va: u32) -> GuestResult<u8> {
         let pa = lookup(&self.memory.exec_table, va).ok_or(Fault::Execute(va))?;
         Ok(self.memory.ram[pa as usize])

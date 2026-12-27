@@ -314,6 +314,7 @@ impl BlockCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Budget,
+    Device,
     Kernel(u16),
 }
 #[derive(Default, Debug, Clone)]
@@ -359,6 +360,9 @@ impl X86Cpu {
                 if count == budget {
                     break;
                 }
+            }
+            if bus.device_work() {
+                return Ok((count, Exit::Device));
             }
         }
         Ok((count, Exit::Budget))

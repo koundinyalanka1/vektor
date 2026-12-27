@@ -2,7 +2,7 @@
 use vektor_common::{HEIGHT, WIDTH};
 use vektor_nv2a::LIN_X8R8G8B8;
 
-fn put(out: &mut [u8], offset: usize, value: u32) {
+pub(crate) fn put(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 pub fn xbe() -> Vec<u8> {
@@ -64,7 +64,9 @@ pub fn xbe() -> Vec<u8> {
     file
 }
 pub fn xiso() -> Vec<u8> {
-    let file = xbe();
+    disc(&xbe())
+}
+pub(crate) fn disc(file: &[u8]) -> Vec<u8> {
     let sector = 2048;
     let mut disc = vec![0; 35 * sector + file.len()];
     let descriptor = &mut disc[32 * sector..33 * sector];
@@ -77,7 +79,7 @@ pub fn xiso() -> Vec<u8> {
     put(root, 8, file.len() as u32);
     root[13] = 11;
     root[14..25].copy_from_slice(b"DeFaUlT.XbE");
-    disc[35 * sector..].copy_from_slice(&file);
+    disc[35 * sector..].copy_from_slice(file);
     disc
 }
 
