@@ -91,6 +91,35 @@ savefile_directory = "{}"
     bytes
 }
 
+// The transfer path must be byte-identical. The draw path uses Vulkan's
+// sampling and coverage rules. Measure all RGB pixels after presentation.
+fn compare_draw(home: &Path) {
+    if env::var_os("VEKTOR_PIXEL_COMPARE").is_none() {
+        return;
+    }
+    let result = Command::new("compare")
+        .env("LC_ALL", "C")
+        .args(["-metric", "RMSE", "-channel", "RGB"])
+        .arg(home.join("software.png"))
+        .arg(home.join("vulkan-draw.png"))
+        .arg("null:")
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&result.stderr);
+    assert!(matches!(result.status.code(), Some(0 | 1)), "{output}");
+    let error = output
+        .rsplit_once('(')
+        .and_then(|(_, s)| s.split(')').next())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(f64::NAN);
+    eprintln!("{} normalized RGB RMSE {error}", home.display());
+    assert!(
+        error < 0.02,
+        "unexpected Vulkan output in {} ({output})",
+        home.display()
+    );
+}
+
 #[test]
 #[ignore = "requires a release core, display, RetroArch, Vulkan and Khronos validation layers"]
 fn vulkan_scanout_matches_software_after_swapchain_reuse() {
@@ -156,10 +185,15 @@ fn vulkan_scanout_matches_software_after_swapchain_reuse() {
         fs::write(path, b"truncated").unwrap();
         assert!(cold == draw("cold").0);
     }
+    compare_draw(&home);
     if let Some(orbit) = env::var_os("VEKTOR_ORBIT") {
         let orbit = PathBuf::from(orbit).canonicalize().unwrap();
         let sub = home.join("orbit");
+        if env::var_os("VEKTOR_PIXEL_COMPARE").is_some() {
+            render(&sub, &orbit, &library, "software", 2498);
+        }
         render(&sub, &orbit, &library, "vulkan-draw", 2498);
+        compare_draw(&sub);
     }
     fs::remove_dir_all(home).unwrap();
 }

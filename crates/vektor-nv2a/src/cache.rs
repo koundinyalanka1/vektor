@@ -14,7 +14,7 @@ use std::{
 };
 use vektor_common::snapshot::{Decoder, Snapshot, StateResult};
 
-const MAGIC: &[u8; 8] = b"VKTSPV01";
+const MAGIC: &[u8; 8] = b"VKTSPV02";
 const MAX_BYTES: usize = 256 * 1024;
 const SLOTS: u64 = 256;
 const RESIDENT: usize = 64;
@@ -175,21 +175,21 @@ impl Shaders {
     pub fn prepare(
         &mut self,
         transform: &Transform,
-        final_words: Option<[u32; 2]>,
+        program: Option<&FinalCombiner>,
     ) -> Option<super::replay::Modules> {
         if self.directory.is_none() && !self.replay {
             return None;
         }
         let vertex = if let Some((words, program)) = transform.current_program() {
             // Vertex keys are always a multiple of four words. Fragment keys
-            // are exactly two words. Uniform values are intentionally absent.
+            // are three words plus four words per general stage. Uniform values are intentionally absent.
             self.resolve(words.as_flattened(), || program.spirv())
         } else {
             self.resolve(&[], || VertexProgram::screen().spirv())
         }?;
-        let words = final_words.unwrap_or([4, 0x1400]);
-        let combiner = FinalCombiner::decode(words).ok()?;
-        let fragment = self.resolve(&words, || combiner.spirv())?;
+        let plain = FinalCombiner::decode([4, 0x1400]).ok()?;
+        let combiner = program.unwrap_or(&plain);
+        let fragment = self.resolve(&combiner.key(), || combiner.spirv())?;
         Some((vertex, fragment))
     }
 }

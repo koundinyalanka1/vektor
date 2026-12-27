@@ -16,6 +16,29 @@ fn shaders() -> Vec<Vec<u32>> {
     ] {
         result.push(FinalCombiner::decode(words).unwrap().spirv());
     }
+    for select in [0, 0x100] {
+        let mut stages = [[0; 4]; 8];
+        for (i, row) in stages.iter_mut().enumerate() {
+            let map = (i as u32) << 29;
+            *row = [
+                map | 0x04018c02,
+                0x14201c02,
+                0xc000 | 0x80000 | 0x0c45,
+                0x4000 | 0xdc0,
+            ];
+        }
+        stages[1][2] = 0x330c0;
+        result.push(
+            FinalCombiner::with_stages([0x0f0e040c, 0x01021ce0], 0x11008 | select, &stages)
+                .unwrap()
+                .spirv(),
+        );
+    }
+    result.push(
+        FinalCombiner::with_stages([12, 0x1c00], 1, &[[0x08040000, 0x14200000, 0xc0, 0xc0]])
+            .unwrap()
+            .spirv(),
+    );
     // Exercise all arithmetic opcodes and both halves of a paired instruction.
     for mac in 0..14 {
         for ilu in 0..8 {

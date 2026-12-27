@@ -45,6 +45,7 @@ pub(super) struct Kelvin {
     pub equation: u32,
     pub regions: [Option<Region>; 2],
     pub texture: TextureState,
+    pub combiners: super::fragment::Registers,
     pub factors: [u32; 2],
     pub final_words: Option<[u32; 2]>,
     arrays: Arrays,
@@ -102,6 +103,7 @@ vektor_common::state_fields!(
         equation,
         regions,
         texture,
+        combiners,
         factors,
         final_words,
         arrays,
@@ -168,6 +170,7 @@ impl Kelvin {
             }
             0x210 => self.color.offset = value,
             0x214 => self.depth.offset = value,
+            0x260..=0x27c | 0xa60..=0xadc | 0x1e40..=0x1e60 => self.combiners.set(offset, value)?,
             0x288 | 0x28c => {
                 self.final_words.get_or_insert([0; 2])[((offset - 0x288) / 4) as usize] = value
             }
@@ -383,7 +386,10 @@ impl Kelvin {
         }
         let mut capture = self.shaders.capture.take();
         if triangles != 0 {
-            let modules = self.shaders.prepare(&self.transform, self.final_words);
+            let modules = self.shaders.prepare(
+                &self.transform,
+                target.fragment.as_ref().map(|f| &f.program),
+            );
             if let Some(frame) = &mut capture {
                 if frame
                     .begin(self, &target, mem, triangles, modules)

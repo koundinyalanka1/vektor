@@ -473,3 +473,46 @@ fn vertex_program_upload_checkpoint_and_constant_update() {
         &[0, 0, 255, 255, 0, 255, 0, 255]
     );
 }
+
+#[test]
+fn general_combiner_channels_read_old_registers_and_independent_constants() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    stream.extend([
+        method(0xa60, 2),
+        0xffff00ff,
+        0xff80ff80,
+        // Stage 0 multiplies diffuse by C0 and independently copies alpha.
+        method(0xac0, 2),
+        0x04010000,
+        0x0c010000,
+        method(0x260, 2),
+        0x14200000,
+        0x0c200000,
+        // Stage 1 replaces R0.rgb, but its alpha side must see the old blue.
+        method(0x1e40, 2),
+        0xc0,
+        0xc0,
+        method(0xaa0, 2),
+        0xc0,
+        0xc0,
+        method(0x1e60, 1),
+        0x1002,
+        method(0x288, 2),
+        12,
+        0x1c00,
+    ]);
+    quad(&mut stream, 0x40c080ff, 1.);
+    send(&mut gpu, &mut mem, &stream).unwrap();
+    assert_eq!(&mem.ram()[0x2000..0x2004], &[96, 0, 128, 192]);
+}
+
+#[test]
+fn reject_invalid_stage_before_writing_the_surface() {
+    let (mut gpu, mut mem) = fixture();
+    let mut stream = setup();
+    stream.extend([method(0x1e60, 1), 9, method(0x288, 2), 12, 0x1c00]);
+    quad(&mut stream, 0xff0000ff, 1.);
+    assert!(send(&mut gpu, &mut mem, &stream).is_err());
+    assert_eq!(&mem.ram()[0x2000..0x2004], &[0, 0, 0, 255]);
+}

@@ -5,6 +5,8 @@ use vektor_core::replay::{Modules, Pipeline, RenderPass, Sampler};
 const DEPTH: u32 = 126; // D32_SFLOAT
 const OFFSET: u64 = 4096;
 const FACTORS: u64 = 3328;
+const FACTOR_BYTES: u64 = vektor_core::replay::FACTOR_BYTES as u64;
+const _: () = assert!(FACTORS + FACTOR_BYTES <= OFFSET);
 const TEXTURE: u64 = OFFSET + 65536 * 48;
 const INITIAL: u64 = TEXTURE + 512 * 512 * 4;
 pub(super) const CAPACITY: u64 = INITIAL + BYTES;
@@ -262,7 +264,7 @@ impl Graphics {
                 buffer: ptr(&uniform),
                 ..Default::default()
             };
-            let factors = [frame.buffer, FACTORS, 32];
+            let factors = [frame.buffer, FACTORS, FACTOR_BYTES];
             let image = ImageBinding {
                 sampler: self.sampler,
                 view: self.tex_view,
@@ -430,7 +432,7 @@ impl Graphics {
             std::ptr::copy_nonoverlapping(
                 pass.factors.as_ptr(),
                 base.add(FACTORS as usize).cast(),
-                2,
+                pass.factors.len(),
             );
             if let Some(image) = &pass.image {
                 std::ptr::copy_nonoverlapping(

@@ -35,7 +35,7 @@ fn verify(folder: &str) {
         for n in 1..=frames {
             machine.run_frame([Pad::default(); 4]).unwrap();
             assert_eq!(machine.state(), State::Running);
-            assert_eq!(machine.gpu_work(), (12098 * n, 2498 * n), "frame {n}");
+            assert_eq!(machine.gpu_work(), (12112 * n, 2498 * n), "frame {n}");
             let pass = machine.render_pass().unwrap();
             assert_eq!(pass.vertices.len(), 2498 * 3);
             assert_eq!(pass.materials.len(), 3);

@@ -33,9 +33,10 @@ pub struct Image {
 }
 pub struct Material {
     program: Vec<[u32; 4]>,
-    final_words: [u32; 2],
+    combiner: super::FinalCombiner,
     pub modules: Modules,
 }
+pub const FACTOR_BYTES: usize = std::mem::size_of::<[[f32; 4]; super::fragment::FACTORS]>();
 pub struct RenderPass {
     pub initial_color: Option<Vec<u8>>,
     pub clear: [f32; 4],
@@ -45,11 +46,11 @@ pub struct RenderPass {
     pub materials: Vec<Material>,
     pub image: Option<Image>,
     pub constants: Option<Box<super::vertex::Constants>>,
-    pub factors: [[f32; 4]; 2],
+    pub factors: [[f32; 4]; super::fragment::FACTORS],
 }
 impl RenderPass {
     pub fn valid_modules(&self) -> bool {
-        use super::{FinalCombiner, vertex::VertexProgram};
+        use super::vertex::VertexProgram;
         self.materials.iter().all(|m| {
             let program = if m.program.is_empty() {
                 VertexProgram::screen()
@@ -62,8 +63,7 @@ impl RenderPass {
                 }
                 p
             };
-            *m.modules.0 == program.spirv()
-                && FinalCombiner::decode(m.final_words).is_ok_and(|f| *m.modules.1 == f.spirv())
+            *m.modules.0 == program.spirv() && *m.modules.1 == m.combiner.spirv()
         })
     }
     pub fn sampler(&self) -> Option<Sampler> {
@@ -151,7 +151,7 @@ impl Capture {
         {
             return None;
         }
-        let factors = g.factors.map(|v| rgba(v.to_le_bytes()));
+        let factors = g.combiners.uniforms(g.factors);
         let pass = self.pass.get_or_insert_with(|| RenderPass {
             initial_color: self.initial_color.take(),
             clear: rgba(self.clear.to_le_bytes()),
@@ -207,11 +207,11 @@ impl Capture {
                 });
             }
         }
-        let final_words = g.final_words.unwrap_or([4, 0x1400]);
+        let combiner = g.combiners.program(g.final_words).ok()?;
         let material = if let Some(i) = pass
             .materials
             .iter()
-            .position(|m| m.program == code && m.final_words == final_words)
+            .position(|m| m.program == code && m.combiner == combiner)
         {
             i
         } else {
@@ -221,7 +221,7 @@ impl Capture {
             }
             pass.materials.push(Material {
                 program: code.to_vec(),
-                final_words,
+                combiner,
                 modules: modules?,
             });
             next

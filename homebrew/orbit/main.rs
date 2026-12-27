@@ -148,8 +148,14 @@ impl List {
         self.set(0x1b0c, 1 << 30);
         self.set(0x1b14, 0x02020000);
         self.set(0x1e70, 1);
-        self.set(0x288, 0x08040000); // texture * vertex lighting
-        self.set(0x28c, 0x00001400);
+        // Run independent RGB and alpha products in general stage zero.
+        self.set(0xac0, 0x08040000); // T0.rgb * V0.rgb
+        self.set(0x260, 0x14200000); // V0.a * 1
+        self.set(0x1e40, 0xc0); // AB -> R0.rgb
+        self.set(0xaa0, 0xc0); // AB -> R0.a
+        self.set(0x1e60, 1);
+        self.set(0x288, 12);
+        self.set(0x28c, 0x00001c00);
         self.set(0x1784, 0x1822); // TEX0
         for row in 0..16 {
             self.begin(6, 66, 6);
@@ -172,7 +178,9 @@ impl List {
         }
         self.set(0x1784, 0);
         self.set(0x1e70, 0);
+        self.set(0x1e60, 0);
         self.set(0x288, 4);
+        self.set(0x28c, 0x1400);
     }
     fn ring(&mut self, r: f32, width: f32, color: u32) {
         self.begin(9, 130, 4);
