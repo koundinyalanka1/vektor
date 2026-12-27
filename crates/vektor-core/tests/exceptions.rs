@@ -116,3 +116,26 @@ fn cyclic_registration_is_rejected() {
         Err(Fault::Unsupported("invalid Xbox exception frame"))
     );
 }
+
+#[test]
+fn executive_exports_use_the_registration_chain_and_status_record() {
+    let mut guest = image();
+    guest[0x1800..0x1804].copy_from_slice(&0x8000001au32.to_le_bytes());
+    let mut m = machine(&guest);
+    for _ in 0..2 {
+        m.run_frame([Pad::default(); 4]).unwrap();
+    }
+    assert_eq!(m.state(), State::Halted);
+    assert_eq!(word(&m, 0x11600), 0xcafebabe);
+    guest[0x1800..0x1804].copy_from_slice(&0x8000001bu32.to_le_bytes());
+    let code = [0x68, 0x34, 0x12, 0, 0xc0, 0xff, 0x15, 0, 0x18, 1, 0];
+    guest[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut m = machine(&guest);
+    assert_eq!(
+        m.run_frame([Pad::default(); 4]),
+        Err(Fault::GuestException {
+            code: 0xc0001234,
+            address: 0x1100b
+        })
+    );
+}

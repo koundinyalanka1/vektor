@@ -19,12 +19,22 @@ struct Call {
 }
 vektor_common::state_fields!(Call { id, irql, cpu }, |c| c.irql <= 31);
 
+const SYNC_LIMIT: usize = 8;
+struct Synchronized {
+    caller: Call,
+    level: u8,
+}
+vektor_common::state_fields!(Synchronized { caller, level }, |s| (3..=31)
+    .contains(&s.level)
+    && s.caller.irql <= s.level);
+
 #[derive(Default)]
 pub(super) struct Deferred {
     // Waiter ID to physical object address. The scheduler retains FIFO order.
     blocked: BTreeMap<u32, u32>,
     pending: Vec<u32>,
     active: Option<Call>,
+    synchronized: Vec<Synchronized>,
     idle: Option<Thread>,
     interrupts: interrupt::Interrupts,
     pub(super) shutdown: shutdown::Shutdown,
@@ -45,6 +55,10 @@ impl Deferred {
         self.idle.encode(out);
         self.interrupts.encode(out);
         self.shutdown.encode(out);
+        (self.synchronized.len() as u32).encode(out);
+        for s in &self.synchronized {
+            s.encode(out);
+        }
     }
     pub(super) fn restore(
         input: &mut Decoder<'_>,
@@ -121,6 +135,37 @@ impl Deferred {
                 return Err(Corrupt);
             }
         }
+        if input.version() >= 38 {
+            let mut floor = if state.active.is_some() {
+                state.interrupts.level().unwrap_or(2)
+            } else {
+                0
+            };
+            let mut owner = state.active.as_ref().map(|call| call.id);
+            for _ in 0..input.count(SYNC_LIMIT)? {
+                let sync: Synchronized = input.read()?;
+                let caller = &sync.caller;
+                let matches = |t: &Thread| {
+                    t.id == caller.id
+                        && t.irql >= sync.level
+                        && t.cpu.fs_base == caller.cpu.fs_base
+                        && t.suspend_count == 0
+                        && t.wait.is_none()
+                };
+                if caller.irql < floor
+                    || owner.is_some_and(|id| id != caller.id)
+                    || !state
+                        .idle
+                        .as_ref()
+                        .map_or_else(|| scheduler.queue.iter().any(matches), matches)
+                {
+                    return Err(Corrupt);
+                }
+                floor = sync.level;
+                owner = Some(caller.id);
+                state.synchronized.push(sync);
+            }
+        }
         Ok(state)
     }
     fn dequeue(&mut self, mem: &mut XboxMemory, index: usize) -> GuestResult<()> {
@@ -177,21 +222,23 @@ impl KernelState {
         }
     }
     pub(super) fn callback_level(&self) -> u8 {
-        if self.raised_callback() {
+        if let Some(sync) = self.deferred.synchronized.last() {
+            sync.level
+        } else if self.deferred.active.is_some() {
             self.deferred.interrupts.level().unwrap_or(2)
         } else {
             0
         }
     }
     pub(super) fn raised_callback(&self) -> bool {
-        self.deferred.active.is_some()
+        self.deferred.active.is_some() || !self.deferred.synchronized.is_empty()
     }
 
     pub(super) fn dpc(&mut self, n: u16, mem: &mut XboxMemory, a: &[u32]) -> GuestResult<u32> {
         if n == 121 {
-            return Ok(
-                (self.raised_callback() && self.deferred.interrupts.level().is_none()).into(),
-            );
+            return Ok((self.deferred.active.is_some()
+                && self.deferred.interrupts.level().is_none())
+            .into());
         }
         let p = a[0];
         mem.validate(p, 28, true)?;
@@ -288,6 +335,19 @@ impl KernelState {
         t: &mut Thread,
         mem: &mut XboxMemory,
     ) -> GuestResult<()> {
+        if let Some(sync) = self.deferred.synchronized.last() {
+            let caller = &sync.caller;
+            if t.id != caller.id || t.irql != sync.level || t.cpu.gpr[ESP] != caller.cpu.gpr[ESP] {
+                return Err(Fault::Unsupported("invalid synchronization return frame"));
+            }
+            mem.copy_to_guest(caller.cpu.fs_base.wrapping_add(0x24), &[caller.irql])?;
+            let result = t.cpu.gpr[EAX] & 255;
+            let call = self.deferred.synchronized.pop().unwrap().caller;
+            t.irql = call.irql;
+            t.cpu = call.cpu;
+            t.cpu.gpr[EAX] = result;
+            return Ok(());
+        }
         let call = self
             .deferred
             .active

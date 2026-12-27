@@ -141,6 +141,12 @@ impl Thread {
     ) -> GuestResult<Effect> {
         let cpu = &mut self.cpu;
         let context = capture(cpu, ret, sp);
+        // The executive and RTL entry points share the guest record ABI.
+        let n = match n {
+            26 => 302,
+            27 => 303,
+            other => other,
+        };
         if n == 265 {
             mem.validate(arg, SIZE, true)?;
             mem.copy_to_guest(arg, &context)?;

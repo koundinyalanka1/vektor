@@ -251,6 +251,58 @@ impl KernelState {
         }
         Ok(0)
     }
+    /// On the single Xbox CPU, holding the device IRQL excludes its ISR.
+    /// Keep the surrounding DPC or ISR intact while the guest calls back.
+    pub(crate) fn synchronize_interrupt(
+        &mut self,
+        t: &mut Thread,
+        mem: &mut XboxMemory,
+        a: &[u32],
+        ret: u32,
+        new_sp: u32,
+    ) -> GuestResult<Effect> {
+        let ptr = a[0];
+        mem.validate(ptr, SIZE, false)?;
+        let level = self
+            .deferred
+            .interrupts
+            .entries
+            .iter()
+            .find(|e| e.ptr == ptr)
+            .map_or_else(|| mem.read_word(ptr + 12), |e| Ok(u32::from(e.irql)))?;
+        if ptr == 0
+            || a[1] == 0
+            || !(3..=31).contains(&level)
+            || level < u32::from(t.irql)
+            || self.deferred.synchronized.len() >= SYNC_LIMIT
+        {
+            return Err(Fault::Unsupported("invalid interrupt synchronization"));
+        }
+        let level = level as u8;
+        let sp = new_sp.checked_sub(8).ok_or(Fault::Write(new_sp))?;
+        let irql = t.cpu.fs_base.wrapping_add(0x24);
+        mem.validate(irql, 1, true)?;
+        mem.copy_to_guest(
+            sp,
+            [CALLBACK_RETURN, a[2]].map(u32::to_le_bytes).as_flattened(),
+        )?;
+        mem.copy_to_guest(irql, &[level])?;
+        let mut cpu = t.cpu.clone();
+        cpu.gpr[ESP] = new_sp;
+        cpu.eip = ret;
+        self.deferred.synchronized.push(Synchronized {
+            caller: Call {
+                id: t.id,
+                irql: t.irql,
+                cpu,
+            },
+            level,
+        });
+        t.irql = level;
+        t.cpu.gpr[ESP] = sp;
+        t.cpu.eip = a[1];
+        Ok(Effect::Continue)
+    }
     pub(super) fn enter_interrupt(
         &mut self,
         t: &mut Thread,

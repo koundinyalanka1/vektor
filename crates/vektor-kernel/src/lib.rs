@@ -101,6 +101,8 @@ exports! {
     21=>ExInterlockedCompareExchange64(Fastcall,3),
     23=>ExQueryPoolBlockSize(Stdcall,1),
     24=>ExQueryNonVolatileSetting(Stdcall,5),
+    26=>ExRaiseException(Stdcall,1),
+    27=>ExRaiseStatus(Stdcall,1),
     29=>ExSaveNonVolatileSetting(Stdcall,4),
     32=>ExfInterlockedInsertHeadList(Fastcall,2),
     33=>ExfInterlockedInsertTailList(Fastcall,2),
@@ -158,6 +160,7 @@ exports! {
     149=>KeSetTimer(Stdcall,4),
     150=>KeSetTimerEx(Stdcall,5),
     152=>KeSuspendThread(Stdcall,1),
+    153=>KeSynchronizeExecution(Stdcall,3),
     158=>KeWaitForMultipleObjects(Stdcall,8),
     159=>KeWaitForSingleObject(Stdcall,5),
     160=>KfRaiseIrql(Fastcall,1),
@@ -500,7 +503,8 @@ impl KernelState {
                 }
                 result as u32
             }
-            265 | 302 | 303 => return t.rtl_exception(mem, n, a[0], ret, new_sp),
+            153 => return self.synchronize_interrupt(t, mem, &a, ret, new_sp),
+            26 | 27 | 265 | 302 | 303 => return t.rtl_exception(mem, n, a[0], ret, new_sp),
             301 => storage::dos_error(a[0]),
             304 | 305 => calendar::call(n, a[0], a[1], mem)?,
             23 => self.memory.pool_size(a[0]).unwrap_or(0),

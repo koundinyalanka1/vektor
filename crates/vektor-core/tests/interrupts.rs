@@ -538,3 +538,74 @@ fn kernel_interrupt_dispatches_isr_then_dpc_and_restores_halted_context() {
         assert_eq!(words[69], if sleep { 2 } else { 1 });
     }
 }
+
+#[test]
+fn synchronized_callbacks_defer_the_device_irq_across_save_and_restore() {
+    const IRQ: u32 = 0x80005100;
+    let mut file = probe::xbe();
+    for (i, n) in [109u32, 49, 98, 153, 103, 121].into_iter().enumerate() {
+        let slot = 0x1800 + i * 4;
+        file[slot..slot + 4].copy_from_slice(&(0x80000000 | n).to_le_bytes());
+    }
+    let call = |code: &mut Vec<u8>, slot: u8, args: &[u32]| {
+        for arg in args.iter().rev() {
+            code.push(0x68);
+            code.extend(arg.to_le_bytes());
+        }
+        code.extend([0xff, 0x15, slot * 4, 0x18, 1, 0]);
+    };
+    let record = |offset| [0xa3, offset, 0x50, 0, 0x80];
+    let mut main = Vec::new();
+    call(&mut main, 0, &[IRQ, 0x11200, 0, 0x33, 23, 0, 0]);
+    call(&mut main, 2, &[IRQ]);
+    main.extend([0xa3, 0x40, 1, 0x60, 0xfd]); // enable PCRTC interrupt
+    call(&mut main, 3, &[IRQ, 0x11300, 0x12345678]);
+    main.extend(record(8));
+    call(&mut main, 4, &[]);
+    main.extend(record(12));
+    main.extend(STOP);
+    file[0x1000..0x1000 + main.len()].copy_from_slice(&main);
+
+    // A premature interrupt would observe zero here and clear the status
+    // before the synchronized routine can leave its polling loop.
+    let mut isr = vec![0xa1, 16, 0x50, 0, 0x80];
+    isr.extend(record(20));
+    isr.extend([0xb8, 1, 0, 0, 0, 0xa3, 0, 1, 0x60, 0xfd, 0xc2, 8, 0]);
+    file[0x1200..0x1200 + isr.len()].copy_from_slice(&isr);
+
+    let mut outer = vec![0x8b, 0x44, 0x24, 4]; // SynchronizeContext
+    outer.extend(record(4));
+    call(&mut outer, 3, &[IRQ, 0x11400, 7]);
+    outer.extend(record(28));
+    call(&mut outer, 4, &[]);
+    outer.extend(record(24));
+    outer.extend([0xb8, 1, 0, 0, 0, 0xc2, 4, 0]);
+    file[0x1300..0x1300 + outer.len()].copy_from_slice(&outer);
+    let mut inner = Vec::new();
+    call(&mut inner, 4, &[]);
+    inner.extend(record(0));
+    call(&mut inner, 5, &[]); // KeIsExecutingDpc
+    inner.extend(record(32));
+    inner.extend([0xa1, 0, 1, 0x60, 0xfd, 0x85, 0xc0, 0x74, 0xf7]); // wait for PCRTC
+    inner.extend(record(16));
+    inner.extend([0xb8, 0, 0xff, 0xff, 0xff, 0xc2, 4, 0]); // FALSE in AL
+    file[0x1400..0x1400 + inner.len()].copy_from_slice(&inner);
+
+    let mut m = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    m.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(m.state(), State::Running);
+    assert_eq!(m.ram()[0x5000], 23);
+    assert_eq!(m.ram()[0x5010], 0);
+    let pending = m.save_state().unwrap();
+    m.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(m.state(), State::Halted);
+    let observed: Vec<_> = m.ram()[0x5000..0x5024]
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    assert_eq!(observed, [23, 0x12345678, 1, 0, 1, 1, 23, 0, 0]);
+    let end = m.save_state().unwrap();
+    m.load_state(&pending).unwrap();
+    m.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(m.save_state().unwrap(), end);
+}

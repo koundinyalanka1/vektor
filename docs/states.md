@@ -1,6 +1,8 @@
 # Vektor save states
 
-A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 37 stores active software exception dispatches per thread, including APC depth, registration position, retry budget and guest record pointers. The handler runs as guest code and the context remains in guest RAM. Earlier checkpoints have no active dispatches.
+A state captures one machine between calls to `run_frame`. It can also capture the initial loaded machine. The [core](../crates/vektor-core/src/checkpoint.rs) rejects attempts to save a faulted machine. The reader accepts states for the same executable, RAM configuration, DSP and x87 modes. Version 38 adds a bounded stack of up to eight active `KeSynchronizeExecution` calls. Each entry includes the caller CPU, thread ID, original IRQL and device level. Restore checks the thread, FS base, runnable state and level nesting against the scheduler or borrowed callback thread. Older versions restore an empty stack.
+
+Version 37 stores active software exception dispatches per thread, including APC depth, registration position, retry budget and guest record pointers. The handler runs as guest code and the context remains in guest RAM. Earlier checkpoints have no active dispatches.
 
 Version 36 preserves contiguous page marks and pending quick reboots. Reject marks outside contiguous allocations and pending reboot requests on running machines. Older states start without marks or pending reboots.
 
@@ -23,7 +25,7 @@ All integers are little-endian. The [Rust codec](../crates/vektor-common/src/sna
 | Offset | Bytes | Meaning |
 |---|---:|---|
 | 0 | 8 | ASCII `VEKTOR` and two zeroes |
-| 8 | 4 | Version 37 |
+| 8 | 4 | Version 38 |
 | 12 | 4 | Guest RAM size in bytes |
 | 16 | 8 | FNV-1a of the XBE, zero for the monitor |
 | 24 | 8 | Length including the 40-byte header, excluding optional padding |
