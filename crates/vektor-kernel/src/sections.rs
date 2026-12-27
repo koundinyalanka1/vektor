@@ -36,6 +36,7 @@ impl Region {
 }
 #[derive(Default, Clone)]
 pub(super) struct Sections {
+    image_base: u32,
     header_end: u32,
     entries: Vec<Region>,
 }
@@ -43,6 +44,7 @@ impl KernelState {
     /// Capture initialized bytes after the thunk linker has patched the image.
     pub fn install_sections(&mut self, mem: &mut XboxMemory, image: &Xbe<'_>) -> GuestResult<()> {
         let mut sections = Sections {
+            image_base: image.base,
             header_end: image.header_end(),
             entries: Vec::with_capacity(image.sections.len()),
         };
@@ -109,6 +111,9 @@ impl KernelState {
     }
 }
 impl Sections {
+    pub(super) fn base(&self) -> u32 {
+        self.image_base
+    }
     fn remap(&self, mem: &mut XboxMemory, changed: &Region) -> GuestResult<()> {
         // Adjacent regions may share a page. Remove only permissions no
         // longer contributed by another resident region or the image header.

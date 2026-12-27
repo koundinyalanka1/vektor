@@ -1,5 +1,6 @@
 //! One physical inventory for contiguous regions, private thread data and
 //! identity-mapped user reservations. Endpoints in the free map are exclusive.
+mod information;
 use super::{ACCESS, INVALID, NO_MEMORY, NOT_SUPPORTED};
 use std::collections::{BTreeMap, BTreeSet};
 use vektor_mem::{KERNEL, PAGE, Permissions, XboxMemory};
@@ -14,7 +15,8 @@ enum Kind {
     Internal,
     Pool { stride: u32, tags: Vec<Option<u32>> },
     Physical(u32),
-    Virtual(Vec<u32>),
+    Virtual(u32, Vec<u32>),
+    System { protect: u32, stack: bool },
 }
 struct Region {
     size: u32,
@@ -192,14 +194,14 @@ impl MemoryManager {
             return 0;
         }
         match &r.kind {
-            Kind::Physical(p) if va >= KERNEL => {
+            Kind::Physical(p) | Kind::System { protect: p, .. } if va >= KERNEL => {
                 if size {
                     r.size
                 } else {
                     *p
                 }
             }
-            Kind::Virtual(p) if va < KERNEL => {
+            Kind::Virtual(_, p) if va < KERNEL => {
                 if size {
                     r.size
                 } else {
@@ -258,12 +260,12 @@ impl MemoryManager {
                     base,
                     high,
                     STEP,
-                    Kind::Virtual(vec![0; (size / STEP) as usize]),
+                    Kind::Virtual(protect, vec![0; (size / STEP) as usize]),
                 )
                 .ok_or(CONFLICT)?;
         }
         let (&start, r) = self.used.range_mut(..=base).next_back().ok_or(CONFLICT)?;
-        let Kind::Virtual(pages) = &mut r.kind else {
+        let Kind::Virtual(_, pages) = &mut r.kind else {
             return Err(CONFLICT);
         };
         if flags == RELEASE {
@@ -329,8 +331,14 @@ impl MemoryManager {
                     out.push(1);
                     protect.encode(out);
                 }
-                Kind::Virtual(pages) => {
+                Kind::System { protect, stack } => {
+                    out.push(4);
+                    protect.encode(out);
+                    stack.encode(out);
+                }
+                Kind::Virtual(allocation, pages) => {
                     out.push(2);
+                    allocation.encode(out);
                     for p in pages {
                         p.encode(out);
                     }
@@ -368,14 +376,30 @@ impl MemoryManager {
                     }
                     Kind::Physical(p)
                 }
+                4 if input.version() >= 26 => {
+                    let protect = input.read()?;
+                    let stack = input.read()?;
+                    if !matches!(protect, 4 | 0x204 | 0x404) || (stack && protect != 4) {
+                        return Err(Corrupt);
+                    }
+                    Kind::System { protect, stack }
+                }
                 2 => {
+                    let allocation = if input.version() >= 26 {
+                        input.read()?
+                    } else {
+                        4
+                    };
+                    if allocation & 255 == 0 || permissions(allocation).is_err() {
+                        return Err(Corrupt);
+                    }
                     let mut pages = Vec::new();
                     for _ in 0..size / STEP {
                         let p = input.read()?;
                         permissions(p).map_err(|_| Corrupt)?;
                         pages.push(p);
                     }
-                    Kind::Virtual(pages)
+                    Kind::Virtual(allocation, pages)
                 }
                 3 if input.version() >= 12 => {
                     let stride = input.read::<u32>()?;

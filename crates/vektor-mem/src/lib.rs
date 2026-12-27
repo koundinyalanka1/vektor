@@ -156,6 +156,21 @@ impl XboxMemory {
         self.mapping = self.mapping.wrapping_add(1);
         Ok(())
     }
+    /// NT protection for the current bootstrap mapping. A reservation that
+    /// lacks a readable mapping requires the kernel's allocation metadata.
+    pub fn protection(&self, va: u32) -> u32 {
+        if lookup(&self.read_table, va).is_none() {
+            return 0;
+        }
+        let write = lookup(&self.write_table, va).is_some();
+        let exec = lookup(&self.exec_table, va).is_some();
+        match (write, exec) {
+            (true, true) => 0x40,
+            (false, true) => 0x20,
+            (true, false) => 4,
+            (false, false) => 2,
+        }
+    }
     pub fn physical(&self, va: u32) -> GuestResult<u32> {
         lookup(&self.read_table, va).ok_or(Fault::Read(va))
     }

@@ -112,3 +112,44 @@ fn final_unload_revokes_execution_on_a_shared_page_and_unmaps_private_tail() {
         assert_eq!(&c.ram()[0x12000..0x12004], &0x12345678u32.to_le_bytes());
     }
 }
+
+#[test]
+fn kernel_reports_the_live_image_stack_and_current_thread() {
+    let mut bytes = probe::xbe();
+    for (i, id) in [217u32, 181, 256, 174, 49].into_iter().enumerate() {
+        let at = 0x1800 + 4 * i;
+        bytes[at..at + 4].copy_from_slice(&(0x80000000 | id).to_le_bytes());
+    }
+    let out = 0x80005000u32;
+    let mut code = vec![
+        0xbf, 0, 0x50, 0, 0x80, 0xc7, 0x47, 28, 36, 0, 0, 0, 0xc7, 0x47, 64, 12, 0, 0, 0,
+    ];
+    for (slot, args) in [
+        (0, vec![0x11032, out]),
+        (1, vec![out + 28]),
+        (2, vec![out + 64]),
+        (3, vec![0x11000]),
+        (4, vec![0]),
+    ] {
+        for p in args.into_iter().rev() {
+            code.push(0x68);
+            code.extend(p.to_le_bytes());
+        }
+        code.extend([0xff, 0x15, slot * 4, 0x18, 1, 0, 0x89, 0x47, 76 + slot * 4]);
+    }
+    bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut c = XboxCore::boot(Some(&bytes), RamSize::Retail).unwrap();
+    c.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(c.state(), State::Halted);
+    let stats = c.ram()[0x5000..0x505c]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &stats[..9],
+        &[
+            0x11000, 0x10000, 0x20, 4096, 0x1000, 0x20, 0x1000000, 36, 16384
+        ]
+    );
+    assert_eq!(&stats[14..], &[16, 2, 12, 1, 0, 0, 0, 0, 1]);
+}

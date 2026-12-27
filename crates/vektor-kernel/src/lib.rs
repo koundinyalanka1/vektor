@@ -143,10 +143,16 @@ exports! {
     161=>KfLowerIrql(Fastcall,1),
     165=>MmAllocateContiguousMemory(Stdcall,1),
     166=>MmAllocateContiguousMemoryEx(Stdcall,5),
+    167=>MmAllocateSystemMemory(Stdcall,2),
+    169=>MmCreateKernelStack(Stdcall,2),
+    170=>MmDeleteKernelStack(Stdcall,2),
     171=>MmFreeContiguousMemory(Stdcall,1),
+    172=>MmFreeSystemMemory(Stdcall,2),
     173=>MmGetPhysicalAddress(Stdcall,1),
+    174=>MmIsAddressValid(Stdcall,1),
     179=>MmQueryAddressProtect(Stdcall,1),
     180=>MmQueryAllocationSize(Stdcall,1),
+    181=>MmQueryStatistics(Stdcall,1),
     184=>NtAllocateVirtualMemory(Stdcall,5),
     185=>NtCancelTimer(Stdcall,2),
     186=>NtClearEvent(Stdcall,1),
@@ -169,6 +175,7 @@ exports! {
     213=>NtQueryMutant(Stdcall,2),
     214=>NtQuerySemaphore(Stdcall,2),
     216=>NtQueryTimer(Stdcall,2),
+    217=>NtQueryVirtualMemory(Stdcall,2),
     218=>NtQueryVolumeInformationFile(Stdcall,5),
     219=>NtReadFile(Stdcall,8),
     221=>NtReleaseMutant(Stdcall,2),
@@ -185,6 +192,7 @@ exports! {
     238=>NtYieldExecution(Stdcall,0),
     254=>PsCreateSystemThread(Stdcall,5),
     255=>PsCreateSystemThreadEx(Stdcall,10),
+    256=>PsQueryStatistics(Stdcall,1),
     258=>PsTerminateSystemThread(Stdcall,1),
     260=>RtlAnsiStringToUnicodeString(Stdcall,3),
     261=>RtlAppendStringToString(Stdcall,2),
@@ -554,7 +562,20 @@ impl KernelState {
                 0
             }
             173 => mem.physical(a[0])?,
-            179 | 180 => self.memory.query(a[0], n == 180),
+            167 => self.memory.system(a[0], a[1], false, mem),
+            169 => self.memory.system(a[0], 4, true, mem),
+            170 => {
+                self.memory.release_system(a[1], a[0], true);
+                0
+            }
+            172 => self.memory.release_system(a[0], a[1], false),
+            174 => u32::from(mem.protection(a[0]) != 0),
+            179 => match self.memory.query(a[0], false) {
+                0 => mem.protection(a[0]),
+                p => p,
+            },
+            180 => self.memory.query(a[0], true),
+            181 | 217 | 256 => self.memory_information(n, &a, mem).unwrap_or_else(|e| e),
             184 | 199 | 204 => self
                 .memory
                 .virtual_call(n, &a, mem)

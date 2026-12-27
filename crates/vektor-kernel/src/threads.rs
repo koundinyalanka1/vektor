@@ -45,7 +45,7 @@ pub(super) struct Objects {
     guest_timers: std::collections::BTreeSet<(u64, u32)>,
     guest_owners: BTreeMap<u32, u32>,
     next: u32,
-    allocations: BTreeMap<u32, (u32, u32)>,
+    pub(super) allocations: BTreeMap<u32, (u32, u32)>,
     template: Vec<u8>,
     tls_bytes: u32,
 }
