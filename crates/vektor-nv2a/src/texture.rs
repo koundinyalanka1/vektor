@@ -275,29 +275,63 @@ impl TextureState {
         }))
     }
 }
-impl Texture {
-    fn fetch(&self, x: i64, y: i64) -> Pixel {
-        fn address(n: i64, size: usize, mode: u32) -> usize {
-            let s = size as i64;
-            match mode {
-                1 => n.rem_euclid(s) as usize,
-                2 => {
-                    let v = n.rem_euclid(2 * s);
-                    v.min(2 * s - 1 - v) as usize
-                }
-                _ => n.clamp(0, s - 1) as usize,
+// B and R occupy the lower half, G and A the upper. Each weighted
+// sum is <= 255 * 256, so the four 16-bit lanes never carry into one
+// another. Truncate after *each* axis, like the scalar interpolator.
+const LANES: u64 = 0x00ff00ff00ff00ff;
+#[inline]
+fn spread(pixel: Pixel) -> u64 {
+    let v = u64::from(u32::from_le_bytes(pixel));
+    (v | (v << 24)) & LANES
+}
+#[inline]
+fn interpolate(a: u64, b: u64, f: u16) -> u64 {
+    let f = u64::from(f);
+    ((a * (256 - f) + b * f) >> 8) & LANES
+}
+#[inline]
+fn address(n: i64, size: usize, mode: u32) -> usize {
+    if (n as u64) < size as u64 {
+        return n as usize;
+    }
+    let s = size as i64;
+    match mode {
+        1 if size.is_power_of_two() => n as usize & (size - 1),
+        1 => n.rem_euclid(s) as usize,
+        2 => {
+            let v = n.rem_euclid(2 * s);
+            v.min(2 * s - 1 - v) as usize
+        }
+        _ => {
+            if n < 0 {
+                0
+            } else {
+                size - 1
             }
         }
-        self.pixels[address(y, self.height, self.wrap[1]) * self.width
-            + address(x, self.width, self.wrap[0])]
     }
+}
+#[inline]
+fn neighbors(n: i64, size: usize, mode: u32) -> [usize; 2] {
+    if (n as u64) < (size - 1) as u64 {
+        return [n as usize, n as usize + 1];
+    }
+    [
+        address(n, size, mode),
+        address(n.saturating_add(1), size, mode),
+    ]
+}
+impl Texture {
+    #[inline]
     pub fn sample(&self, [mut u, mut v]: [f64; 2]) -> Pixel {
         if self.normalized {
             u *= self.width as f64;
             v *= self.height as f64;
         }
         if !self.linear {
-            return self.fetch(u.floor() as i64, v.floor() as i64);
+            let x = address(u.floor() as i64, self.width, self.wrap[0]);
+            let y = address(v.floor() as i64, self.height, self.wrap[1]);
+            return self.pixels[y * self.width + x];
         }
         let coord = |c: f64| {
             let c = c - 0.5;
@@ -305,15 +339,18 @@ impl Texture {
         };
         let (x, fu) = coord(u);
         let (y, fv) = coord(v);
-        let x1 = x.saturating_add(1);
-        let y1 = y.saturating_add(1);
-        let [a, b, c, d] = [
-            self.fetch(x, y),
-            self.fetch(x1, y),
-            self.fetch(x, y1),
-            self.fetch(x1, y1),
-        ];
-        std::array::from_fn(|i| mix(mix(a[i], b[i], fu, 256), mix(c[i], d[i], fu, 256), fv, 256))
+        let [x0, x1] = neighbors(x, self.width, self.wrap[0]);
+        let [y0, y1] = neighbors(y, self.height, self.wrap[1]);
+        let row = |y: usize| {
+            let start = y * self.width;
+            interpolate(
+                spread(self.pixels[start + x0]),
+                spread(self.pixels[start + x1]),
+                fu,
+            )
+        };
+        let result = interpolate(row(y0), row(y1), fv);
+        ((result | (result >> 24)) as u32).to_le_bytes()
     }
 }
 
@@ -322,6 +359,44 @@ mod tests {
     use super::*;
     use vektor_common::RamSize;
 
+    #[test]
+    fn bilinear_lanes_match_the_two_scalar_rounding_steps() {
+        let mut seed = 729u32;
+        let mut pixel = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed.to_le_bytes()
+        };
+        for u in 0..=256 {
+            for v in 0..=256 {
+                let [a, b, c, d] = [pixel(), pixel(), pixel(), pixel()];
+                let row = |x, y| interpolate(spread(x), spread(y), u);
+                let r = interpolate(row(a, b), row(c, d), v);
+                let got = ((r | (r >> 24)) as u32).to_le_bytes();
+                let want = std::array::from_fn(|i| {
+                    mix(mix(a[i], b[i], u, 256), mix(c[i], d[i], u, 256), v, 256)
+                });
+                assert_eq!(got, want);
+            }
+        }
+    }
+    #[test]
+    fn addressing_covers_edges_non_power_of_two_and_saturated_coordinates() {
+        for s in [1i64, 2, 3, 9, 64, 256, 511] {
+            for n in (-3 * s..=3 * s).chain([i64::MIN, i64::MAX]) {
+                for mode in 1..=3 {
+                    let expected = [n, n.saturating_add(1)].map(|i| match mode {
+                        1 => i.rem_euclid(s),
+                        2 => {
+                            let v = i.rem_euclid(2 * s);
+                            v.min(2 * s - 1 - v)
+                        }
+                        _ => i.clamp(0, s - 1),
+                    } as usize);
+                    assert_eq!(neighbors(n, s as usize, mode), expected);
+                }
+            }
+        }
+    }
     #[test]
     fn rectangular_swizzle_is_contiguous() {
         for w in [1, 2, 4, 8, 16, 64] {
