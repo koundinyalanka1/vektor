@@ -439,3 +439,80 @@ fn alignment_faults_only_on_user_operands_and_page_faults_take_priority() {
     assert_eq!(&c.ram()[0x5021..0x5025], &[1, 2, 3, 4]);
     assert_eq!(c.ram()[0x5fff], 0);
 }
+
+fn interrupt_guest(sleep: bool) -> XboxCore {
+    let mut file = probe::xbe();
+    for (i, n) in [44u32, 49, 107, 109, 98, 119, 100, 99]
+        .into_iter()
+        .enumerate()
+    {
+        file[0x1800 + i * 4..0x1804 + i * 4].copy_from_slice(&(0x80000000 | n).to_le_bytes());
+    }
+    let call = |code: &mut Vec<u8>, slot: u8, args: &[u32]| {
+        for arg in args.iter().rev() {
+            code.push(0x68);
+            code.extend(arg.to_le_bytes());
+        }
+        code.extend([0xff, 0x15, slot * 4, 0x18, 1, 0]);
+    };
+    const IRQ: u32 = 0x80005100;
+    const DPC: u32 = 0x80005200;
+    let mut code = vec![];
+    call(&mut code, 0, &[3, 0x80005000]); // vector and IRQL
+    code.extend([0xa3, 4, 0x50, 0, 0x80]);
+    call(&mut code, 2, &[DPC, 0x11300, 0x11223344]);
+    call(&mut code, 3, &[IRQ, 0x11200, 0x87654321, 0x33, 23, 0, 1]);
+    call(&mut code, 4, &[IRQ]);
+    code.extend([0xa3, 8, 0x50, 0, 0x80, 0xa3, 0x40, 1, 0x60, 0xfd]); // enable vblank
+    if sleep {
+        file[0x1400..0x1408].copy_from_slice(&(-400000i64).to_le_bytes());
+        call(&mut code, 7, &[0, 0, 0x11400]);
+    } else {
+        code.extend([0xb8, 0x78, 0x56, 0x34, 0x12, 0xf4, 0xa3, 12, 0x50, 0, 0x80]);
+    }
+    call(&mut code, 6, &[IRQ]);
+    code.extend([0xa3, 16, 0x50, 0, 0x80]);
+    code.extend(STOP);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut isr = vec![
+        0xbf, 32, 0x50, 0, 0x80, 0x64, 0x0f, 0xb6, 5, 0x24, 0, 0, 0, 0xab, // IRQL
+        0x8b, 0x44, 0x24, 4, 0xab, 0x8b, 0x44, 0x24, 8, 0xab, 0xb8, 1, 0, 0, 0, 0xa3, 0, 1, 0x60,
+        0xfd, // W1C
+    ];
+    call(&mut isr, 5, &[DPC, 55, 66]);
+    isr.extend([0xc2, 8, 0]);
+    file[0x1200..0x1200 + isr.len()].copy_from_slice(&isr);
+    let deferred = [
+        0xbf, 48, 0x50, 0, 0x80, 0x64, 0x0f, 0xb6, 5, 0x24, 0, 0, 0, 0xab, 0x8b, 0x44, 0x24, 8,
+        0xab, 0x8b, 0x44, 0x24, 12, 0xab, 0x8b, 0x44, 0x24, 16, 0xab, 0xc2, 16, 0,
+    ];
+    file[0x1300..0x1300 + deferred.len()].copy_from_slice(&deferred);
+    XboxCore::boot(Some(&file), RamSize::Retail).unwrap()
+}
+
+#[test]
+fn kernel_interrupt_dispatches_isr_then_dpc_and_restores_halted_context() {
+    for sleep in [false, true] {
+        let mut m = interrupt_guest(sleep);
+        m.run_frame([Pad::default(); 4]).unwrap();
+        let before = m.save_state().unwrap();
+        m.load_state(&before).unwrap();
+        for _ in 0..if sleep { 2 } else { 1 } {
+            m.run_frame([Pad::default(); 4]).unwrap();
+        }
+        assert_eq!(m.state(), State::Halted);
+        let words: Vec<_> = m.ram()[0x5000..0x5200]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(&words[0..3], &[23, 0x33, 1]);
+        if !sleep {
+            assert_eq!(words[3], 0x12345678);
+        }
+        assert_eq!(words[4], 1);
+        assert_eq!(&words[8..11], &[23, 0x80005100, 0x87654321]);
+        assert_eq!(&words[12..16], &[2, 0x11223344, 55, 66]);
+        assert_eq!(words[68] & 255, 0);
+        assert_eq!(words[69], if sleep { 2 } else { 1 });
+    }
+}

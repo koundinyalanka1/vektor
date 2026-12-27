@@ -1,6 +1,7 @@
 //! Guest-owned RTL_CRITICAL_SECTION and KDPC objects. All guest callbacks
 //! run through the same interpreter, on the interrupted thread's stack.
 use super::*;
+mod interrupt;
 use std::collections::{BTreeMap, BTreeSet};
 use vektor_common::{
     CALLBACK_RETURN,
@@ -15,7 +16,7 @@ struct Call {
     irql: u8,
     cpu: X86Cpu,
 }
-vektor_common::state_fields!(Call { id, irql, cpu }, |c| c.irql < 2);
+vektor_common::state_fields!(Call { id, irql, cpu }, |c| c.irql <= 31);
 
 #[derive(Default)]
 pub(super) struct Deferred {
@@ -24,6 +25,7 @@ pub(super) struct Deferred {
     pending: Vec<u32>,
     active: Option<Call>,
     idle: Option<Thread>,
+    interrupts: interrupt::Interrupts,
 }
 
 impl Deferred {
@@ -39,6 +41,7 @@ impl Deferred {
         }
         self.active.encode(out);
         self.idle.encode(out);
+        self.interrupts.encode(out);
     }
     pub(super) fn restore(
         input: &mut Decoder<'_>,
@@ -77,6 +80,10 @@ impl Deferred {
         if input.version() >= 20 {
             state.idle = input.read()?;
         }
+        state.interrupts = input.read()?;
+        if state.interrupts.level().is_some() && state.active.is_none() {
+            return Err(Corrupt);
+        }
         if let Some(t) = &state.idle {
             if state.active.is_none()
                 || t.wait.is_some()
@@ -93,8 +100,13 @@ impl Deferred {
             }
         }
         if let Some(call) = &state.active {
-            let matches =
-                |t: &Thread| t.id == call.id && t.irql >= 2 && t.cpu.fs_base == call.cpu.fs_base;
+            let minimum = state.interrupts.level().unwrap_or(2);
+            if call.irql >= minimum {
+                return Err(Corrupt);
+            }
+            let matches = |t: &Thread| {
+                t.id == call.id && t.irql >= minimum && t.cpu.fs_base == call.cpu.fs_base
+            };
             if !state
                 .idle
                 .as_ref()
@@ -136,7 +148,9 @@ impl KernelState {
         if let Some(t) = self.scheduler.next(self.cycles) {
             return Some((t, false));
         }
-        self.deferred.pending.first()?;
+        if !self.deferred.interrupts.ready() {
+            self.deferred.pending.first()?;
+        }
         let mut t = self
             .scheduler
             .queue
@@ -152,17 +166,26 @@ impl KernelState {
     pub fn end_slice(&mut self, t: Thread, borrowed: bool) {
         if !borrowed {
             self.scheduler.enqueue(t);
-        } else if self.executing_dpc() {
+        } else if self.raised_callback() {
             self.deferred.idle = Some(t);
         }
     }
-    pub(super) fn executing_dpc(&self) -> bool {
+    pub(super) fn callback_level(&self) -> u8 {
+        if self.raised_callback() {
+            self.deferred.interrupts.level().unwrap_or(2)
+        } else {
+            0
+        }
+    }
+    pub(super) fn raised_callback(&self) -> bool {
         self.deferred.active.is_some()
     }
 
     pub(super) fn dpc(&mut self, n: u16, mem: &mut XboxMemory, a: &[u32]) -> GuestResult<u32> {
         if n == 121 {
-            return Ok(self.executing_dpc().into());
+            return Ok(
+                (self.raised_callback() && self.deferred.interrupts.level().is_none()).into(),
+            );
         }
         let p = a[0];
         mem.validate(p, 28, true)?;
@@ -212,8 +235,13 @@ impl KernelState {
             _ => Err(Fault::Ordinal(n)),
         }
     }
-    pub fn start_dpc(&mut self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
-        if t.irql >= 2 || self.executing_dpc() {
+    pub fn start_raised_callback(
+        &mut self,
+        t: &mut Thread,
+        mem: &mut XboxMemory,
+    ) -> GuestResult<()> {
+        if self.raised_callback() || self.enter_interrupt(t, mem)? || t.irql >= 2 || t.cpu.halted()
+        {
             return Ok(());
         }
         let Some(&p) = self.deferred.pending.first() else {
@@ -249,16 +277,24 @@ impl KernelState {
         t.cpu.eip = ip;
         Ok(())
     }
-    pub fn finish_dpc(&mut self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
+    pub fn finish_raised_callback(
+        &mut self,
+        t: &mut Thread,
+        mem: &mut XboxMemory,
+    ) -> GuestResult<()> {
         let call = self
             .deferred
             .active
             .as_ref()
             .ok_or(Fault::Unsupported("unmatched guest callback return"))?;
-        if t.id != call.id || t.irql != 2 || t.cpu.gpr[ESP] != call.cpu.gpr[ESP] {
-            return Err(Fault::Unsupported("invalid KDPC return frame"));
+        if t.id != call.id
+            || t.irql != self.deferred.interrupts.level().unwrap_or(2)
+            || t.cpu.gpr[ESP] != call.cpu.gpr[ESP]
+        {
+            return Err(Fault::Unsupported("invalid raised callback return frame"));
         }
         mem.copy_to_guest(call.cpu.fs_base.wrapping_add(0x24), &[call.irql])?;
+        self.deferred.interrupts.finish(t.cpu.gpr[EAX] as u8 != 0);
         let call = self.deferred.active.take().unwrap();
         t.irql = call.irql;
         t.cpu = call.cpu;

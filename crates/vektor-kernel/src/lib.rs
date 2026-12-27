@@ -103,6 +103,9 @@ exports! {
     32=>ExfInterlockedInsertHeadList(Fastcall,2),
     33=>ExfInterlockedInsertTailList(Fastcall,2),
     34=>ExfInterlockedRemoveHeadList(Fastcall,1),
+    39=>HalDisableSystemInterrupt(Stdcall,1),
+    43=>HalEnableSystemInterrupt(Stdcall,2),
+    44=>HalGetInterruptVector(Stdcall,2),
     45=>HalReadSMBusValue(Stdcall,4),
     46=>HalReadWritePCISpace(Stdcall,6),
     49=>HalReturnToFirmware(Stdcall,1),
@@ -118,12 +121,15 @@ exports! {
     67=>IoCreateSymbolicLink(Stdcall,2),
     69=>IoDeleteSymbolicLink(Stdcall,1),
     97=>KeCancelTimer(Stdcall,1),
+    98=>KeConnectInterrupt(Stdcall,1),
     99=>KeDelayExecutionThread(Stdcall,3),
+    100=>KeDisconnectInterrupt(Stdcall,1),
     101=>KeEnterCriticalRegion(Stdcall,0),
     103=>KeGetCurrentIrql(Stdcall,0),
     104=>KeGetCurrentThread(Stdcall,0),
     107=>KeInitializeDpc(Stdcall,3),
     108=>KeInitializeEvent(Stdcall,3),
+    109=>KeInitializeInterrupt(Stdcall,7),
     110=>KeInitializeMutant(Stdcall,2),
     112=>KeInitializeSemaphore(Stdcall,3),
     113=>KeInitializeTimerEx(Stdcall,2),
@@ -451,8 +457,8 @@ impl KernelState {
         mem: &mut XboxMemory,
     ) -> GuestResult<Effect> {
         if n == 258 {
-            if self.executing_dpc() {
-                return Err(Fault::Unsupported("thread exit in DPC"));
+            if self.raised_callback() {
+                return Err(Fault::Unsupported("thread exit in raised callback"));
             }
             self.abandon_guest_mutants(t, mem)?;
             self.terminate(t.id);
@@ -550,6 +556,7 @@ impl KernelState {
             }
             107 | 119 | 121 | 137 => self.dpc(n, mem, &a)?,
             103 => t.irql as u32,
+            39 | 43 | 44 | 98 | 100 | 109 => self.interrupt_call(n, &a, mem)?,
             104 => cpu.fs_base.wrapping_add(0x100),
             125 => {
                 let now = ticks(self.cycles);
@@ -573,7 +580,7 @@ impl KernelState {
                 let next = if n == 129 { 2 } else { a[0] as u8 };
                 let old = t.irql;
                 if next > 31
-                    || (next < 2 && self.executing_dpc())
+                    || next < self.callback_level()
                     || (n == 161 && next > old)
                     || (n != 161 && next < old)
                 {

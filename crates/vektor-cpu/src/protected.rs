@@ -340,6 +340,9 @@ impl X86Cpu {
         }
         Ok(())
     }
+    pub fn wake_from_halt(&mut self) {
+        self.system.halted = false;
+    }
     pub fn halted(&self) -> bool {
         self.system.halted
     }

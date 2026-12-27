@@ -477,12 +477,14 @@ impl XboxCore {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             }
+            self.kernel.sample_interrupts(self.devices.irq_lines());
             let Some((mut t, borrowed)) = self.kernel.next_slice() else {
                 self.kernel.advance(&mut self.memory, next - now)?;
                 continue;
             };
-            if t.cpu.interruptible() && !t.cpu.halted() {
-                self.kernel.start_dpc(&mut t, &mut self.memory)?;
+            if t.cpu.interruptible() {
+                self.kernel
+                    .start_raised_callback(&mut t, &mut self.memory)?;
             }
             self.kernel.start_apc(&mut t, &mut self.memory)?;
             let mut bus = CpuBus::new(&mut self.memory, &mut self.devices);

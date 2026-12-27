@@ -155,8 +155,8 @@ impl KernelState {
         Ok(())
     }
     pub fn finish_callback(&mut self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
-        if self.executing_dpc() {
-            return self.finish_dpc(t, mem);
+        if self.raised_callback() {
+            return self.finish_raised_callback(t, mem);
         }
         let Some(saved) = t.apc.active.last() else {
             return Err(Fault::Unsupported("unmatched guest callback return"));
