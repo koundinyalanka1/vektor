@@ -218,7 +218,7 @@ impl KernelState {
         mem.copy_to_guest(a[1], &bytes).map_err(|_| ACCESS)?;
         Ok(0)
     }
-    pub(super) fn signal_sync(
+    pub(crate) fn signal_sync(
         &mut self,
         n: u16,
         a: &[u32],

@@ -548,6 +548,9 @@ impl KernelState {
             | 255 => self
                 .object_call(n, &a, mem, t)
                 .unwrap_or_else(|status| status),
+            219 | 236 if a[1] != 0 || a[2] != 0 => {
+                self.submit_io(t, n, &a, mem).unwrap_or_else(|e| e)
+            }
             190 | 202 | 219 | 236 => {
                 let handle = if matches!(n, 190 | 202) {
                     self.new_handle()

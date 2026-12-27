@@ -1,4 +1,5 @@
-//! Synchronous Xbox byte streams. The guest never supplies an absolute host path.
+//! Xbox byte streams. The guest never supplies an absolute host path.
+mod requests;
 use super::{ACCESS, INVALID, INVALID_HANDLE, NO_MEMORY, NOT_SUPPORTED};
 use std::{
     collections::BTreeMap,
@@ -28,6 +29,7 @@ struct OpenFile {
     cursor: u64,
     rights: u32,
     share: u32,
+    synchronous: bool,
 }
 #[derive(Default)]
 pub(super) struct Storage {
@@ -35,6 +37,7 @@ pub(super) struct Storage {
     root: Option<PathBuf>,
     title: String,
     files: BTreeMap<u32, OpenFile>,
+    pending: std::collections::VecDeque<requests::Request>,
     cache: BTreeMap<String, Vec<u8>>,
 }
 impl Storage {
@@ -260,6 +263,7 @@ impl Storage {
                 data,
                 key,
                 cursor: 0,
+                synchronous: options & 0x30 != 0,
                 rights,
                 share,
             },
@@ -267,11 +271,8 @@ impl Storage {
         mem.write_word(args[0], handle).map_err(|_| ACCESS)?;
         Ok(info)
     }
-    fn transfer(&mut self, mem: &mut XboxMemory, a: &[u32], write: bool) -> Nt<u32> {
-        if a[1..4] != [0; 3] {
-            return Err(NOT_SUPPORTED);
-        }
-        let file = self.files.get_mut(&a[0]).ok_or(INVALID_HANDLE)?;
+    fn position(&self, mem: &XboxMemory, a: &[u32], write: bool) -> Nt<u64> {
+        let file = self.files.get(&a[0]).ok_or(INVALID_HANDLE)?;
         if file.rights & (if write { 2 } else { 1 }) == 0 {
             return Err(DENIED);
         }
@@ -280,9 +281,6 @@ impl Storage {
             return Err(INVALID);
         }
         mem.validate(a[5], n, !write).map_err(|_| ACCESS)?;
-        if n == 0 {
-            return Ok(0);
-        }
         let mut pos = if a[7] == 0 {
             file.cursor
         } else {
@@ -290,6 +288,21 @@ impl Storage {
         };
         if pos == u64::MAX - 1 {
             pos = file.cursor
+        }
+        if write && pos != u64::MAX && pos > (MAX_IO - n) as u64 || !write && pos > i64::MAX as u64
+        {
+            return Err(INVALID);
+        }
+        Ok(pos)
+    }
+    fn transfer(&mut self, mem: &mut XboxMemory, a: &[u32], write: bool, mut pos: u64) -> Nt<u32> {
+        let file = self.files.get_mut(&a[0]).ok_or(INVALID_HANDLE)?;
+        let n = a[6] as usize;
+        if n > MAX_IO {
+            return Err(INVALID);
+        }
+        if n == 0 {
+            return Ok(0);
         }
         let mut buf = vec![0; n];
         if write {
@@ -337,9 +350,14 @@ impl Storage {
         }
         let result = match n {
             190 | 202 => self.open(mem, a, n == 190, handle),
-            219 | 236 => self.transfer(mem, a, n == 236),
+            219 | 236 => self
+                .position(mem, a, n == 236)
+                .and_then(|pos| self.transfer(mem, a, n == 236, pos)),
             _ => Err(NOT_SUPPORTED),
         };
+        Self::publish(mem, iosb, result)
+    }
+    fn publish(mem: &mut XboxMemory, iosb: u32, result: Nt<u32>) -> u32 {
         let (status, info) = match result {
             Ok(v) => (0u32, v),
             Err(e) => (e, 0),
@@ -375,6 +393,11 @@ impl Storage {
             file.cursor.encode(out);
             file.rights.encode(out);
             file.share.encode(out);
+            file.synchronous.encode(out);
+        }
+        (self.pending.len() as u32).encode(out);
+        for request in &self.pending {
+            request.encode(out)
         }
     }
     pub(super) fn handles(&self) -> impl Iterator<Item = u32> + '_ {
@@ -429,6 +452,7 @@ impl Storage {
             let cursor = input.read()?;
             let rights = input.read::<u32>()?;
             let share = input.read::<u32>()?;
+            let synchronous = input.version() < 17 || input.read()?;
             if rights > 3
                 || candidate.files.contains_key(&handle)
                 || candidate.files.values().any(|f| {
@@ -460,11 +484,15 @@ impl Storage {
                 OpenFile {
                     data,
                     key: name,
+                    synchronous,
                     cursor,
                     rights,
                     share,
                 },
             );
+        }
+        if input.version() >= 17 {
+            candidate.restore_requests(input)?;
         }
         Ok(candidate)
     }
@@ -519,6 +547,7 @@ mod tests {
                 data: Data::Save,
                 cursor: 2,
                 rights: 3,
+                synchronous: false,
                 share: 0,
             },
         );

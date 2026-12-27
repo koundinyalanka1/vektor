@@ -232,6 +232,9 @@ impl KernelState {
         let h = a[0];
         match n {
             187 => {
+                if self.storage.busy(h) {
+                    return Err(NOT_SUPPORTED);
+                }
                 if self
                     .scheduler
                     .queue
@@ -534,7 +537,8 @@ impl KernelState {
         } else {
             super::console::Console::default()
         };
-        if storage.count() + objects.entries.len() > 4096
+        if !storage.valid_requests(&scheduler, &objects)
+            || storage.count() + objects.entries.len() > 4096
             || storage.handles().any(|h| {
                 !valid(h)
                     || objects.entries.contains_key(&h)

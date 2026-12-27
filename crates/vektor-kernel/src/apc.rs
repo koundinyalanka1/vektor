@@ -65,6 +65,9 @@ impl Snapshot for Apcs {
 }
 
 impl Apcs {
+    pub(super) fn room(&self, reserved: usize) -> bool {
+        self.pending.len() + reserved < PENDING_LIMIT
+    }
     pub(super) fn arm(&mut self, deadline: u64, now: u64) -> bool {
         if self.active.len() == NESTING_LIMIT {
             return false;
@@ -76,8 +79,15 @@ impl Apcs {
 }
 
 impl Thread {
-    fn post_apc(&mut self, job: Job, now: u64) -> Result<u32, u32> {
-        if self.apc.pending.len() >= PENDING_LIMIT {
+    pub(super) fn post_user_apc(
+        &mut self,
+        routine: u32,
+        args: [u32; 3],
+        now: u64,
+        reserved: usize,
+    ) -> Result<u32, u32> {
+        let job = Job { routine, args };
+        if !self.apc.room(reserved) {
             return Err(NO_MEMORY);
         }
         self.apc.pending.push_back(job);
@@ -98,10 +108,7 @@ impl KernelState {
         if a[1] == 0 {
             return Err(INVALID);
         }
-        let job = Job {
-            routine: a[1],
-            args: [a[2], a[3], a[4]],
-        };
+        let args = [a[2], a[3], a[4]];
         let id = if a[0] == u32::MAX - 1 {
             t.id
         } else {
@@ -111,7 +118,7 @@ impl KernelState {
             }
         };
         if id == t.id {
-            return t.post_apc(job, self.cycles);
+            return t.post_user_apc(a[1], args, self.cycles, self.storage.reserved(id));
         }
         let target = self
             .scheduler
@@ -119,7 +126,7 @@ impl KernelState {
             .iter_mut()
             .find(|q| q.id == id)
             .ok_or(INVALID_HANDLE)?;
-        target.post_apc(job, self.cycles)
+        target.post_user_apc(a[1], args, self.cycles, self.storage.reserved(id))
     }
     pub fn start_apc(&self, t: &mut Thread, mem: &mut XboxMemory) -> GuestResult<()> {
         if t.irql != 0 || !t.apc.deliver {

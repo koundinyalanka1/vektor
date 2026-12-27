@@ -136,7 +136,7 @@ Libretro copies `GET_SAVE_DIRECTORY` at load. The CLI uses `--save-dir`. An abse
 
 [Synchronous storage](../crates/vektor-kernel/src/storage.rs) resolves counted ANSI strings, normalizes separators and folds ASCII case. Components reject NULs, traversal, alternate streams and reserved device names. Loose-content lookup rejects symlinks, reparse points and ambiguous case matches. Save writes stage a sibling file before rename. Use a trusted, dedicated mount without concurrent host-side path changes. These standard-library path checks do not provide OS-enforced containment against a racing local writer.
 
-Each handle has independent access, share flags and cursor. Calls preflight guest buffers, return NTSTATUS and fill IO_STATUS_BLOCK. The implementation caps individual transfers and save files at 8 MiB, cached writable data at 32 MiB and cached names at 1,024 per session. Relative root handles, asynchronous completions, directory enumeration, general renames and non-ASCII filenames remain open.
+Each handle has independent access, share flags and cursor. Calls preflight guest buffers, return NTSTATUS and fill IO_STATUS_BLOCK. The implementation caps individual transfers and save files at 8 MiB, cached writable data at 32 MiB and cached names at 1,024 per session. Relative root handles, directory enumeration, general renames and non-ASCII filenames remain open.
 
 ## 5. Interpreter
 
@@ -241,7 +241,7 @@ exports! {
 | 120, 125–128, 154, 156 | Interrupt and system time, counter and frequency at 3,375,000 Hz, millisecond tick at kernel alias + `0x800`. |
 | 165, 166, 171, 173, 179, 180 | Contiguous allocation/free, address lookup and allocation queries. |
 | 184, 199, 204 | Virtual reserve, commit, decommit, release and basic protection changes for user allocations. |
-| 187, 190, 202, 219, 236 | Close, create, open, synchronous read and write. |
+| 187, 190, 202, 219, 236 | Close, create, open, read and write with event and APC completion. |
 | 186, 189, 205, 209, 225 | Create, clear, pulse, query and set manual or auto-reset events. |
 | 192, 193, 213, 214, 221, 222 | Create, query and release recursive mutants and bounded counting semaphores. |
 | 185, 194, 216, 229 | Cancel, create, query and arm notification and synchronization timers. No timer APC or wake-from-suspend support. |
@@ -262,6 +262,8 @@ exports! {
 
 **Dispatcher objects.** [Waits](../crates/vektor-kernel/src/threads/waits.rs) validate the entire handle list and timeout before any signal or state consumption. A wait-all first checks every operand. Wait-any takes the first available object and adds the index to the returned status. On owner exit a mutant transfers with STATUS_ABANDONED. A pulse clears after scanning queued waits. Timeout wins on an exact tie. Close rejects handles still referenced by waiting threads. Named objects are pending. The [timer index](../crates/vektor-kernel/src/threads/timers.rs) orders deadlines by cycle and handle, and preserves periodic phase across late delivery. The [guest timer test](../crates/vektor-core/tests/kernel.rs) checks the kernel imports and scheduler across a save and resume.
 
+**[Deferred I/O](../crates/vektor-kernel/src/storage/requests.rs).** On an asynchronous file, a read or write with an event or completion routine captures the byte offset, reserves any APC slot, resets the event and returns STATUS_PENDING. The 64-entry FIFO uses a synthetic one-millisecond delay. Stop the CPU at its next deadline, recheck guest buffers, perform the transfer and publish status and byte count before signaling the event. Queue the completion routine on the requesting thread with the context, IO_STATUS_BLOCK pointer and zero. A terminated owner cancels pending transfers. Close rejects in-use file and event handles. The host call itself runs on the emulator thread, so slow media can still stall presentation. Transfers without a notification complete inline. Synchronous handles allow an event and reject completion routines.
+
 **[User APCs](../crates/vektor-kernel/src/apc.rs).** Queue up to 256 requests per thread. An alertable user-mode wait or delay at IRQL 0 checks the queue before blocking. An object already available wins. A request arriving later can wake the waiter with STATUS_USER_APC (0xC0). An expired deadline retains its result. Dispatch the oldest routine with three arguments on the thread's own stack. RET 12 returns through the callback trampoline. Restore the interrupted CPU and drain pending jobs in order. Keep up to eight active contexts for nested alertable calls. A DPC can preempt a user APC. The [boot test](../crates/vektor-core/tests/apc.rs) restores during a callback with a second job queued.
 
 **[Critical sections and DPCs](../crates/vektor-kernel/src/deferred.rs).** The 28-byte RTL structure carries an event header, signed lock count, recursion depth and owner KTHREAD. Contention parks threads by physical address, so both guest aliases refer to the same queue. A final leave transfers ownership to the oldest waiter before it runs. Critical regions update the signed KernelApcDisable at KTHREAD + `0x68`. Kernel APC delivery is pending.
@@ -276,7 +278,7 @@ The 28-byte KDPC carries an inserted flag, links, routine, context and two argum
 - **Interrupts and timers.** Order events by cycle, source priority and insertion sequence. Retain pending IRQs while masked. Deliver ISRs at their device IRQL, DPCs at DISPATCH_LEVEL, and eligible APCs at APC_LEVEL or below. Defer dispatch while above the scheduling threshold. Kernel callbacks enter guest code via a saved continuation. Convert absolute deadlines against a configured virtual epoch. Tick, interrupt time, performance counter and system time all derive from the same clock.
 - **Objects and I/O.** Use typed, generation-tagged handles with independent reference counts. Normalize paths through the mount contract. Implement `NtCreateFile`, `NtReadFile`, `NtWriteFile` and `NtDeviceIoControlFile` with validated OBJECT_ATTRIBUTES, IO_STATUS_BLOCK and output buffers. Synchronous operations block the guest thread. Asynchronous submissions return STATUS_PENDING and complete at an ordered guest event, writing status and transferred bytes before signaling events or APCs. Stage host I/O separately. If data is late, pause wall-clock progress at the due event.
 - **AV, hardware and settings.** Model the encoder's flicker and softening filters, additional packs, resolutions, tray transitions and SMBus subscriptions. Implement required `Hal*`, `Xe*` and `Xc*` services using documented behavior and public interoperability vectors. Do not ship console secrets or firmware.
-- **State persistence.** The [version 16 codec](states.md) covers the synchronous implementation. Future asynchronous submissions need a frame barrier to drain GPU readbacks and capture pending I/O and event sequence numbers.
+- **State persistence.** The [version 17 codec](states.md) captures outstanding file requests and CPU callbacks. Future asynchronous GPU readbacks need a frame barrier.
 
 ## 7. NV2A and presentation
 

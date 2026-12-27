@@ -63,3 +63,90 @@ fn user_apcs_preserve_order_cpu_and_pending_jobs_across_resume() {
     c.run_frame([Pad::default(); 4]).unwrap();
     assert_eq!(final_state, c.save_state().unwrap());
 }
+
+#[test]
+fn pending_write_survives_save_then_read_wakes_alertable_delay() {
+    let mut file = probe::xbe();
+    for (i, id) in [190u32, 189, 236, 233, 219, 99, 49].into_iter().enumerate() {
+        let at = 0x1800 + 4 * i;
+        file[at..at + 4].copy_from_slice(&(0x80000000 | id).to_le_bytes());
+    }
+    let name = br"U:\async";
+    for (at, v) in [
+        (0x1404, 0x11410u32),
+        (0x1410, name.len() as u32 * 0x10001),
+        (0x1414, 0x11420),
+        (0x1430, 0x11223344),
+    ] {
+        file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    file[0x1420..0x1420 + name.len()].copy_from_slice(name);
+    file[0x1440..0x1448].copy_from_slice(&(-162000i64).to_le_bytes());
+    file[0x1448..0x1450].copy_from_slice(&(-200000i64).to_le_bytes());
+    let out = 0x80005200;
+    let mut code = Vec::new();
+    call(
+        &mut code,
+        0,
+        &[out, 0xc0000000, 0x11400, out + 8, 0, 0, 0, 3, 0x40],
+    );
+    call(&mut code, 1, &[out + 4, 0, 1, 1]); // create initially signalled auto-reset event
+    call(&mut code, 5, &[0, 0, 0x11440]); // submit near end of first frame
+    call(&mut code, 2, &[4, 8, 0, 0, out + 16, 0x11430, 4, 0]);
+    code.extend([0xa3, 24, 0x52, 0, 0x80]);
+    call(&mut code, 3, &[8, 0, 0]); // waits for write completion
+    code.extend([0xa3, 28, 0x52, 0, 0x80]);
+    call(
+        &mut code,
+        4,
+        &[4, 0, 0x11300, 0x5678, out + 32, out + 40, 4, 0x11450],
+    );
+    code.extend([0xa3, 44, 0x52, 0, 0x80]);
+    call(&mut code, 5, &[1, 1, 0x11448]);
+    code.extend([0xa3, 48, 0x52, 0, 0x80]);
+    call(&mut code, 6, &[0]);
+    file[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut callback = Vec::new();
+    for i in 0..3 {
+        callback.extend([0x8b, 0x44, 0x24, 4 + 4 * i, 0xa3, 52 + 4 * i, 0x52, 0, 0x80]);
+    }
+    callback.extend([0xc2, 12, 0]);
+    file[0x1300..0x1300 + callback.len()].copy_from_slice(&callback);
+    let mut core = XboxCore::boot(Some(&file), RamSize::Retail).unwrap();
+    let words = |c: &XboxCore| {
+        c.ram()[0x5200..0x5240]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(&words(&core)[..8], &[4, 8, 0, 2, 0x103, 0, 0x103, 0]);
+    let pending = core.save_state().unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.state(), State::Halted);
+    assert_eq!(
+        words(&core),
+        [
+            4,
+            8,
+            0,
+            2,
+            0,
+            4,
+            0x103,
+            0,
+            0,
+            4,
+            0x11223344,
+            0x103,
+            0xc0,
+            0x5678,
+            out + 32,
+            0
+        ]
+    );
+    let complete = core.save_state().unwrap();
+    core.load_state(&pending).unwrap();
+    core.run_frame([Pad::default(); 4]).unwrap();
+    assert_eq!(core.save_state().unwrap(), complete);
+}

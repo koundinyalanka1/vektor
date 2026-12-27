@@ -362,6 +362,9 @@ impl XboxCore {
         }
         self.kernel
             .advance(&mut self.memory, end - self.kernel.cycles)?;
+        if self.state == State::Running {
+            self.kernel.service_io(&mut self.memory)?;
+        }
         self.devices
             .usb
             .advance(end, &mut self.memory, &self.devices.xid);
@@ -424,6 +427,7 @@ impl XboxCore {
     ) -> GuestResult<()> {
         while self.kernel.cycles < end {
             let now = self.kernel.cycles;
+            self.kernel.service_io(&mut self.memory)?;
             self.devices
                 .usb
                 .advance(now, &mut self.memory, &self.devices.xid);
@@ -435,6 +439,7 @@ impl XboxCore {
                 .deadline(now)
                 .unwrap_or(end)
                 .min(self.kernel.timer_deadline().unwrap_or(end))
+                .min(self.kernel.io_deadline().unwrap_or(end))
                 .min(usb)
                 .min(sound)
                 .min(end);
