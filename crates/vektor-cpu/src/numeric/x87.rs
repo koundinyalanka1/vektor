@@ -223,6 +223,45 @@ impl X86Cpu {
                         f.status = (f.status & !0x4700)
                             | f.slots[f.top as usize].examine(f.valid & (1 << f.top) == 0);
                     }
+                    (0xd9, 6, 0) => {
+                        let (x, flags) = f.raw(0)?.exp2_m1();
+                        f.exceptions(flags)?;
+                        f.put(0, x);
+                    }
+                    (0xd9, 6, 1 | 3) | (0xd9, 7, 1) => {
+                        let (x, y) = (f.raw(0)?, f.raw(1)?);
+                        let (value, flags) = if i == 3 {
+                            y.atan2(x)
+                        } else {
+                            x.log_product(y, ext == 7, f.control)
+                        };
+                        f.exceptions(flags)?;
+                        f.put(1, value);
+                        f.pop();
+                    }
+                    (0xd9, 6, 2) | (0xd9, 7, 3 | 6 | 7) => {
+                        let arg = f.raw(0)?;
+                        if let Some((sin, cos, flags)) = arg.sin_cos() {
+                            let tangent = i == 2;
+                            let (bottom, extra) = if tangent {
+                                sin.arithmetic(6, cos, 0x37f)
+                            } else {
+                                (sin, 0)
+                            };
+                            f.exceptions(flags | extra)?;
+                            f.status &= !0x400;
+                            match i {
+                                2 | 3 => {
+                                    f.push_raw(if tangent { Extended::from_i64(1) } else { cos })?;
+                                    f.put(1, bottom);
+                                }
+                                6 => f.put(0, sin),
+                                _ => f.put(0, cos),
+                            }
+                        } else {
+                            f.status |= 0x400;
+                        }
+                    }
                     (0xd9, 6, 6 | 7) => {
                         f.top = (f.top + if i == 6 { 7 } else { 1 }) & 7;
                         f.status &= !0x200;

@@ -146,3 +146,42 @@ impl Extended {
         (value, flags, cc)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hardware_remainder_and_scale_fingerprint() {
+        // Raw ten-byte results from an AMD EPYC 7763 x87 in extended mode.
+        // Restrict FPREM to completed reductions since partial steps may differ.
+        let mut seed = 8u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut absorb = |v: Extended| {
+            for c in v.bytes() {
+                hash = (hash ^ u64::from(c)).wrapping_mul(0x100000001b3);
+            }
+        };
+        for _ in 0..20000 {
+            let a = Extended {
+                sign_exp: (next() as u16 & SIGN) | (16383 + (next() % 125) as u16 - 62),
+                significand: next() | INT,
+            };
+            let b = Extended {
+                sign_exp: (next() as u16 & SIGN) | (16383 + (next() % 32) as u16 - 16),
+                significand: next() | INT,
+            };
+            if i32::from(a.exponent()) - i32::from(b.exponent()) < 64 {
+                absorb(a.remainder(b, false).0);
+                absorb(a.remainder(b, true).0);
+            }
+            absorb(a.scale(b, 0x37f).0);
+        }
+        assert_eq!(hash, 0x1f0431f4d2f7c977);
+    }
+}

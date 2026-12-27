@@ -2,6 +2,7 @@
 //! intermediates put the implicit radix point after bit 126. Bit 127
 //! holds an addition carry. Any discarded nonzero tail sets bit zero.
 mod special;
+mod transcendental;
 use super::Extended;
 use std::cmp::Ordering;
 

@@ -534,3 +534,67 @@ fn remainder_extract_and_scale_keep_extended_range() {
     assert_eq!(cpu.numeric.st(0), Some(1.));
     assert_eq!(cpu.numeric.st(1), Some(12000.));
 }
+
+#[test]
+fn transcendental_stack_results_and_reduction_limits() {
+    for (op, input, top, next) in [
+        (0xfb, 0.5, 0.8775825618903728, Some(0.479425538604203)),
+        (0xf2, -0.5, 1., Some(-0.5463024898437905)),
+        (0xfe, 1., 0.8414709848078965, None),
+        (0xff, 1., 0.5403023058681398, None),
+        (0xf0, 0.5, 0.41421356237309503, None),
+        (0xfe, 1.0e-80, 1.0e-80, None),
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xdd, 0x03, 0xd9, op]);
+        bus.write_bytes(256, &f64::to_le_bytes(input)).unwrap();
+        cpu.run(&mut bus, &mut cache, 2).unwrap();
+        assert_eq!(cpu.numeric.st(0), Some(top), "{op:x}");
+        assert_eq!(cpu.numeric.st(1), next);
+        assert_eq!(cpu.numeric.status_word() & 0x400, 0);
+    }
+    for op in [0xf2, 0xfb, 0xfe, 0xff] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xdd, 0x03, 0xd9, op]);
+        let arg = (1u64 << 63) as f64;
+        bus.write_bytes(256, &arg.to_le_bytes()).unwrap();
+        cpu.run(&mut bus, &mut cache, 2).unwrap();
+        assert_eq!(cpu.numeric.st(0), Some(arg));
+        assert_eq!(cpu.numeric.st(1), None);
+        assert_ne!(cpu.numeric.status_word() & 0x400, 0);
+    }
+}
+#[test]
+fn atan_and_logs_pop_and_preserve_small_arguments() {
+    for (op, x, y, want) in [
+        (0xf3, -1., -1., -std::f64::consts::FRAC_PI_4 * 3.),
+        (0xf3, -0., -0., -std::f64::consts::PI),
+        (0xf3, 0., 1., std::f64::consts::FRAC_PI_2),
+        (0xf1, 8., -7., -21.),
+        (0xf9, 1.0e-80, 2., 2.0e-80 * std::f64::consts::LOG2_E),
+    ] {
+        let (mut cpu, mut bus, mut cache) = program(&[0xdd, 0x03, 0xdd, 0x43, 8, 0xd9, op]);
+        bus.write_bytes(256, &f64::to_le_bytes(y)).unwrap();
+        bus.write_bytes(264, &f64::to_le_bytes(x)).unwrap();
+        cpu.run(&mut bus, &mut cache, 3).unwrap();
+        let actual = cpu.numeric.st(0).unwrap();
+        assert!(
+            (actual - want).abs() <= want.abs() * f64::EPSILON,
+            "{op:x} {actual} {want}"
+        );
+        assert_eq!(cpu.numeric.st(1), None);
+    }
+}
+
+#[test]
+fn partial_remainder_converges_with_wide_input() {
+    let (mut cpu, mut bus, mut cache) = program(&[
+        0xdb, 3, 0xdb, 0x43, 4, 0xd9, 0xe8, 0xd9, 0xfd, 0xdd, 0xd9, 0xd9, 0xf8, 0xd9, 0xf8, 0xd9,
+        0xf8,
+    ]);
+    bus.write32(256, 3).unwrap();
+    bus.write32(260, 128).unwrap();
+    cpu.run(&mut bus, &mut cache, 6).unwrap();
+    assert_ne!(cpu.numeric.status_word() & 0x400, 0);
+    cpu.run(&mut bus, &mut cache, 2).unwrap();
+    assert_eq!(cpu.numeric.status_word() & 0x400, 0);
+    assert_eq!(cpu.numeric.st(0), Some(1.));
+}
