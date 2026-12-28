@@ -44,4 +44,4 @@ jobs:
           git diff --stat
           git diff -U1 | head -100
           cargo +stable clippy --workspace --locked --all-targets -- -D warnings
-          cargo +stable test --locked -p vektor-cpu -p vektor-mem
+          cargo +stable test --locked -p vektor-cpu -p vektor-mem -p vektor-nv2a

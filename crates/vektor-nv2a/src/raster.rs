@@ -2,6 +2,7 @@
 //! integer barycentrics, linear 32-bit color and Z24S8 surfaces in unified RAM.
 use super::fragment::Fragment;
 use super::graph::{Kelvin, Plane, Vertex};
+use super::pixel::blend_alpha;
 use vektor_common::{Fault, GuestResult};
 use vektor_mem::XboxMemory;
 
@@ -134,6 +135,24 @@ impl Gradient {
             self.color[i] += step.color[i] + i64::from(carry);
         }
         self.z += step.z;
+    }
+    /// Constant RGB with varying alpha needs just one of the four
+    /// interpolation recurrences. No depth, masks or other tests here.
+    fn alpha_span(&self, step: &Self, area: i64, bytes: &mut [u8]) {
+        let rgb = u32::from_le_bytes(self.color.map(|n| n as u8)) & 0x00ff_ffff;
+        let mut alpha = self.color[3];
+        let mut rem = self.remainder[3];
+        for pixel in bytes.chunks_exact_mut(4) {
+            let src = rgb | ((alpha as u32) << 24);
+            let old = u32::from_le_bytes((&*pixel).try_into().unwrap());
+            pixel.copy_from_slice(&blend_alpha(src, old).to_le_bytes());
+            rem += step.remainder[3];
+            let carry = rem >= area;
+            if carry {
+                rem -= area;
+            }
+            alpha += step.color[3] + i64::from(carry);
+        }
     }
     #[inline]
     fn shade(&self, source: Option<&Fragment>, stq: [f64; 3]) -> [u8; 4] {
@@ -309,6 +328,12 @@ impl Target {
         };
         let delta = uv(edges.dx);
         let mask = state.color_mask.unwrap_or(u32::MAX);
+        let alpha_only = !SHADE
+            && mask == u32::MAX
+            && !state.tests.alpha
+            && state.uses_source_alpha()
+            && a.color[..3] == b.color[..3]
+            && a.color[..3] == c.color[..3];
         for y in y0..y1 {
             let Some((span, weights)) = edges.span(y - y0, x1 - x0) else {
                 continue;
@@ -319,6 +344,10 @@ impl Target {
             if self.depth.is_none() {
                 let bytes =
                     mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
+                if alpha_only {
+                    sample.alpha_span(&step, area, bytes);
+                    continue;
+                }
                 for pixel in bytes.chunks_exact_mut(4) {
                     let src = sample.shade(program, coord);
                     if state.tests.alpha_passes(src[3]) {
@@ -381,6 +410,25 @@ mod tests {
         g.tests.set(0x17bc, 1).unwrap();
         g.tests.set(0x17c0, 0x1506).unwrap();
         assert_eq!(output_color(&g, src, u32::MAX, || old), color ^ old);
+    }
+    #[test]
+    fn constant_rgb_spans_follow_the_full_signed_gradient() {
+        let area = 7013;
+        let vertices = [9, 255, 121].map(|alpha| Vertex {
+            color: [240, 128, 3, alpha],
+            ..Default::default()
+        });
+        for direction in [-1, 1] {
+            let step = Gradient::new(vertices, [-7 * direction, 7 * direction, 0], 0, area);
+            let mut sample = Gradient::new(vertices, [3000, 3000, 1013], area / 2, area);
+            let mut bytes = vec![0xa5; 400 * 4];
+            sample.alpha_span(&step, area, &mut bytes);
+            for pixel in bytes.chunks_exact(4) {
+                let src = u32::from_le_bytes(sample.shade(None, [0.; 3]));
+                assert_eq!(pixel, blend_alpha(src, 0xa5a5_a5a5).to_le_bytes());
+                sample.advance(&step, area);
+            }
+        }
     }
     #[test]
     fn gradients_match_signed_integer_interpolation() {

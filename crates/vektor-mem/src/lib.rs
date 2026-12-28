@@ -581,7 +581,10 @@ mod tests {
         }
         mem.map_user_page(0x2000, None, false).unwrap();
         let mut read = [0xab; 4];
-        assert_eq!(mem.copy_from_guest(0x1ffd, &mut read), Err(Fault::Read(0x2000)));
+        assert_eq!(
+            mem.copy_from_guest(0x1ffd, &mut read),
+            Err(Fault::Read(0x2000))
+        );
         assert_eq!(read, [0xab; 4]);
     }
     #[test]
