@@ -481,9 +481,9 @@ impl X86Cpu {
             // POPF and system instructions end their block, so debug
             // enables, CPL and alignment checks stay fixed inside the loop.
             let debug = self.debug_active();
-            for &op in &block.ops {
+            for op in &block.ops {
                 let result = if debug {
-                    self.debug_step(op, bus, cache.fast_fpu)
+                    self.debug_step(*op, bus, cache.fast_fpu)
                 } else {
                     self.execute_cached(op, bus, cache.fast_fpu)
                 };
@@ -522,16 +522,16 @@ impl X86Cpu {
     }
     /// Keep the common 32-bit register and stack forms out of the general
     /// operand decoder. Single stepping still uses the general interpreter.
-    #[inline]
+    #[inline(always)]
     fn execute_cached(
         &mut self,
-        i: MicroOp,
+        i: &MicroOp,
         bus: &mut impl Bus,
         fast_fpu: bool,
     ) -> GuestResult<Option<u16>> {
         use Source::{Imm, Mem, Reg};
         if i.width != Width::Dword {
-            return self.execute(i, bus, fast_fpu);
+            return self.execute(*i, bus, fast_fpu);
         }
         let mut next = i.next;
         match (i.op, i.dst, i.src) {
@@ -582,7 +582,7 @@ impl X86Cpu {
                 }
                 self.flags.record(kind, a, b, result, Width::Dword);
             }
-            _ => return self.execute(i, bus, fast_fpu),
+            _ => return self.execute(*i, bus, fast_fpu),
         }
         self.retired(i.op, next);
         self.eip = next;
@@ -772,6 +772,7 @@ impl X86Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod cached;
     mod encodings;
     mod integer;
     mod numeric;

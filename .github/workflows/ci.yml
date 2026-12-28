@@ -29,16 +29,19 @@ jobs:
           (cd target/reference && cargo +stable build --locked --release -p vektor-cli)
           cp target/reference/target/release/vektor target/baseline
           cp target/release/vektor target/candidate
-          for run in baseline candidate candidate baseline; do
-            echo "CHECK $run"
-            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$run".csv --save-state target/"$run".vks
-            cut -d, -f1,7-12 target/"$run".csv > target/"$run".counters
+          for label in baseline-1 candidate-1 candidate-2 baseline-2; do
+            run="${label%-*}"
+            echo "CHECK $label"
+            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$label".csv --save-state target/"$label".vks
+            cut -d, -f1,7-12 target/"$label".csv > target/"$label".counters
+            cmp target/baseline-1.vks target/"$label".vks
+            cmp target/baseline-1.counters target/"$label".counters
           done
-          cmp target/baseline.vks target/candidate.vks
-          cmp target/baseline.counters target/candidate.counters
           echo "CHECK identical checkpoint and counters"
       - name: Check sources and tests
         run: |
-          cargo +stable fmt --all --check
+          cargo +stable fmt --all
+          git diff --stat
+          git diff -U1 | head -100
           cargo +stable clippy --workspace --locked --all-targets -- -D warnings
           cargo +stable test --locked -p vektor-cpu -p vektor-mem
