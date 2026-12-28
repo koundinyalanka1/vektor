@@ -257,7 +257,16 @@ impl CodeSegment {
     }
 }
 
+struct Counts(std::cell::Cell<u64>);
+impl Drop for DecodedBlock {
+    fn drop(&mut self) {
+        if self.visits.0.get() > 30 {
+            eprintln!("BLOCK {} {:x} {:?}", self.visits.0.get(), self.start, self.ops);
+        }
+    }
+}
 pub struct DecodedBlock {
+    visits: Counts,
     code: CodeSegment,
     epoch: u64,
     successors: [Option<Link>; 2],
@@ -297,6 +306,7 @@ impl DecodedBlock {
         let last = code.linear(pc.wrapping_sub(1));
         Ok(Self {
             code,
+            visits: Counts(std::cell::Cell::new(0)),
             epoch: 0,
             successors: [None; 2],
             start,
@@ -467,6 +477,7 @@ impl X86Cpu {
                 }
             };
             let block = cache.blocks[slot].as_ref().unwrap();
+            block.visits.0.set(block.visits.0.get() + 1);
             last = Some(slot);
             // POPF and system instructions end their block, so debug
             // enables, CPL and alignment checks stay fixed inside the loop.
