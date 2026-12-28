@@ -155,7 +155,30 @@ fn compare(function: u32, source: u32, stored: u32) -> bool {
     }
 }
 
+/// Straight source alpha with complementary destination weight. Widen
+/// the four channels into separate 16-bit lanes before multiplying.
+/// The largest rounded lane is 255² + 128 + 254, so no carry can cross.
+#[inline]
+pub(super) fn blend_alpha(src: u32, dst: u32) -> u32 {
+    const BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+    let widen = |v: u32| (u64::from(v) | (u64::from(v) << 24)) & BYTES;
+    let a = u64::from(src >> 24);
+    let sum = widen(src) * a + widen(dst) * (255 - a) + 0x0080_0080_0080_0080;
+    // Exact round-to-nearest division by 255 over [0, 255²].
+    let channels = ((sum + ((sum >> 8) & BYTES)) >> 8) & BYTES;
+    channels as u32 | (channels >> 24) as u32
+}
+
 impl Kelvin {
+    #[inline]
+    pub(super) fn uses_source_alpha(&self) -> bool {
+        self.blend
+            && !self.tests.logic
+            && self.equation == 0x8006
+            && self.src == 0x302
+            && self.dst == 0x303
+    }
+
     /// Returns color visibility and the complete, masked Z24S8 word.
     #[inline]
     pub(super) fn test_zeta(&self, z: u32, old: u32) -> (bool, u32) {
@@ -213,6 +236,9 @@ impl Kelvin {
                 _ => u32::MAX,
             };
         }
+        if self.uses_source_alpha() {
+            return blend_alpha(u32::from_le_bytes(src), old);
+        }
         u32::from_le_bytes(if self.blend {
             self.blend_color(src, old.to_le_bytes())
         } else {
@@ -220,12 +246,6 @@ impl Kelvin {
         })
     }
     fn blend_color(&self, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
-        if self.equation == 0x8006 && self.src == 0x302 && self.dst == 0x303 {
-            let alpha = u32::from(src[3]);
-            return std::array::from_fn(|i| {
-                ((u32::from(src[i]) * alpha + u32::from(dst[i]) * (255 - alpha) + 127) / 255) as u8
-            });
-        }
         let c = self.tests.constant;
         std::array::from_fn(|i| {
             let factor = |mode: u32| -> u32 {
@@ -265,6 +285,23 @@ impl Kelvin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_source_alpha_matches_channel_arithmetic() {
+        for a in 0..=255u32 {
+            for x in 0..=255u32 {
+                for y in 0..=255u32 {
+                    let src = (a << 24) | (x << 16) | ((255 - y) << 8) | y;
+                    let dst = (x << 24) | (y << 16) | (x << 8) | (255 - x);
+                    let mix = |s, d| (s * a + d * (255 - a) + 127) / 255;
+                    let expected = (mix(a, x) << 24)
+                        | (mix(x, y) << 16)
+                        | (mix(255 - y, x) << 8)
+                        | mix(y, 255 - x);
+                    assert_eq!(blend_alpha(src, dst), expected);
+                }
+            }
+        }
+    }
     #[test]
     fn wrapping_saturation_and_state_restore() {
         let mut g = Kelvin::default();
