@@ -347,8 +347,44 @@ jobs:
           export VEKTOR_PIXEL_COMPARE=1
           export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
           timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
+  compare-profiles:
+    needs: [arm64-profile, dusk]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: vektor-ARM64-profile
+          path: target/Profile/ARM64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vektor-Dusk-and-Orbit
+          path: target/discs
+      - name: Compare native x86-64 and ARM64 emulation independently of the desktop matrix
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(head -n1 target/Profile/ARM64/summary.txt)" = "$GITHUB_SHA"
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked -p vektor-cli --example bundle
+          cargo +stable build --locked --release -p vektor-cli
+          mkdir target/Profile/X64
+          runner=target/release/vektor
+          "$runner" --prism --frames 181 --profile-csv target/Profile/X64/prism.csv --expect-video 8c2ddd779d23f6fd
+          "$runner" target/discs/orbit.xiso --frames 257 --profile-csv target/Profile/X64/orbit.csv --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" target/discs/orbit.xiso --frames 17 --profile-csv target/Profile/X64/warm.csv --shader-cache target/cache --expect-video 824640b08fa02cdd
+          cargo +stable run --locked -p vektor-cli --example bundle -- --check target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vektor-X64-profile
+          path: target/Profile/X64/
+          if-no-files-found: error
+          retention-days: 14
   bundle:
-    needs: [desktop, android, dusk, cpu-recordings, arm64-profile]
+    needs: [desktop, android, cpu-recordings, compare-profiles]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -363,7 +399,6 @@ jobs:
       - name: Assemble the five platforms and four homebrew discs
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable test --locked -p vektor-cli --example bundle
           cargo +stable run --locked -p vektor-cli --example bundle -- target/incoming target/all "$GITHUB_SHA"
           git archive --format=zip --prefix=vektor/ -o target/all/source.zip "$GITHUB_SHA"
       - name: Replay the downloaded Linux build and compare every frame with ARM64
