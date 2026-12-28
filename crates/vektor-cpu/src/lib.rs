@@ -336,6 +336,7 @@ impl BlockCache {
     }
     /// Two ways per set. Links are hints only: validate both the cache epoch
     /// and current guest code permissions/generations on every transition.
+    #[inline]
     fn resolve(
         &mut self,
         bus: &impl Bus,
@@ -348,7 +349,7 @@ impl BlockCache {
                 .as_ref()
                 .unwrap()
                 .successors
-                .into_iter()
+                .iter()
                 .flatten()
             {
                 if link.pc == pc
@@ -362,6 +363,15 @@ impl BlockCache {
                 }
             }
         }
+        self.lookup_block(bus, pc, code, previous)
+    }
+    fn lookup_block(
+        &mut self,
+        bus: &impl Bus,
+        pc: u32,
+        code: CodeSegment,
+        previous: Option<usize>,
+    ) -> GuestResult<usize> {
         let set = (pc as usize ^ (pc as usize >> 11)) & (SLOTS / 2 - 1);
         let base = set * 2;
         let hit = (base..base + 2).find(|&i| {
@@ -471,11 +481,11 @@ impl X86Cpu {
             // POPF and system instructions end their block, so debug
             // enables, CPL and alignment checks stay fixed inside the loop.
             let debug = self.debug_active();
-            for &op in &block.ops {
+            for op in &block.ops {
                 let result = if debug {
-                    self.debug_step(op, bus, cache.fast_fpu)
+                    self.debug_step(*op, bus, cache.fast_fpu)
                 } else {
-                    self.execute(op, bus, cache.fast_fpu)
+                    self.execute_cached(op, bus, cache.fast_fpu)
                 };
                 count += 1;
                 self.tsc = self.tsc.wrapping_add(OP_CYCLES);
@@ -509,6 +519,74 @@ impl X86Cpu {
         }
         self.gpr[ESP] = sp;
         Ok(())
+    }
+    /// Keep the common 32-bit register and stack forms out of the general
+    /// operand decoder. Single stepping still uses the general interpreter.
+    #[inline(always)]
+    fn execute_cached(
+        &mut self,
+        i: &MicroOp,
+        bus: &mut impl Bus,
+        fast_fpu: bool,
+    ) -> GuestResult<Option<u16>> {
+        use Source::{Imm, Mem, Reg};
+        if i.width != Width::Dword {
+            return self.execute(*i, bus, fast_fpu);
+        }
+        let mut next = i.next;
+        match (i.op, i.dst, i.src) {
+            (Op::Mov, Reg(d), Reg(s)) => self.gpr[d as usize] = self.gpr[s as usize],
+            (Op::Mov, Reg(d), Imm(v)) => self.gpr[d as usize] = v,
+            (Op::Mov, Reg(d), Mem(a)) => {
+                self.gpr[d as usize] = bus.read32(a.access(self, 4, false)?)?;
+            }
+            (Op::Mov, Mem(a), Reg(s)) => {
+                bus.write32(a.access(self, 4, true)?, self.gpr[s as usize])?;
+            }
+            (Op::Lea, Reg(d), Mem(a)) => self.gpr[d as usize] = a.offset(self),
+            (Op::Push, _, Reg(s)) => self.push(self.gpr[s as usize], Width::Dword, bus)?,
+            (Op::Push, _, Imm(v)) => self.push(v, Width::Dword, bus)?,
+            (Op::Pop, Reg(d), _) => {
+                let sp = self.gpr[ESP];
+                let mut word = [0; 4];
+                bus.read_bytes(self.stack_address(sp, 4, false)?, &mut word)?;
+                self.gpr[ESP] = self.stack_adjust(sp, 4);
+                self.gpr[d as usize] = u32::from_le_bytes(word);
+            }
+            (Op::Call, _, Imm(target)) => {
+                next = self.near_target(target)?;
+                self.push(i.next, Width::Dword, bus)?;
+            }
+            (Op::Return, _, Imm(extra)) => {
+                let sp = self.gpr[ESP];
+                let mut word = [0; 4];
+                bus.read_bytes(self.stack_address(sp, 4, false)?, &mut word)?;
+                next = self.near_target(u32::from_le_bytes(word))?;
+                self.gpr[ESP] = self.stack_adjust(sp, 4 + extra);
+            }
+            (Op::Jump, _, Imm(target)) => next = self.near_target(target)?,
+            (Op::Branch(cc), _, Imm(target)) => {
+                if self.flags.condition(cc) {
+                    next = self.near_target(target)?;
+                }
+            }
+            (Op::Add | Op::And | Op::Sub | Op::Cmp, Reg(d), Imm(b)) => {
+                let a = self.gpr[d as usize];
+                let (kind, result) = match i.op {
+                    Op::Add => (Kind::Add, a.wrapping_add(b)),
+                    Op::And => (Kind::Logic, a & b),
+                    _ => (Kind::Sub, a.wrapping_sub(b)),
+                };
+                if !matches!(i.op, Op::Cmp) {
+                    self.gpr[d as usize] = result;
+                }
+                self.flags.record(kind, a, b, result, Width::Dword);
+            }
+            _ => return self.execute(*i, bus, fast_fpu),
+        }
+        self.retired(i.op, next);
+        self.eip = next;
+        Ok(None)
     }
     fn execute(
         &mut self,
@@ -694,6 +772,7 @@ impl X86Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod cached;
     mod encodings;
     mod integer;
     mod numeric;

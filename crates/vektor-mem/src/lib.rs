@@ -274,6 +274,11 @@ impl XboxMemory {
         Ok(())
     }
     pub fn copy_from_guest(&self, mut va: u32, mut out: &mut [u8]) -> GuestResult<()> {
+        if !out.is_empty() && out.len() <= PAGE - va as usize % PAGE {
+            let start = self.physical(va)? as usize;
+            out.copy_from_slice(&self.ram[start..start + out.len()]);
+            return Ok(());
+        }
         self.validate(va, out.len(), false)?;
         while !out.is_empty() {
             let pa = self.physical(va)? as usize;
@@ -285,6 +290,10 @@ impl XboxMemory {
         Ok(())
     }
     pub fn copy_to_guest(&mut self, mut va: u32, mut data: &[u8]) -> GuestResult<()> {
+        if !data.is_empty() && data.len() <= PAGE - va as usize % PAGE {
+            let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
+            return self.write_phys(pa, data);
+        }
         self.validate(va, data.len(), true)?;
         while !data.is_empty() {
             let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
@@ -548,6 +557,35 @@ mod tests {
         }
         assert_eq!(*mem.generations.last().unwrap(), version);
         assert_eq!(&mem.ram()[end as usize - 4..], &[0x78, 0x56, 0x34, 0x12]);
+    }
+    #[test]
+    fn byte_copies_respect_page_boundaries_permissions_and_versions() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        mem.map_user_page(0x1000, Some(RW), false).unwrap();
+        mem.map_user_page(0x2000, Some(RO), false).unwrap();
+        mem.copy_from_guest(0, &mut []).unwrap();
+        mem.copy_to_guest(0, &[]).unwrap();
+        for len in [1, 2, 4, 8, 16, PAGE] {
+            let start = 0x2000 - len as u32;
+            let data = vec![len as u8; len];
+            let version = mem.generations[1];
+            mem.copy_to_guest(start, &data).unwrap();
+            assert_eq!(mem.generations[1], version + 1);
+            let mut read = vec![0; len];
+            mem.copy_from_guest(KERNEL + start, &mut read).unwrap();
+            assert_eq!(read, data);
+            let denied = vec![0xaa; len + 1];
+            assert_eq!(mem.copy_to_guest(start, &denied), Err(Fault::Write(0x2000)));
+            assert_eq!(mem.generations[1], version + 1);
+            assert_eq!(&mem.ram()[start as usize..0x2000], &data);
+        }
+        mem.map_user_page(0x2000, None, false).unwrap();
+        let mut read = [0xab; 4];
+        assert_eq!(
+            mem.copy_from_guest(0x1ffd, &mut read),
+            Err(Fault::Read(0x2000))
+        );
+        assert_eq!(read, [0xab; 4]);
     }
     #[test]
     fn mixed_protection_and_alias() {
