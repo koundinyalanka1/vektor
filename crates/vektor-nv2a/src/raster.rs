@@ -42,7 +42,7 @@ fn store(mem: &mut XboxMemory, pa: u32, value: u32, mask: u32) -> GuestResult<()
     } else {
         (get(mem, pa) & !mask) | (value & mask)
     };
-    mem.write_phys(pa, &word.to_le_bytes())
+    mem.write_phys_u32(pa, word)
 }
 fn charge(budget: &mut usize, width: u32, height: u32) -> GuestResult<()> {
     *budget = budget
@@ -98,36 +98,48 @@ impl Edges {
 
 /// A pixel numerator is bounded by area * (2^24 - 1) + area/2.
 /// Quantized x and y are limited to +/- 2^17, so this fits in i64.
-struct Gradient {
-    color: [i64; 4],
-    remainder: [i64; 4],
-    z: i64,
+#[derive(Clone, Copy)]
+struct Gradient<const N: usize> {
+    value: [i64; N],
+    remainder: [i64; N],
 }
-impl Gradient {
+impl<const N: usize> Gradient<N> {
+    /// Floor each signed slope and keep the nonnegative residue. This
+    /// handles descending ramps with the same single carry as rising ones.
+    #[inline]
+    fn split(numerators: [i64; N], area: i64) -> Self {
+        Self {
+            value: numerators.map(|n| n.div_euclid(area)),
+            remainder: numerators.map(|n| n.rem_euclid(area)),
+        }
+    }
+    #[inline]
+    fn advance(&mut self, step: &Self, area: i64) {
+        for i in 0..N {
+            let sum = self.remainder[i] + step.remainder[i];
+            let carry = sum >= area;
+            self.remainder[i] = if carry { sum - area } else { sum };
+            self.value[i] += step.value[i] + i64::from(carry);
+        }
+    }
+}
+impl Gradient<1> {
+    fn depth([a, b, c]: [Vertex; 3], [u, v, w]: [i64; 3], bias: i64, area: i64) -> Self {
+        Self::split([u * a.z + v * b.z + w * c.z + bias], area)
+    }
+}
+impl Gradient<4> {
     /// Divide once at span setup. With Euclidean remainders, adding a
     /// potentially negative gradient produces only zero or one carry.
     fn new([a, b, c]: [Vertex; 3], [u, v, w]: [i64; 3], bias: i64, area: i64) -> Self {
         let numerators: [i64; 4] = std::array::from_fn(|i| {
             u * i64::from(a.color[i]) + v * i64::from(b.color[i]) + w * i64::from(c.color[i]) + bias
         });
-        Self {
-            color: numerators.map(|n| n.div_euclid(area)),
-            remainder: numerators.map(|n| n.rem_euclid(area)),
-            z: u * a.z + v * b.z + w * c.z + bias,
-        }
-    }
-    fn advance(&mut self, step: &Self, area: i64) {
-        for i in 0..4 {
-            let sum = self.remainder[i] + step.remainder[i];
-            let carry = sum >= area;
-            self.remainder[i] = if carry { sum - area } else { sum };
-            self.color[i] += step.color[i] + i64::from(carry);
-        }
-        self.z += step.z;
+        Self::split(numerators, area)
     }
     #[inline]
     fn shade(&self, source: Option<&Fragment>, stq: [f64; 3]) -> [u8; 4] {
-        let diffuse = self.color.map(|n| n as u8);
+        let diffuse = self.value.map(|n| n as u8);
         source.map_or(diffuse, |shader| shader.apply(diffuse, stq))
     }
 }
@@ -288,6 +300,10 @@ impl Target {
         let vertices = [a, b, c];
         let edges = Edges::new(vertices, x0, y0);
         let step = Gradient::new(vertices, edges.dx, 0, area);
+        let depth = self.depth.map(|surface| {
+            let slope = Gradient::depth(vertices, edges.dx, 0, area);
+            (surface, slope)
+        });
         let program = if SHADE { self.fragment.as_ref() } else { None };
         let uv = |w: [i64; 3]| -> [f64; 3] {
             if !SHADE {
@@ -306,7 +322,35 @@ impl Target {
             let mut coord = uv(weights);
             let mut sample = Gradient::new(vertices, weights, area / 2, area);
             let range = x0 + span.start..x0 + span.end;
-            if self.depth.is_none() {
+            if let Some((depth, slope)) = depth {
+                let mut z = Gradient::depth(vertices, weights, area / 2, area);
+                for x in range {
+                    // Delay shading for occluded fragments unless the alpha test
+                    // must run before stencil and depth side effects.
+                    let shaded = state.tests.alpha.then(|| sample.shade(program, coord));
+                    if shaded.is_none_or(|src| state.tests.alpha_passes(src[3])) {
+                        let index = depth.at(x, y);
+                        let old = get(mem, index);
+                        let (visible, zeta) = state.test_zeta(z.value[0] as u32, old);
+                        if zeta != old {
+                            mem.write_phys_u32(index, zeta)?;
+                        }
+                        if visible && mask != 0 {
+                            let index = self.color.at(x, y);
+                            let src = shaded.unwrap_or_else(|| sample.shade(program, coord));
+                            let color = state.combine(src, get(mem, index));
+                            store(mem, index, color, mask)?;
+                        }
+                    }
+                    z.advance(&slope, area);
+                    sample.advance(&step, area);
+                    if SHADE {
+                        for i in 0..3 {
+                            coord[i] += delta[i];
+                        }
+                    }
+                }
+            } else {
                 let bytes =
                     mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
                 for pixel in bytes.chunks_exact_mut(4) {
@@ -315,32 +359,6 @@ impl Target {
                         let old = u32::from_le_bytes((&*pixel).try_into().unwrap());
                         let color = state.combine(src, old);
                         pixel.copy_from_slice(&((color & mask) | (old & !mask)).to_le_bytes());
-                    }
-                    sample.advance(&step, area);
-                    if SHADE {
-                        for i in 0..3 {
-                            coord[i] += delta[i];
-                        }
-                    }
-                }
-            } else if let Some(depth) = self.depth {
-                for x in range {
-                    // Delay shading for occluded fragments unless the alpha test
-                    // must run before stencil and depth side effects.
-                    let shaded = state.tests.alpha.then(|| sample.shade(program, coord));
-                    if shaded.is_none_or(|src| state.tests.alpha_passes(src[3])) {
-                        let index = depth.at(x, y);
-                        let old = get(mem, index);
-                        let (visible, zeta) = state.test_zeta((sample.z / area) as u32, old);
-                        if zeta != old {
-                            mem.write_phys(index, &zeta.to_le_bytes())?;
-                        }
-                        if visible && mask != 0 {
-                            let index = self.color.at(x, y);
-                            let src = shaded.unwrap_or_else(|| sample.shade(program, coord));
-                            let color = state.combine(src, get(mem, index));
-                            store(mem, index, color, mask)?;
-                        }
                     }
                     sample.advance(&step, area);
                     if SHADE {
@@ -372,11 +390,38 @@ mod tests {
                 for i in 0..4 {
                     let [a, b, c] = vertices.map(|p| i64::from(p.color[i]));
                     assert_eq!(
-                        sample.color[i],
+                        sample.value[i],
                         ((area - 9 * t) * a + 5 * t * b + 4 * t * c + area / 2) / area
                     );
                 }
                 sample.advance(&step, area);
+            }
+        }
+    }
+    #[test]
+    fn z24_spans_match_direct_interpolation_in_both_directions() {
+        let max = 0xff_ffff;
+        for area in [4095, 4096, 524287, 1 << 36] {
+            for depths in [[0, max, 9], [max, 0, 1], [max; 3], [0; 3], [15, 12, 99]] {
+                let vertices = depths.map(|z| Vertex {
+                    z,
+                    ..Default::default()
+                });
+                let delta = (area / 4095).max(1);
+                let slope = Gradient::depth(vertices, [-delta, delta, 0], 0, area);
+                let weights = [area - 1, 0, 1];
+                let mut z = Gradient::depth(vertices, weights, area / 2, area);
+                for x in 0..=4095 {
+                    let right = delta * x;
+                    let left = area - 1 - right;
+                    if left < 0 {
+                        break;
+                    }
+                    let [a, b, c] = depths;
+                    let expected = (left * a + right * b + c + area / 2) / area;
+                    assert_eq!(z.value[0], expected);
+                    z.advance(&slope, area);
+                }
             }
         }
     }

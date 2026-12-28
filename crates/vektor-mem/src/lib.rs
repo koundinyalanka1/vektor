@@ -220,6 +220,25 @@ impl XboxMemory {
             .copy_from_slice(data);
         Ok(())
     }
+    /// A fixed-size CPU or GPU store. Check the complete word before writing
+    /// and bump each touched page once, even for an unaligned Z or color word.
+    #[inline]
+    pub fn write_phys_u32(&mut self, pa: u32, value: u32) -> GuestResult<()> {
+        let start = pa as usize;
+        let word = self
+            .ram
+            .get_mut(start..)
+            .and_then(|tail| tail.first_chunk_mut::<4>())
+            .ok_or(Fault::Write(pa))?;
+        *word = value.to_le_bytes();
+        let first = start / PAGE;
+        let last = (start + 3) / PAGE;
+        self.generations[first] = self.generations[first].wrapping_add(1);
+        if last != first {
+            self.generations[last] = self.generations[last].wrapping_add(1);
+        }
+        Ok(())
+    }
     /// Preflight a contiguous DMA write and invalidate every affected page once.
     /// The exclusive borrow prevents instruction fetches until the transfer ends.
     pub fn physical_bytes_mut(&mut self, pa: u32, len: usize) -> GuestResult<&mut [u8]> {
@@ -289,11 +308,11 @@ impl XboxMemory {
     }
     pub fn write_word(&mut self, va: u32, value: u32) -> GuestResult<()> {
         let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
-        let bytes = value.to_le_bytes();
         if pa as usize % PAGE <= PAGE - 4 {
-            return self.write_phys(pa, &bytes);
+            return self.write_phys_u32(pa, value);
         }
         // Validate both fragments before committing either one.
+        let bytes = value.to_le_bytes();
         let n = PAGE - pa as usize % PAGE;
         let next = va.wrapping_add(n as u32);
         let tail = lookup(&self.write_table, next).ok_or(Fault::Write(next))?;
@@ -506,6 +525,29 @@ mod tests {
             &[before[0] + 1, before[1] + 1, before[2], before[3]]
         );
         assert_eq!(mem.ram()[0x1fff], 3);
+    }
+    #[test]
+    fn word_stores_match_dma_at_every_page_offset_and_reject_partial_writes() {
+        let mut mem = XboxMemory::new(RamSize::Retail);
+        // Mirror the reference writes two pages higher in the same arena.
+        mem.generations[..4].fill(u64::MAX);
+        for offset in 0..PAGE as u32 {
+            let value = offset.wrapping_mul(0x9e37_79b9);
+            mem.write_phys_u32(offset, value).unwrap();
+            let reference = offset + 2 * PAGE as u32;
+            mem.write_phys(reference, &value.to_le_bytes()).unwrap();
+            assert_eq!(mem.generations[..2], mem.generations[2..4]);
+        }
+        assert_eq!(mem.ram()[..2 * PAGE], mem.ram()[2 * PAGE..4 * PAGE]);
+
+        let end = mem.ram().len() as u32;
+        mem.write_phys_u32(end - 4, 0x1234_5678).unwrap();
+        let version = *mem.generations.last().unwrap();
+        for pa in [end - 3, end - 2, end - 1, end, u32::MAX] {
+            assert_eq!(mem.write_phys_u32(pa, 0), Err(Fault::Write(pa)));
+        }
+        assert_eq!(*mem.generations.last().unwrap(), version);
+        assert_eq!(&mem.ram()[end as usize - 4..], &[0x78, 0x56, 0x34, 0x12]);
     }
     #[test]
     fn mixed_protection_and_alias() {
