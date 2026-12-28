@@ -26,17 +26,26 @@ jobs:
           persist-credentials: false
       - name: Compare timings, guest counters, checkpoint bytes and video
         run: |
+          cp crates/vektor-cli/src/main.rs target/reference/crates/vektor-cli/src/main.rs
           (cd target/reference && cargo +stable build --locked --release -p vektor-cli)
           cp target/reference/target/release/vektor target/baseline
           cp target/release/vektor target/candidate
           for label in baseline-1 candidate-1 candidate-2 baseline-2; do
             run="${label%-*}"
             echo "CHECK $label"
-            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$label".csv --save-state target/"$label".vks
+            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$label".csv --frame-hashes target/"$label".hashes.csv --save-state target/"$label".vks
             cut -d, -f1,7-12 target/"$label".csv > target/"$label".counters
             cmp target/baseline-1.vks target/"$label".vks
             cmp target/baseline-1.counters target/"$label".counters
+            cmp target/baseline-1.hashes.csv target/"$label".hashes.csv
           done
+          for run in baseline candidate; do
+            target/"$run" --prism --frames 181 --expect-video 8c2ddd779d23f6fd --frame-hashes target/"$run".prism.csv
+            target/"$run" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --frame-hashes target/"$run".dma.csv
+          done
+          cmp target/baseline.prism.csv target/candidate.prism.csv
+          cmp target/baseline.dma.csv target/candidate.dma.csv
+          echo "CHECK identical audio and video for Orbit, Prism and DMA"
           echo "CHECK identical checkpoint and counters"
       - name: Check sources and tests
         run: |
@@ -44,4 +53,5 @@ jobs:
           git diff --stat
           git diff -U1 | head -100
           cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+          cargo +stable test --locked -p vektor-cli --example bundle
           cargo +stable test --locked -p vektor-cpu -p vektor-mem -p vektor-nv2a

@@ -45,6 +45,35 @@ fn compare(arm: &str, desktop: &str, count: usize) -> Result<()> {
     Ok(())
 }
 
+fn compare_hashes(arm: &str, desktop: &str, count: usize) -> Result<()> {
+    let (mut a, mut b) = (arm.lines(), desktop.lines());
+    let header = Some("frame,video,audio");
+    if a.next() != header || b.next() != header {
+        return Err("unexpected frame hash columns".into());
+    }
+    for frame in 1..=count {
+        let (Some(left), Some(right)) = (a.next(), b.next()) else {
+            return Err(format!("missing hashes at frame {frame}").into());
+        };
+        if left != right {
+            return Err(format!("frame {frame} differs, ARM64 {left}, x86-64 {right}").into());
+        }
+        let mut values = left.split(',');
+        let valid = |s: &str| s.len() == 16 && s.bytes().all(|x| x.is_ascii_hexdigit());
+        if values.next().and_then(|s| s.parse().ok()) != Some(frame)
+            || !values.next().is_some_and(valid)
+            || !values.next().is_some_and(valid)
+            || values.next().is_some()
+        {
+            return Err(format!("malformed hashes at frame {frame}").into());
+        }
+    }
+    if a.next().is_some() || b.next().is_some() {
+        return Err(format!("unexpected hashes after frame {count}").into());
+    }
+    Ok(())
+}
+
 fn copy(src: &Path, dst: &Path, name: &str) -> Result<()> {
     let source = src.join(name);
     let meta = source.symlink_metadata()?;
@@ -102,8 +131,10 @@ fn assemble(input: &Path, output: &Path, revision: &str) -> Result<()> {
     }
     let arm = output.join("Profile/ARM64");
     fs::create_dir_all(&arm)?;
-    for name in ["summary.txt", "orbit.csv", "warm.csv", "prism.csv"] {
-        copy(&profile, &arm, name)?;
+    copy(&profile, &arm, "summary.txt")?;
+    for name in ["orbit", "warm", "prism"] {
+        copy(&profile, &arm, &format!("{name}.csv"))?;
+        copy(&profile, &arm, &format!("{name}.hashes.csv"))?;
     }
     fs::create_dir(output.join("Profile/X64"))?;
     Ok(())
@@ -115,7 +146,11 @@ fn check(output: &Path) -> Result<()> {
         let arm = fs::read_to_string(profile.join("ARM64").join(name))?;
         let desktop = fs::read_to_string(profile.join("X64").join(name))?;
         compare(&arm, &desktop, count).map_err(|error| format!("{name} {error}"))?;
-        println!("{name} matched across both CPUs for {count} frames");
+        let hashes = name.replace(".csv", ".hashes.csv");
+        let arm = fs::read_to_string(profile.join("ARM64").join(&hashes))?;
+        let desktop = fs::read_to_string(profile.join("X64").join(&hashes))?;
+        compare_hashes(&arm, &desktop, count).map_err(|error| format!("{hashes} {error}"))?;
+        println!("{name} matched counters, video and audio across both CPUs for {count} frames");
     }
     Ok(())
 }
@@ -132,6 +167,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_hashes_detect_transient_mismatches_and_incomplete_traces() {
+        let trace = "frame,video,audio\n1,123456789abcdef0,9876543210abcdef\n";
+        let full = format!("{trace}2,ffffffffffffffff,0000000000000000\n");
+        compare_hashes(&full, &full.replace('\n', "\r\n"), 2).unwrap();
+        for field in ["1234", "9876"] {
+            let changed_first = full.replace(field, "bbbb");
+            assert!(compare_hashes(&full, &changed_first, 2).is_err());
+        }
+        assert!(compare_hashes(trace, trace, 2).is_err());
+        assert!(compare_hashes(&full, &full, 1).is_err());
+        let broken = trace.replace("1234", "oops");
+        assert!(compare_hashes(&broken, &broken, 1).is_err());
+        let repeated = full.replace("2,", "1,");
+        assert!(compare_hashes(&repeated, &repeated, 2).is_err());
+    }
 
     #[test]
     fn host_timings_can_differ_but_every_counter_must_match() {
