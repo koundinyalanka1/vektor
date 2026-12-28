@@ -87,22 +87,18 @@ jobs:
           path: target/bundle/
           if-no-files-found: error
           retention-days: 14
-  ios:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup target add aarch64-apple-ios
-      - run: cargo rustc --release --locked -p vektor-libretro --target aarch64-apple-ios --crate-type staticlib
-      - run: |
-          mkdir -p target/bundle
-          cp LICENSE vektor_libretro.info target/aarch64-apple-ios/release/libvektor_libretro.a target/bundle/
+      - name: Build the iOS static core on the same Apple Silicon runner
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add --toolchain stable aarch64-apple-ios
+          cargo +stable rustc --release --locked -p vektor-libretro --target aarch64-apple-ios --crate-type staticlib
+          mkdir -p target/ios
+          cp LICENSE vektor_libretro.info target/aarch64-apple-ios/release/libvektor_libretro.a target/ios/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        if: runner.os == 'macOS' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-iOS-ARM64
-          path: target/bundle/
+          path: target/ios/
           if-no-files-found: error
           retention-days: 14
   android:
@@ -352,7 +348,7 @@ jobs:
           export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
           timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
   bundle:
-    needs: [desktop, ios, android, dusk, cpu-recordings, arm64-profile]
+    needs: [desktop, android, dusk, cpu-recordings, arm64-profile]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
