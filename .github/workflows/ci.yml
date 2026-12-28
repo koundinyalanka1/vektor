@@ -81,7 +81,7 @@ jobs:
           cp target/test.xiso target/bundle/probe.xiso
           cp target/prism.xiso target/bundle/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-${{ runner.os }}-${{ runner.arch }}
           path: target/bundle/
@@ -99,7 +99,7 @@ jobs:
           mkdir -p target/bundle
           cp LICENSE vektor_libretro.info target/aarch64-apple-ios/release/libvektor_libretro.a target/bundle/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-iOS-ARM64
           path: target/bundle/
@@ -120,7 +120,7 @@ jobs:
           cp LICENSE vektor_libretro.info target/bundle/
           cp target/aarch64-linux-android/release/libvektor_libretro.so target/bundle/vektor_libretro.so
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-Android-ARM64
           path: target/bundle/
@@ -159,7 +159,7 @@ jobs:
           cargo test --release --locked -p vektor-core --test orbit rust_packaged_orbit -- --ignored
           cp target/orbit/orbit.xiso target/bundle/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-Dusk-and-Orbit
           path: target/bundle/
@@ -334,7 +334,7 @@ jobs:
             target/release/vektor target/orbit/orbit.xiso --frames 17 --profile-csv target/profile/warm.csv --shader-cache target/cold --expect-video 824640b08fa02cdd
           } | tee target/profile/summary.txt
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
         with:
           name: vektor-ARM64-profile
           path: target/profile/
@@ -351,3 +351,45 @@ jobs:
           export VEKTOR_PIXEL_COMPARE=1
           export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
           timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
+  bundle:
+    needs: [desktop, ios, android, dusk, cpu-recordings, arm64-profile]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vektor-*
+          path: target/incoming
+      - name: Assemble the five platforms and four homebrew discs
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked -p vektor-cli --example bundle
+          cargo +stable run --locked -p vektor-cli --example bundle -- target/incoming target/all "$GITHUB_SHA"
+          git archive --format=zip --prefix=vektor/ -o target/all/source.zip "$GITHUB_SHA"
+      - name: Replay the downloaded Linux build and compare every frame with ARM64
+        run: |
+          out=target/all
+          runner="$out/Linux-X64/vektor"
+          chmod +x "$runner"
+          "$runner" "$out/Homebrew/probe.xiso" --expect-video 9db0e3fddeebc725
+          "$runner" "$out/Homebrew/dusk.xiso" --save-dir target/dusk-saves --frames 180 --expect-video 99ff346aa6b1c32f
+          "$runner" "$out/Homebrew/prism.xiso" --profile-csv "$out/Profile/X64/prism.csv" --frames 181 --expect-video 8c2ddd779d23f6fd
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/orbit.csv" --frames 257 --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/warm.csv" --frames 17 --shader-cache target/cache --expect-video 824640b08fa02cdd
+          cargo +stable run --locked -p vektor-cli --example bundle -- --check "$out"
+      - name: Verify archive contents
+        working-directory: target/all
+        run: |
+          unzip -tq source.zip
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vektor-all-platforms
+          path: target/all/
+          if-no-files-found: error
+          retention-days: 14

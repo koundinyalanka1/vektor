@@ -14,7 +14,9 @@ Vektor is an experimental Original Xbox emulator core for RetroArch and Libretro
 
 ## Download a test build
 
-Open a successful [GitHub Actions run on main](https://github.com/koundinyalanka1/vektor/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) while signed in. Download the artifact for your platform and `vektor-Dusk-and-Orbit`. Extract both archives into one directory. Build artifacts expire after 14 days.
+Open a successful [GitHub Actions run on main](https://github.com/koundinyalanka1/vektor/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) while signed in. Download **`vektor-all-platforms`** for all five cores, desktop runners, four homebrew discs, source, profiles and file checksums. Extract the archive and follow [START-HERE.md](docs/start-here.md). Builds expire after 14 days.
+
+For a smaller download, extract the artifact for your platform and `vektor-Dusk-and-Orbit` into one directory. The commands below use this layout.
 
 On a desktop, load the `vektor_libretro` core in RetroArch and open `dusk.xiso`. For a headless check on Linux or macOS, run `chmod +x vektor` after extracting the Actions archive, then run the following command. On Windows use `.\vektor.exe`.
 
