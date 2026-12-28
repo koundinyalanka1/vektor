@@ -19,7 +19,26 @@ jobs:
           rustc +1.85.0 --edition 2024 -Dwarnings homebrew/dusk/package.rs -o target/package-dusk
           target/package-dusk --orbit
           cargo +stable build --locked --release -p vektor-cli
-      - name: Rank hot blocks by execution count
+      - uses: actions/checkout@v4
+        with:
+          ref: c838e2a41c5f14f4856d734723793ad57fec8f44
+          path: target/reference
+          persist-credentials: false
+      - name: Compare timings, guest counters, checkpoint bytes and video
         run: |
-          target/release/vektor target/orbit/orbit.xiso --frames 17 --expect-video 824640b08fa02cdd 2>target/blocks.txt
-          sort -nrk2 target/blocks.txt | head -n 160
+          (cd target/reference && cargo +stable build --locked --release -p vektor-cli)
+          cp target/reference/target/release/vektor target/baseline
+          cp target/release/vektor target/candidate
+          for run in baseline candidate candidate baseline; do
+            echo "CHECK $run"
+            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$run".csv --save-state target/"$run".vks
+            cut -d, -f1,7-12 target/"$run".csv > target/"$run".counters
+          done
+          cmp target/baseline.vks target/candidate.vks
+          cmp target/baseline.counters target/candidate.counters
+          echo "CHECK identical checkpoint and counters"
+      - name: Check sources and tests
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+          cargo +stable test --locked -p vektor-cpu -p vektor-mem

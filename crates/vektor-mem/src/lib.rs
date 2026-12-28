@@ -274,6 +274,11 @@ impl XboxMemory {
         Ok(())
     }
     pub fn copy_from_guest(&self, mut va: u32, mut out: &mut [u8]) -> GuestResult<()> {
+        if !out.is_empty() && out.len() <= PAGE - va as usize % PAGE {
+            let start = self.physical(va)? as usize;
+            out.copy_from_slice(&self.ram[start..start + out.len()]);
+            return Ok(());
+        }
         self.validate(va, out.len(), false)?;
         while !out.is_empty() {
             let pa = self.physical(va)? as usize;
@@ -285,6 +290,10 @@ impl XboxMemory {
         Ok(())
     }
     pub fn copy_to_guest(&mut self, mut va: u32, mut data: &[u8]) -> GuestResult<()> {
+        if !data.is_empty() && data.len() <= PAGE - va as usize % PAGE {
+            let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
+            return self.write_phys(pa, data);
+        }
         self.validate(va, data.len(), true)?;
         while !data.is_empty() {
             let pa = lookup(&self.write_table, va).ok_or(Fault::Write(va))?;
