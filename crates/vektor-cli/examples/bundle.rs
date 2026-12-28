@@ -10,6 +10,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const HEADER: &str = "frame,wall_ns,cpu_ns,kernel_ns,gpu_ns,scanout_ns,instructions,kernel_calls,decodes,chains,dma_words,triangles";
 
+const SCENES: [(&str, usize); 4] = [("prism", 181), ("orbit", 257), ("warm", 17), ("dma", 2)];
+
 fn counters(csv: &str, count: usize) -> Result<Vec<[u64; 6]>> {
     let mut rows = csv.lines();
     if rows.next() != Some(HEADER) {
@@ -132,7 +134,7 @@ fn assemble(input: &Path, output: &Path, revision: &str) -> Result<()> {
     let arm = output.join("Profile/ARM64");
     fs::create_dir_all(&arm)?;
     copy(&profile, &arm, "summary.txt")?;
-    for name in ["orbit", "warm", "prism"] {
+    for (name, _) in SCENES {
         copy(&profile, &arm, &format!("{name}.csv"))?;
         copy(&profile, &arm, &format!("{name}.hashes.csv"))?;
     }
@@ -142,11 +144,12 @@ fn assemble(input: &Path, output: &Path, revision: &str) -> Result<()> {
 
 fn check(output: &Path) -> Result<()> {
     let profile = output.join("Profile");
-    for (name, count) in [("prism.csv", 181), ("orbit.csv", 257), ("warm.csv", 17)] {
-        let arm = fs::read_to_string(profile.join("ARM64").join(name))?;
-        let desktop = fs::read_to_string(profile.join("X64").join(name))?;
+    for (scene, count) in SCENES {
+        let name = format!("{scene}.csv");
+        let arm = fs::read_to_string(profile.join("ARM64").join(&name))?;
+        let desktop = fs::read_to_string(profile.join("X64").join(&name))?;
         compare(&arm, &desktop, count).map_err(|error| format!("{name} {error}"))?;
-        let hashes = name.replace(".csv", ".hashes.csv");
+        let hashes = format!("{scene}.hashes.csv");
         let arm = fs::read_to_string(profile.join("ARM64").join(&hashes))?;
         let desktop = fs::read_to_string(profile.join("X64").join(&hashes))?;
         compare_hashes(&arm, &desktop, count).map_err(|error| format!("{hashes} {error}"))?;

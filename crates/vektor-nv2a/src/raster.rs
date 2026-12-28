@@ -136,6 +136,23 @@ impl Gradient {
         }
         self.z += step.z;
     }
+    /// When two remainders fit in u32, all four channels can advance
+    /// in one 128-bit vector. Only the low byte of the quotient is used.
+    fn opaque_span(&self, step: &Self, area: u32, bytes: &mut [u8]) {
+        let mut color = self.color.map(|v| v as u32);
+        let mut rem = self.remainder.map(|v| v as u32);
+        let dc = step.color.map(|v| v as u32);
+        let dr = step.remainder.map(|v| v as u32);
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&color.map(|v| v as u8));
+            for i in 0..4 {
+                let sum = rem[i] + dr[i];
+                let carry = sum >= area;
+                rem[i] = if carry { sum - area } else { sum };
+                color[i] = color[i].wrapping_add(dc[i]).wrapping_add(u32::from(carry));
+            }
+        }
+    }
     /// Constant RGB with varying alpha needs just one of the four
     /// interpolation recurrences. No depth, masks or other tests here.
     fn alpha_span(&self, step: &Self, area: i64, bytes: &mut [u8]) {
@@ -328,9 +345,9 @@ impl Target {
         };
         let delta = uv(edges.dx);
         let mask = state.color_mask.unwrap_or(u32::MAX);
-        let alpha_only = !SHADE
-            && mask == u32::MAX
-            && !state.tests.alpha
+        let diffuse = !SHADE && mask == u32::MAX && !state.tests.alpha;
+        let opaque = diffuse && !state.tests.logic && !state.blend && area <= i64::from(i32::MAX);
+        let alpha_only = diffuse
             && state.uses_source_alpha()
             && a.color[..3] == b.color[..3]
             && a.color[..3] == c.color[..3];
@@ -344,6 +361,10 @@ impl Target {
             if self.depth.is_none() {
                 let bytes =
                     mem.physical_bytes_mut(self.color.at(range.start, y), range.len() * 4)?;
+                if opaque {
+                    sample.opaque_span(&step, area as u32, bytes);
+                    continue;
+                }
                 if alpha_only {
                     sample.alpha_span(&step, area, bytes);
                     continue;

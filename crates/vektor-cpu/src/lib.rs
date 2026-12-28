@@ -535,6 +535,7 @@ impl X86Cpu {
         }
         let mut next = i.next;
         match (i.op, i.dst, i.src) {
+            (Op::Numeric(op), _, src) => self.execute_numeric(op, src, bus, fast_fpu)?,
             (Op::Mov, Reg(d), Reg(s)) => self.gpr[d as usize] = self.gpr[s as usize],
             (Op::Mov, Reg(d), Imm(v)) => self.gpr[d as usize] = v,
             (Op::Mov, Reg(d), Mem(a)) => {
