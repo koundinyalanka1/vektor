@@ -36,4 +36,11 @@ chmod +x Linux-X64/vektor
 ./Linux-X64/vektor --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
 ```
 
-On Linux, `sha256sum -c SHA256SUMS.txt` checks the extracted files. The `Profile` directory holds frame timings and guest counters from Linux x86-64 and ARM64. CI compares the counters for every frame and checks the final video fingerprints. The durations depend on each host.
+On Linux, `sha256sum -c SHA256SUMS.txt` checks the extracted files. The `Profile` directory holds frame timings and guest counters from Linux x86-64 and ARM64. CI compares the counters and both audio and video fingerprints for every frame. To reproduce the short Orbit trace, run the following command from the extracted directory on Linux.
+
+```sh
+./Linux-X64/vektor Homebrew/orbit.xiso --frames 17 --frame-hashes orbit.csv
+diff Profile/ARM64/warm.hashes.csv orbit.csv
+```
+
+An empty diff means all 17 frames matched. Use a fresh output filename on each run. Timings depend on each host.

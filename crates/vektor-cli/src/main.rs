@@ -12,7 +12,7 @@ use vektor_core::{FrameProfile, XboxCore, prism, probe};
 
 const HELP: &str =
     "vektor [PATH | --probe | --audio-probe | --voice-probe | --dsp-probe | --dma-audio-probe | --prism] [--frames N] [--ram 64|128] [--buttons HEX]
-       [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--trace-kernel] [--save-dir PATH] [--system-dir PATH] [--output frame.ppm] [--expect-video HEX]
+       [--dsp] [--fast-fpu] [--profile] [--profile-csv PATH] [--frame-hashes PATH] [--trace-kernel] [--save-dir PATH] [--system-dir PATH] [--output frame.ppm] [--expect-video HEX]
        [--shader-cache DIR] [--load-state PATH] [--save-state PATH]
        [--audio-output sound.wav] [--expect-audio HEX]
 vektor --imports PATH\nvektor --kernel-exports
@@ -20,6 +20,19 @@ vektor --make-probe|--make-prism PATH.xbe|PATH.xiso
 
 PATH may be an XBE, an Xbox disc image, or a directory containing default.xbe.
 Omit content for the RetroPad monitor. Default duration is one 60 Hz frame.";
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn hash_bytes(mut hash: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
+    for byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn video_hash(pixels: &[u32]) -> u64 {
+    hash_bytes(FNV_OFFSET, pixels.iter().flat_map(|p| p.to_le_bytes()))
+}
 
 fn wave(path: PathBuf, frames: u64) -> io::Result<io::BufWriter<File>> {
     let size = u32::try_from(frames)
@@ -86,6 +99,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut trace = false;
     let mut profile = false;
     let mut csv_path = None;
+    let mut hashes_path = None;
     let mut shader_dir = None;
     let mut dsp = false;
     let mut fast_fpu = false;
@@ -104,6 +118,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--dsp" => dsp = true,
             "--fast-fpu" => fast_fpu = true,
             "--shader-cache" => shader_dir = Some(PathBuf::from(value()?)),
+            "--frame-hashes" => hashes_path = Some(PathBuf::from(value()?)),
             "--profile" => profile = true,
             "--profile-csv" => {
                 profile = true;
@@ -191,7 +206,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         core.enable_kernel_trace()
     }
     let mut sound = audio_path.map(|p| wave(p, frames)).transpose()?;
-    let mut audio_hash = 0xcbf29ce484222325u64;
+    let mut audio_hash = FNV_OFFSET;
+    let mut hashes = hashes_path
+        .map(File::create_new)
+        .transpose()?
+        .map(io::BufWriter::new);
+    if let Some(out) = &mut hashes {
+        writeln!(out, "frame,video,audio")?;
+    }
     let mut csv = csv_path
         .map(File::create_new)
         .transpose()?
@@ -272,11 +294,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let data: [[u8; 2]; AUDIO_FRAMES * 2] =
             std::array::from_fn(|index| core.audio()[index].to_le_bytes());
-        for &b in data.as_flattened() {
-            audio_hash = (audio_hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        let bytes = data.as_flattened();
+        audio_hash = hash_bytes(audio_hash, bytes.iter().copied());
+        if let Some(out) = &mut hashes {
+            let video = video_hash(core.video());
+            let audio = hash_bytes(FNV_OFFSET, bytes.iter().copied());
+            writeln!(out, "{},{video:016x},{audio:016x}", core.frames())?;
         }
         if let Some(dest) = sound.as_mut() {
-            dest.write_all(data.as_flattened())?;
+            dest.write_all(bytes)?;
         }
     }
     if let Some(out) = &mut csv {
@@ -285,12 +311,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dest) = sound.as_mut() {
         dest.flush()?;
     }
-    let mut hash = 0xcbf29ce484222325u64;
-    for pixel in core.video() {
-        for byte in pixel.to_le_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        }
+    if let Some(out) = &mut hashes {
+        out.flush()?;
     }
+    let hash = video_hash(core.video());
     println!(
         "state={:?} frames={} cycles={} eip={:08x} decodes={} chains={} video={hash:016x} audio={audio_hash:016x}",
         core.state(),

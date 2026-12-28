@@ -324,10 +324,10 @@ jobs:
             uname -smr
             lscpu
             target/release/vektor --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
-            target/release/vektor --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
-            target/release/vektor --prism --frames 181 --profile-csv target/profile/prism.csv --expect-video 8c2ddd779d23f6fd
-            target/release/vektor target/orbit/orbit.xiso --frames 257 --profile-csv target/profile/orbit.csv --shader-cache target/cold --expect-video 8e2041f7d0e312d3
-            target/release/vektor target/orbit/orbit.xiso --frames 17 --profile-csv target/profile/warm.csv --shader-cache target/cold --expect-video 824640b08fa02cdd
+            target/release/vektor --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv target/profile/dma.csv --frame-hashes target/profile/dma.hashes.csv
+            target/release/vektor --prism --frames 181 --profile-csv target/profile/prism.csv --frame-hashes target/profile/prism.hashes.csv --expect-video 8c2ddd779d23f6fd
+            target/release/vektor target/orbit/orbit.xiso --frames 257 --profile-csv target/profile/orbit.csv --frame-hashes target/profile/orbit.hashes.csv --shader-cache target/cold --expect-video 8e2041f7d0e312d3
+            target/release/vektor target/orbit/orbit.xiso --frames 17 --profile-csv target/profile/warm.csv --frame-hashes target/profile/warm.hashes.csv --shader-cache target/cold --expect-video 824640b08fa02cdd
           } | tee target/profile/summary.txt
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
@@ -373,9 +373,10 @@ jobs:
           cargo +stable build --locked --release -p vektor-cli
           mkdir target/Profile/X64
           runner=target/release/vektor
-          "$runner" --prism --frames 181 --profile-csv target/Profile/X64/prism.csv --expect-video 8c2ddd779d23f6fd
-          "$runner" target/discs/orbit.xiso --frames 257 --profile-csv target/Profile/X64/orbit.csv --shader-cache target/cache --expect-video 8e2041f7d0e312d3
-          "$runner" target/discs/orbit.xiso --frames 17 --profile-csv target/Profile/X64/warm.csv --shader-cache target/cache --expect-video 824640b08fa02cdd
+          "$runner" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv target/Profile/X64/dma.csv --frame-hashes target/Profile/X64/dma.hashes.csv
+          "$runner" --prism --frames 181 --profile-csv target/Profile/X64/prism.csv --frame-hashes target/Profile/X64/prism.hashes.csv --expect-video 8c2ddd779d23f6fd
+          "$runner" target/discs/orbit.xiso --frames 257 --profile-csv target/Profile/X64/orbit.csv --frame-hashes target/Profile/X64/orbit.hashes.csv --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" target/discs/orbit.xiso --frames 17 --profile-csv target/Profile/X64/warm.csv --frame-hashes target/Profile/X64/warm.hashes.csv --shader-cache target/cache --expect-video 824640b08fa02cdd
           cargo +stable run --locked -p vektor-cli --example bundle -- --check target
       - uses: actions/upload-artifact@v4
         with:
@@ -406,11 +407,12 @@ jobs:
           out=target/all
           runner="$out/Linux-X64/vektor"
           chmod +x "$runner"
+          "$runner" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv "$out/Profile/X64/dma.csv" --frame-hashes "$out/Profile/X64/dma.hashes.csv"
           "$runner" "$out/Homebrew/probe.xiso" --expect-video 9db0e3fddeebc725
           "$runner" "$out/Homebrew/dusk.xiso" --save-dir target/dusk-saves --frames 180 --expect-video 99ff346aa6b1c32f
-          "$runner" "$out/Homebrew/prism.xiso" --profile-csv "$out/Profile/X64/prism.csv" --frames 181 --expect-video 8c2ddd779d23f6fd
-          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/orbit.csv" --frames 257 --shader-cache target/cache --expect-video 8e2041f7d0e312d3
-          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/warm.csv" --frames 17 --shader-cache target/cache --expect-video 824640b08fa02cdd
+          "$runner" "$out/Homebrew/prism.xiso" --profile-csv "$out/Profile/X64/prism.csv" --frame-hashes "$out/Profile/X64/prism.hashes.csv" --frames 181 --expect-video 8c2ddd779d23f6fd
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/orbit.csv" --frame-hashes "$out/Profile/X64/orbit.hashes.csv" --frames 257 --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/warm.csv" --frame-hashes "$out/Profile/X64/warm.hashes.csv" --frames 17 --shader-cache target/cache --expect-video 824640b08fa02cdd
           cargo +stable run --locked -p vektor-cli --example bundle -- --check "$out"
       - name: Verify archive contents
         working-directory: target/all

@@ -50,6 +50,30 @@ The exact video hashes above check the scalar guest framebuffer. To check **actu
 
 Vulkan submission has run on Linux with Mesa. The CPU still maintains guest color and depth. The hardware route adds work. Apple CI compiles translated vertex and fragment shaders for both Apple SDKs. [MoltenVK runtime validation](vulkan.md#run-the-same-comparison-on-apple-silicon) on a Metal device remains open.
 
+### Compare individual frames
+
+The `compare-profiles` job replays Prism, Orbit, a warm shader cache run and the DMA audio probe on Linux ARM64 and x86-64. It compares the six counters and both output hashes for all 457 frames. A transient difference fails the job even when the final frame matches. Download `vektor-ARM64-profile` and `vektor-X64-profile` to inspect the CSV files. The packaged Linux executable repeats the comparison during assembly.
+
+Use a fresh filename with `--frame-hashes`. The hashes are intended to detect regressions. For exact equality, compare the underlying data.
+
+```sh
+target/release/vektor --prism --frames 181 --frame-hashes prism.hashes.csv
+target/release/vektor --dma-audio-probe --dsp --frames 2 --frame-hashes dma.hashes.csv
+```
+
+### ARM64 timing comparison
+
+In a [paired run on a single Neoverse N2](https://github.com/koundinyalanka1/vektor/actions/runs/52323966056/job/161825515881), the same Rust Orbit disc ran for 257 frames per pass. Both builds used the same CLI with frame hashing. The baseline was the emulator at [c838e2a](https://github.com/koundinyalanka1/vektor/tree/c838e2a41c5f14f4856d734723793ad57fec8f44). The candidate used the faster interpreter and NV2A paths. Results appear in execution order.
+
+| Build | First frame (ms) | Median (ms) | p95 (ms) | Frames above 16.67 ms |
+|---|---:|---:|---:|---:|
+| Baseline | 24.432 | 21.943 | 22.259 | 257 |
+| Candidate | 16.391 | 14.409 | 14.684 | 0 |
+| Candidate | 16.331 | 14.385 | 14.687 | 0 |
+| Baseline | 24.469 | 21.958 | 22.267 | 257 |
+
+The run compared checkpoints byte for byte and matched all guest counters and per-frame audio and video hashes. Reproduce the comparison with the same guest, a fresh process for each pass and a common runner. The times cover emulation and software scanout. They exclude host presentation and file output. Startup was within 0.34 ms of the deadline, so small host variations can cause misses.
+
 ## M5 · Bring-up and repeatability
 
 Start with a private test directory. The following Linux commands use the Orbit XISO from M4. A new directory avoids reusing a previous checkpoint or shader cache.
