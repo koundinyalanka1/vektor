@@ -433,6 +433,24 @@ mod tests {
         assert_eq!(output_color(&g, src, u32::MAX, || old), color ^ old);
     }
     #[test]
+    fn opaque_span_matches_wide_recurrence_for_both_slope_signs() {
+        let vertices =
+            [[255, 0, 11, 255], [0, 234, 16, 210], [194, 129, 28, 0]].map(|color| Vertex {
+                color,
+                ..Default::default()
+            });
+        for area in [1024, 8191, i64::from(i32::MAX)] {
+            let mut sample = Gradient::new(vertices, [area, 0, 0], area / 2, area);
+            let step = Gradient::new(vertices, [-7, 3, 4], 0, area);
+            let mut bytes = [0; 128 * 4];
+            sample.opaque_span(&step, area as u32, &mut bytes);
+            for pixel in bytes.chunks_exact(4) {
+                assert_eq!(pixel, sample.shade(None, [0.; 3]));
+                sample.advance(&step, area);
+            }
+        }
+    }
+    #[test]
     fn constant_rgb_spans_follow_the_full_signed_gradient() {
         let area = 7013;
         let vertices = [9, 255, 121].map(|alpha| Vertex {

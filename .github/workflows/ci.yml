@@ -1,57 +1,428 @@
-name: ARM64 interpreter measurements
-on: push
+name: Vektor
+on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  profile:
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cli: vektor
+            lib: libvektor_libretro.so
+            core: vektor_libretro.so
+          - os: windows-latest
+            cli: vektor.exe
+            lib: vektor_libretro.dll
+            core: vektor_libretro.dll
+          - os: macos-15
+            cli: vektor
+            lib: libvektor_libretro.dylib
+            core: vektor_libretro.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +stable test --workspace --locked
+      - name: Validate Vulkan shaders and translate them for macOS and iOS
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends spirv-tools spirv-cross imagemagick retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cargo +stable test -p vektor-nv2a --locked --test shaders -- --ignored
+      - name: Compile translated shaders with both Apple SDKs
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          VEKTOR_COMPILE_METAL: "1"
+        run: |
+          if ! command -v spirv-cross >/dev/null; then brew install spirv-cross; fi
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          cargo +stable test --locked -p vektor-nv2a --test shaders translate_for_macos_and_ios -- --ignored --nocapture
+      - run: cargo +stable build --release --workspace --locked
+      - name: Compare RetroArch software and Vulkan scanout under validation
+        if: runner.os == 'Linux'
+        run: |
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          rustup toolchain install 1.85.0 --profile minimal --target i686-pc-windows-msvc
+          rustc +1.85.0 --edition 2024 -Dwarnings homebrew/dusk/package.rs -o target/package-dusk
+          target/package-dusk --orbit
+          export VEKTOR_PIXEL_COMPARE=1
+          export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
+          timeout 120s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
+      - run: cargo +stable run --locked --release -p vektor-cli -- --make-probe target/test.xiso
+      - run: cargo +stable run --locked --release -p vektor-cli -- target/test.xiso --frames 60 --expect-video 9db0e3fddeebc725
+      - run: cargo +stable run --locked --release -p vektor-cli -- --probe --ram 128 --expect-video 9db0e3fddeebc725
+      - run: cargo +stable run --locked --release -p vektor-cli -- --audio-probe --frames 2 --expect-audio 37906ef6ecaf3cf5
+      - run: cargo +stable run --locked --release -p vektor-cli -- --voice-probe --frames 2 --expect-audio c5eb620b7aa12666
+      - run: cargo +stable run --locked --release -p vektor-cli -- --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
+      - run: cargo +stable run --locked --release -p vektor-cli -- --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
+      - run: cargo +stable run --locked --release -p vektor-cli -- --make-prism target/prism.xiso
+      - name: Render, time and verify a complete Prism loop
+        run: cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 181 --profile --expect-video 8c2ddd779d23f6fd
+      - name: Save the first Prism frame and resume in a new process
+        run: |
+          cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --frames 1 --save-state target/test.vks
+          cargo +stable run --locked --release -p vektor-cli -- target/prism.xiso --load-state target/test.vks --frames 44 --expect-video 15ac8cd8cb85e13c
+      - name: Collect desktop core, runner and test disc
+        shell: bash
+        run: |
+          mkdir -p target/bundle
+          cp LICENSE README.md vektor_libretro.info target/release/${{ matrix.cli }} target/bundle/
+          cp target/release/${{ matrix.lib }} target/bundle/${{ matrix.core }}
+          cp target/test.xiso target/bundle/probe.xiso
+          cp target/prism.xiso target/bundle/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        with:
+          name: vektor-${{ runner.os }}-${{ runner.arch }}
+          path: target/bundle/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build the iOS static core on the same Apple Silicon runner
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add --toolchain stable aarch64-apple-ios
+          cargo +stable rustc --release --locked -p vektor-libretro --target aarch64-apple-ios --crate-type staticlib
+          mkdir -p target/ios
+          cp LICENSE vektor_libretro.info target/aarch64-apple-ios/release/libvektor_libretro.a target/ios/
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        with:
+          name: vektor-iOS-ARM64
+          path: target/ios/
+          if-no-files-found: error
+          retention-days: 14
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-linux-android
+      - name: Build ARM64 shared library using the runner NDK
+        run: |
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          cargo rustc --release --locked -p vektor-libretro --target aarch64-linux-android --crate-type cdylib
+          mkdir -p target/bundle
+          cp LICENSE vektor_libretro.info target/bundle/
+          cp target/aarch64-linux-android/release/libvektor_libretro.so target/bundle/vektor_libretro.so
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        with:
+          name: vektor-Android-ARM64
+          path: target/bundle/
+          if-no-files-found: error
+          retention-days: 14
+  dusk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Dusk and Orbit twice using Rust and check the XBE writer
+        run: |
+          mkdir -p target
+          rustup toolchain install 1.85.0 --profile minimal --target i686-pc-windows-msvc
+          rustfmt --edition 2024 --check homebrew/dusk/main.rs homebrew/dusk/package.rs homebrew/orbit/main.rs
+          rustc --edition 2024 -Dwarnings homebrew/dusk/package.rs -o target/package-dusk
+          target/package-dusk
+          cp target/dusk/dusk.xiso target/first.xiso
+          target/package-dusk
+          cmp target/first.xiso target/dusk/dusk.xiso
+          target/package-dusk --orbit
+          cp target/orbit/orbit.xiso target/first-orbit.xiso
+          target/package-dusk --orbit
+          cmp target/first-orbit.xiso target/orbit/orbit.xiso
+          rustc --edition 2024 --test homebrew/dusk/package.rs -o target/test-dusk
+          target/test-dusk
+      - name: Verify loose XBE and XISO boots and save persistence
+        run: |
+          cargo test --release --locked -p vektor-core --test dusk rust_packaged_dusk -- --ignored
+          mkdir -p target/bundle
+          cp LICENSE target/dusk/dusk.xiso target/bundle/
+      - name: Verify Orbit loose and disc boots and the complete 3D rotation
+        run: |
+          cargo test --release --locked -p vektor-core --test orbit rust_packaged_orbit -- --ignored
+          cp target/orbit/orbit.xiso target/bundle/
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        with:
+          name: vektor-Dusk-and-Orbit
+          path: target/bundle/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/checkout@v4
+        with:
+          repository: XboxDev/nxdk
+          ref: 112f0f4a52076a6db1f8f67c6ca7b118cc9341e9
+          path: target/nxdk
+          persist-credentials: false
+          sparse-checkout: |
+            bin
+            tools/cxbe
+            tools/cg/linux
+            tools/fp20compiler
+            tools/vp20compiler
+            samples/triangle
+            samples/mesh
+            samples/hello
+            samples/winapi_filefind
+            lib
+      - name: Compare an independent NXDK link and package
+        run: |
+          NXDK_DIR="$PWD/target/nxdk" cargo test --locked -p vektor-kernel --test abi -- --ignored --nocapture
+          make -C target/nxdk/tools/cxbe
+          target/package-dusk target/nxdk
+          target/package-dusk --orbit target/nxdk
+          cmp target/orbit/orbit.exe target/orbit-nxdk/orbit.exe
+          cargo test --release --locked -p vektor-core --test orbit nxdk_packaged_orbit -- --ignored
+          cmp target/dusk/dusk.exe target/dusk-nxdk/dusk.exe
+          cargo test --release --locked -p vektor-core --test dusk nxdk_packaged_dusk -- --ignored
+      - name: Run Rust Orbit through the external NXDK runtime and resume frame 17
+        run: |
+          if ! command -v llvm-lib >/dev/null || ! command -v lld >/dev/null || ! command -v clang >/dev/null || ! command -v flex >/dev/null || ! command -v bison >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld llvm bison flex
+          fi
+          export NXDK_DIR="$PWD/target/nxdk"
+          export PATH="$NXDK_DIR/bin:$PATH"
+          git -C "$NXDK_DIR" submodule update --init --depth=1 lib/pdclib lib/net/lwip
+          mkdir -p target/orbit-runtime
+          libs=("$NXDK_DIR"/lib/{xboxkrnl,pdclib,winapi,nxdk_hal,nxdk,nxdk_automount_d,xboxrt}.lib)
+          make -C target/orbit-runtime -f "$NXDK_DIR/Makefile" -j4 "${libs[@]}"
+          nxdk-link -include:_automount_d_drive -alternatename:_main=_launch \
+            -out:target/orbit-runtime/main.exe target/orbit/orbit.obj "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/orbit-runtime/default.xbe \
+            -TITLE:VektorOrbit target/orbit-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test orbit nxdk_runtime_orbit -- --ignored
+          mkdir -p target/hello-runtime
+          nxdk-cc -c -o target/hello-runtime/main.obj "$NXDK_DIR/samples/hello/main.c"
+          nxdk-link -include:_automount_d_drive -out:target/hello-runtime/main.exe \
+            target/hello-runtime/main.obj "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/hello-runtime/default.xbe \
+            -TITLE:NxdkHello target/hello-runtime/main.exe
+          cargo run --release --locked -p vektor-cli -- target/hello-runtime/default.xbe --frames 15 --expect-video 4ab2677fbaa25355
+          mkdir -p target/filefind-runtime target/system/vektor/C/Fonts
+          printf 'Vektor\n' > target/system/vektor/C/Test.txt
+          nxdk-cc -c -o target/filefind-runtime/main.obj "$NXDK_DIR/samples/winapi_filefind/main.c"
+          nxdk-link -include:_automount_d_drive -out:target/filefind-runtime/main.exe \
+            target/filefind-runtime/main.obj "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/filefind-runtime/default.xbe \
+            -TITLE:NxdkFileFind target/filefind-runtime/main.exe
+          target/release/vektor target/filefind-runtime/default.xbe --frames 12 --system-dir target/system --expect-video 7f484a214df92605
+          mkdir -p target/triangle-runtime
+          make -C "$NXDK_DIR/samples/triangle" -j4 ps.inl vs.inl "$NXDK_DIR/lib/pbkit.lib"
+          nxdk-cc -c -o target/triangle-runtime/main.obj "$NXDK_DIR/samples/triangle/main.c"
+          nxdk-link -include:_automount_d_drive -out:target/triangle-runtime/main.exe \
+            target/triangle-runtime/main.obj "$NXDK_DIR/lib/pbkit.lib" "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/triangle-runtime/default.xbe \
+            -TITLE:NxdkTriangle target/triangle-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test triangle -- --ignored --nocapture
+          mkdir -p target/mesh-runtime
+          make -C "$NXDK_DIR/samples/mesh" -j4 ps.inl vs.inl
+          for unit in main math3d; do
+            nxdk-cc -c -o target/mesh-runtime/$unit.obj "$NXDK_DIR/samples/mesh/$unit.c"
+          done
+          nxdk-link -include:_automount_d_drive -out:target/mesh-runtime/main.exe \
+            target/mesh-runtime/{main,math3d}.obj "$NXDK_DIR/lib/pbkit.lib" "${libs[@]}"
+          "$NXDK_DIR/tools/cxbe/cxbe" -OUT:target/mesh-runtime/default.xbe \
+            -TITLE:NxdkMesh target/mesh-runtime/main.exe
+          cargo test --release --locked -p vektor-core --test mesh -- --ignored --nocapture
+          for guest in hello filefind orbit triangle mesh; do
+            report="target/$guest-runtime/imports.csv"
+            target/release/vektor --imports "target/$guest-runtime/default.xbe" > "$report"
+            if grep -E ',(missing_function|missing_data|reserved),' "$report"; then
+              echo "Unresolved imports in $guest"
+              exit 1
+            fi
+          done
+      - name: Validate stock NXDK Triangle and Mesh through RetroArch Vulkan
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends imagemagick retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cargo build --release --locked -p vektor-libretro
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export VEKTOR_PIXEL_COMPARE=1
+          export VEKTOR_NXDK_SAMPLES="$PWD/target"
+          timeout 180s xvfb-run -a cargo test --locked -p vektor-libretro --test vulkan pbkit_delayed -- --ignored --nocapture
+  cpu-recordings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SingleStepTests/80386
+          ref: 96d4dca7dca4111928391204e0bec7b15ebae757
+          path: target/386ex
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /v1_ex_real_mode/00.MOO.gz
+            /v1_ex_real_mode/01.MOO.gz
+            /v1_ex_real_mode/11.MOO.gz
+            /v1_ex_real_mode/19.MOO.gz
+            /v1_ex_real_mode/29.MOO.gz
+            /v1_ex_real_mode/39.MOO.gz
+            /v1_ex_real_mode/0FA3.MOO.gz
+            /v1_ex_real_mode/0FA4.MOO.gz
+            /v1_ex_real_mode/0FAC.MOO.gz
+            /v1_ex_real_mode/0FAF.MOO.gz
+            /v1_ex_real_mode/F6.1.MOO.gz
+            /v1_ex_real_mode/6601.MOO.gz
+            /v1_ex_real_mode/66F7.1.MOO.gz
+            /v1_ex_real_mode/66F7.6.MOO.gz
+            /v1_ex_real_mode/66F7.7.MOO.gz
+            /v1_ex_real_mode/6701.MOO.gz
+            /v1_ex_real_mode/67F7.3.MOO.gz
+            /v1_ex_real_mode/6766C1.4.MOO.gz
+            /v1_ex_real_mode/67660FBC.MOO.gz
+            /v1_ex_real_mode/67660FBD.MOO.gz
+      - name: Replay arithmetic and addressing recordings from a physical 386EX
+        run: |
+          export VEKTOR_386="$PWD/target/386ex/v1_ex_real_mode"
+          files=("$VEKTOR_386"/*.MOO.gz)
+          test "${#files[@]}" -eq 20
+          gzip -d -- "${files[@]}"
+          cargo test --locked -p vektor-cpu --lib recorded_real_mode -- --ignored --nocapture
+  arm64-profile:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build unchanged Rust Orbit guest and native emulator
+      - name: Build the native runner and Rust guest on ARM64
         run: |
-          lscpu
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          test "$(uname -m)" = aarch64
+          rustup toolchain install stable --profile minimal
           rustup toolchain install 1.85.0 --profile minimal --target i686-pc-windows-msvc
-          mkdir -p target
+          cargo +stable build --locked --release -p vektor-cli
           rustc +1.85.0 --edition 2024 -Dwarnings homebrew/dusk/package.rs -o target/package-dusk
           target/package-dusk --orbit
-          cargo +stable build --locked --release -p vektor-cli
+          cargo +stable test --locked -p vektor-cpu
+      - name: Profile complete rotations and verify frame hashes
+        run: |
+          set -eo pipefail
+          mkdir target/profile
+          {
+            git rev-parse HEAD
+            rustc +stable -vV
+            uname -smr
+            lscpu
+            target/release/vektor --dsp-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553
+            target/release/vektor --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv target/profile/dma.csv --frame-hashes target/profile/dma.hashes.csv
+            target/release/vektor --prism --frames 181 --profile-csv target/profile/prism.csv --frame-hashes target/profile/prism.hashes.csv --expect-video 8c2ddd779d23f6fd
+            target/release/vektor target/orbit/orbit.xiso --frames 257 --profile-csv target/profile/orbit.csv --frame-hashes target/profile/orbit.hashes.csv --shader-cache target/cold --expect-video 8e2041f7d0e312d3
+            target/release/vektor target/orbit/orbit.xiso --frames 17 --profile-csv target/profile/warm.csv --frame-hashes target/profile/warm.hashes.csv --shader-cache target/cold --expect-video 824640b08fa02cdd
+          } | tee target/profile/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+        with:
+          name: vektor-ARM64-profile
+          path: target/profile/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Validate Vulkan draws and require a complete driver cache on ARM64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends imagemagick retroarch mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+          cargo +stable build --release --locked -p vektor-libretro
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export VEKTOR_REQUIRE_CACHE=1
+          export VEKTOR_PIXEL_COMPARE=1
+          export VEKTOR_ORBIT="$PWD/target/orbit/orbit.xiso"
+          timeout 150s xvfb-run -a cargo +stable test --locked -p vektor-libretro --test vulkan vulkan_scanout -- --ignored --nocapture
+  compare-profiles:
+    needs: [arm64-profile, dusk]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
       - uses: actions/checkout@v4
         with:
-          ref: c838e2a41c5f14f4856d734723793ad57fec8f44
-          path: target/reference
           persist-credentials: false
-      - name: Compare timings, guest counters, checkpoint bytes and video
+      - uses: actions/download-artifact@v4
+        with:
+          name: vektor-ARM64-profile
+          path: target/Profile/ARM64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vektor-Dusk-and-Orbit
+          path: target/discs
+      - name: Compare native x86-64 and ARM64 emulation independently of the desktop matrix
         run: |
-          cp crates/vektor-cli/src/main.rs target/reference/crates/vektor-cli/src/main.rs
-          (cd target/reference && cargo +stable build --locked --release -p vektor-cli)
-          cp target/reference/target/release/vektor target/baseline
-          cp target/release/vektor target/candidate
-          for label in baseline-1 candidate-1 candidate-2 baseline-2; do
-            run="${label%-*}"
-            echo "CHECK $label"
-            target/"$run" target/orbit/orbit.xiso --frames 257 --expect-video 8e2041f7d0e312d3 --profile-csv target/"$label".csv --frame-hashes target/"$label".hashes.csv --save-state target/"$label".vks
-            cut -d, -f1,7-12 target/"$label".csv > target/"$label".counters
-            cmp target/baseline-1.vks target/"$label".vks
-            cmp target/baseline-1.counters target/"$label".counters
-            cmp target/baseline-1.hashes.csv target/"$label".hashes.csv
-          done
-          for run in baseline candidate; do
-            target/"$run" --prism --frames 181 --expect-video 8c2ddd779d23f6fd --frame-hashes target/"$run".prism.csv
-            target/"$run" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --frame-hashes target/"$run".dma.csv
-          done
-          cmp target/baseline.prism.csv target/candidate.prism.csv
-          cmp target/baseline.dma.csv target/candidate.dma.csv
-          echo "CHECK identical audio and video for Orbit, Prism and DMA"
-          echo "CHECK identical checkpoint and counters"
-      - name: Check sources and tests
-        run: |
-          cargo +stable fmt --all
-          git diff --stat
-          git diff -U1 | head -100
-          cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+          test "$(uname -m)" = x86_64
+          test "$(head -n1 target/Profile/ARM64/summary.txt)" = "$GITHUB_SHA"
+          rustup toolchain install stable --profile minimal
           cargo +stable test --locked -p vektor-cli --example bundle
-          cargo +stable test --locked -p vektor-cpu -p vektor-mem -p vektor-nv2a
+          cargo +stable build --locked --release -p vektor-cli
+          mkdir target/Profile/X64
+          runner=target/release/vektor
+          "$runner" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv target/Profile/X64/dma.csv --frame-hashes target/Profile/X64/dma.hashes.csv
+          "$runner" --prism --frames 181 --profile-csv target/Profile/X64/prism.csv --frame-hashes target/Profile/X64/prism.hashes.csv --expect-video 8c2ddd779d23f6fd
+          "$runner" target/discs/orbit.xiso --frames 257 --profile-csv target/Profile/X64/orbit.csv --frame-hashes target/Profile/X64/orbit.hashes.csv --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" target/discs/orbit.xiso --frames 17 --profile-csv target/Profile/X64/warm.csv --frame-hashes target/Profile/X64/warm.hashes.csv --shader-cache target/cache --expect-video 824640b08fa02cdd
+          cargo +stable run --locked -p vektor-cli --example bundle -- --check target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vektor-X64-profile
+          path: target/Profile/X64/
+          if-no-files-found: error
+          retention-days: 14
+  bundle:
+    needs: [desktop, android, cpu-recordings, compare-profiles]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vektor-*
+          path: target/incoming
+      - name: Assemble the five platforms and four homebrew discs
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable run --locked -p vektor-cli --example bundle -- target/incoming target/all "$GITHUB_SHA"
+          git archive --format=zip --prefix=vektor/ -o target/all/source.zip "$GITHUB_SHA"
+      - name: Replay the downloaded Linux build and compare every frame with ARM64
+        run: |
+          out=target/all
+          runner="$out/Linux-X64/vektor"
+          chmod +x "$runner"
+          "$runner" --dma-audio-probe --dsp --frames 2 --expect-audio ab2e0c963c64a553 --profile-csv "$out/Profile/X64/dma.csv" --frame-hashes "$out/Profile/X64/dma.hashes.csv"
+          "$runner" "$out/Homebrew/probe.xiso" --expect-video 9db0e3fddeebc725
+          "$runner" "$out/Homebrew/dusk.xiso" --save-dir target/dusk-saves --frames 180 --expect-video 99ff346aa6b1c32f
+          "$runner" "$out/Homebrew/prism.xiso" --profile-csv "$out/Profile/X64/prism.csv" --frame-hashes "$out/Profile/X64/prism.hashes.csv" --frames 181 --expect-video 8c2ddd779d23f6fd
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/orbit.csv" --frame-hashes "$out/Profile/X64/orbit.hashes.csv" --frames 257 --shader-cache target/cache --expect-video 8e2041f7d0e312d3
+          "$runner" "$out/Homebrew/orbit.xiso" --profile-csv "$out/Profile/X64/warm.csv" --frame-hashes "$out/Profile/X64/warm.hashes.csv" --frames 17 --shader-cache target/cache --expect-video 824640b08fa02cdd
+          cargo +stable run --locked -p vektor-cli --example bundle -- --check "$out"
+      - name: Verify archive contents
+        working-directory: target/all
+        run: |
+          unzip -tq source.zip
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vektor-all-platforms
+          path: target/all/
+          if-no-files-found: error
+          retention-days: 14
