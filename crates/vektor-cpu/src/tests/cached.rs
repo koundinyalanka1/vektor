@@ -75,3 +75,27 @@ fn arithmetic_branches_and_addressing_match_single_step() {
         }
     }
 }
+
+#[test]
+fn movss_memory_faults_leave_registers_and_bytes_untouched() {
+    let mut bus = Flat(vec![0; 512], 0);
+    bus.0[..8].copy_from_slice(&[0xf3, 0x0f, 0x11, 0x01, 0xf3, 0x0f, 0x10, 0x09]);
+    let mut cpu = X86Cpu::default();
+    let mut cache = BlockCache::new(vec![]);
+    cpu.numeric.xmm[0] = [0x7f80_0001, 3, 5, 7];
+    cpu.numeric.xmm[1] = [9; 4];
+    cpu.gpr[ECX] = 509;
+    assert_eq!(cpu.run(&mut bus, &mut cache, 1), Err(Fault::Write(509)));
+    assert_eq!(&bus.0[508..], &[0; 4]);
+    assert_eq!(cpu.eip, 0);
+    cpu.gpr[ECX] = 508;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(bus.read32(508), Ok(0x7f80_0001));
+    cpu.gpr[ECX] = 509;
+    assert_eq!(cpu.run(&mut bus, &mut cache, 1), Err(Fault::Read(509)));
+    assert_eq!(cpu.numeric.xmm[1], [9; 4]);
+    assert_eq!(cpu.eip, 4);
+    cpu.gpr[ECX] = 508;
+    cpu.run(&mut bus, &mut cache, 1).unwrap();
+    assert_eq!(cpu.numeric.xmm[1], [0x7f80_0001, 0, 0, 0]);
+}

@@ -119,6 +119,26 @@ impl X86Cpu {
         fast: bool,
     ) -> GuestResult<()> {
         self.numeric_access(op)?;
+        // MOVSS memory operands have no arithmetic exceptions. The access
+        // gate above still checks CR0 and CR4 before touching guest memory.
+        if let (
+            NumericOp::Sse {
+                opcode: opcode @ (0x10 | 0x11),
+                reg,
+                scalar: true,
+                ..
+            },
+            Source::Mem(addr),
+        ) = (op, rm)
+        {
+            let va = addr.access(self, 4, opcode == 0x11)?;
+            let lane = &mut self.numeric.xmm[reg as usize];
+            if opcode == 0x11 {
+                return bus.write_bytes(va, &lane[0].to_le_bytes());
+            }
+            *lane = [u32::from_le_bytes(read(bus, va)?), 0, 0, 0];
+            return Ok(());
+        }
         if self.numeric.pending() {
             match op {
                 NumericOp::X87 { opcode, modrm, .. } => {
